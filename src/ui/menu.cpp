@@ -376,6 +376,8 @@ namespace Settings {
     std::lock_guard<std::mutex> lock(overlay_font_mutex);
     overlay_font = name;
   }
+  std::atomic<bool> file_tips{true};
+  std::atomic<bool> file_tips_dirty{false};
   std::string overlayFont() {
     std::lock_guard<std::mutex> lock(overlay_font_mutex);
     return overlay_font;
@@ -419,6 +421,7 @@ namespace Settings {
       std::string val_str = line.substr(pos + 1);
 
       if (key == "overlay_font") { setOverlayFont(val_str); continue; }
+      if (key == "color_file_tips") { file_tips = val_str != "0"; continue; }
 
       {
         int index = indexById(key);
@@ -470,6 +473,7 @@ namespace Settings {
     }
     binds::save(configFile);
     configFile << "overlay_font=" << overlayFont() << "\n";
+    configFile << "color_file_tips=" << (file_tips ? 1 : 0) << "\n";
     configFile.flush();
     const bool written = configFile.good();
     configFile.close();
@@ -568,7 +572,7 @@ namespace {
   const char* const kCharaNames[] = {"Sol", "Ky", "May", "Axl", "Chipp", "Potemkin", "Faust", "Millia", "Zato-1", "Ramlethal",
                                      "Leo", "Nagoriyuki", "Giovanna", "Anji", "I-No", "Goldlewis", "Jack-O'", "Happy Chaos",
                                      "Baiken", "Testament", "Bridget", "Sin", "Bedman?", "Asuka", "Johnny", "Elphelt", "A.B.A",
-                                     "Slayer", "Dizzy", "Venom", "Unika", "Lucy", "Jam", "Robo-Ky"};
+                                     "Slayer", "Dizzy", "Venom", "Unika", "Lucy", "Jam", "Robo-Ky", "Ragna"};
   constexpr int kCharaCount = static_cast<int>(sizeof(kCharaNames) / sizeof(kCharaNames[0]));
   struct OnlineFilterRow { int* value; int count; };
   std::vector<OnlineFilterRow> onlineFilterRows() {
@@ -638,9 +642,10 @@ namespace {
   std::wstring versionName(int index);
   // Online version choices: off, then every version newest first (the current one isn't
   // needed: that's off).
+  constexpr int kNewestVersion = 40;
   std::vector<int> onlineChoices() {
     std::vector<int> c{0};
-    for (int k = 38; k >= 1; k--) c.push_back(k);
+    for (int k = kNewestVersion - 1; k >= 1; k--) c.push_back(k);
     return c;
   }
   void pickOnline(int version) {
@@ -651,7 +656,6 @@ namespace {
                   : L"Online version off.";
   }
   std::wstring versionName(int index);
-  constexpr int kNewestVersion = 39;
   void refreshTrials() {
     if (!combo_trials::available()) { g_trials.clear(); g_trials_status = L"Not available in this game version"; return; }
     if (!ReplayManager::instance().status().training && !combo_trials::nativeFight()) { g_trials.clear(); g_trials_status = L"Open this in training mode"; return; }
@@ -741,13 +745,13 @@ namespace {
     g_trials_status = !err.empty() ? err : reloading ? L"Loading the fight against " + vs + L" for this combo." : L"Combo loaded.";
   }
   // A combo's battle version counts the game's versions in order from 1: 1.00..1.09,
-  // 2.00..2.06, 3.00..3.07, 4.00..4.09, 5.00..5.03 (35 is 4.09, 39 is 5.03; both seen
-  // in game). Anything later isn't named until a combo from it shows what it's called.
+  // 2.00..2.06, 3.00..3.07, 4.00..4.09, 5.00..5.05 (35 is 4.09, 39 is 5.03, 40 is 5.04;
+  // the game's text file names them under Battle_Ver000NN, 41 included).
   std::wstring versionName(int index) {
-    static const int kPerSeason[] = {10, 7, 8, 10, 4};
+    static const int kPerSeason[] = {10, 7, 8, 10, 6};
     int i = index - 1;
     if (i < 0) return {};
-    if (index > 39) return L"Ver. newer than 5.03";
+    if (index > 41) return L"Ver. newer than 5.05";
     for (int s = 0; s < static_cast<int>(std::size(kPerSeason)); s++) {
       if (i < kPerSeason[s]) {
         wchar_t b[16]; swprintf_s(b, L"Ver. %d.%02d", s + 1, i);
@@ -1891,7 +1895,7 @@ void ModMenu::updateInner(PressedKeys data) {
 
   if (!is_showing) return;
 
-  if (binds::consumeDirty()) Settings::saveConfig();
+  if (binds::consumeDirty() | Settings::file_tips_dirty.exchange(false)) Settings::saveConfig();
   if (binds::capturing >= 0) return;  // waiting for a key/button; inputs go to the capture
   if (g_menu_minimized) return;
 
@@ -2481,6 +2485,8 @@ namespace {
 
 std::filesystem::path ModMenu::dataDir() { return Settings::WORKING_DIRECTORY; }
 std::string ModMenu::overlayFont() { return Settings::overlayFont(); }
+bool ModMenu::fileTips() { return Settings::file_tips; }
+void ModMenu::setFileTips(bool on) { Settings::file_tips = on; Settings::file_tips_dirty = true; }
 float ModMenu::barTextScale() { return static_cast<float>(Settings::UI_BAR_TEXT.value); }
 float ModMenu::uiScale(int which) {
   const FloatSetting* sizes[] = {&Settings::UI_SCALE, &Settings::UI_SCALE_METERS,
@@ -2690,6 +2696,7 @@ void ModMenu::applyClick(const MenuClick& c) {
 }
 
 void ModMenu::savePending(bool now) {
+  if (Settings::file_tips_dirty.exchange(false)) Settings::saveConfig();
   if (g_number_unsaved && (now || GetTickCount64() - g_number_unsaved > 400)) {
     g_number_unsaved = 0;
     Settings::saveConfig();

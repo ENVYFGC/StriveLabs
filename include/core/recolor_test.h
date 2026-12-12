@@ -54,12 +54,13 @@ namespace recolor_test {
     std::vector<std::vector<int>> pic_members;
     std::vector<std::string> pic_labels, pic_tips;
     std::string tip, pic_note, pic_file;
+    std::string files;
   };
   // An effect color of the worn color slot (Sol's fire). Only its hue is set, the game's brightness is kept.
-  struct EffectUse { std::string effect, says; float rgb[3] = {}; bool edited = false; };  // one effect that takes it. says is what it is, "" if not known
-  struct EffectColor { std::string label, uses, used_by; float rgb[3] = {}; bool edited = false; std::vector<EffectUse> per; };  // used_by lists the effects that take it by name
+  struct EffectUse { std::string effect, says, files; float rgb[3] = {}; bool edited = false; };  // one effect that takes it. says is what it is, "" if not known
+  struct EffectColor { std::string label, uses, used_by, files; float rgb[3] = {}; bool edited = false; std::vector<EffectUse> per; };  // used_by lists the effects that take it by name
   // A color of an effect that played during a capture, shared by every color slot. Hue only.
-  struct CapturedColor { std::string effect, label; float rgb[3] = {}; bool edited = false; };
+  struct CapturedColor { std::string effect, label, files; float rgb[3] = {}; bool edited = false; };
   struct View {
     bool open = false;
     uint32_t cap_gen = 0;     // version of the captured list this view shows, sent back with a row's edit
@@ -69,6 +70,7 @@ namespace recolor_test {
     float progress = -1;      // 0..1 while the character's colors are read
     float mapping = -1;       // 0..1 while the parts of the model are mapped
     bool setup = false;       // the first-time setup is running (its "please wait" is up and the editor can't be used)
+    std::string part_files;
     std::string setup_part;   // the part it's on ("Weapon")
     bool can_switch = false;  // another fighter is on screen
     std::vector<std::string> parts;  // this fighter's color materials: "MAIN" (the body), "WEP" (the weapon), others by name
@@ -144,6 +146,7 @@ namespace recolor_test {
   void resetRegionChanges();
   std::string partName(const std::string& kind);  // "MAIN" -> "Body", "DI_FLARE_UNIQUEC" -> "DI wing" (the UI's and the export's file names)
   std::string partLabel(const std::string& chr, const std::string& kind);
+  std::string partWhen(const std::string& chr, const std::string& kind);
   std::string lookName(const std::string& chr);
   std::string lookWhen(const std::string& chr);
   void exportTextures();  // exports every part of the shown slot into export/<CHR>/<ColorNN>/<date_time>/ (worker, progress in the status)

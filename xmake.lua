@@ -44,9 +44,11 @@ target(projectName)
     add_files("src/core/bake_core.cpp")  -- (baking recolors: DXT5, mips, the pak file)
     add_files("src/core/bake_pkg.cpp")  -- (baking recolors: the material and texture packages)
     add_files("src/core/pak_mount.cpp")  -- (mounting baked recolor paks while the game runs)
+    add_files("src/core/mesh_read.cpp", "src/core/mesh_data.cpp")
     add_files("src/core/box_editor.cpp")  -- (Script & boxes: the fighters' boxes and scripts, live)
     add_files("src/core/script_pak.cpp")
     add_files("src/core/hud_hide.cpp")
+    add_files("src/core/shot_tools.cpp")
 
     -- Dear ImGui (MIT, third_party/imgui/LICENSE.txt), drawn through a DirectX 11 Present hook
     add_includedirs("third_party/imgui")

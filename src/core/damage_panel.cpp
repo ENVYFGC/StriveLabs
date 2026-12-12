@@ -152,7 +152,7 @@ namespace {
   std::string frameInfo(int side, int row) {
     const uintptr_t m = combo_trials::trainingManager();
     if (!m || side < 0 || side > 1 || row < 0 || row > 4) return {};
-    int v = *reinterpret_cast<const int*>(m + 0x42A4 + side * 20 + row * 4);
+    int v = *reinterpret_cast<const int*>(m + 0x42D8 + side * 20 + row * 4);
     const int lo = row < 3 ? -999 : 0;
     v = v < lo ? lo : v > 999 ? 999 : v;
     return std::to_string(v);

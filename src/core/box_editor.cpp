@@ -49,6 +49,8 @@ namespace {
   std::atomic<int> g_export_pak{-1};
   std::mutex g_export_m;
   std::string g_export_name[2];
+  const char* const kWholeFighter = "<whole fighter file>";
+  const char* const kWholeObjects = "<whole object file>";
 
   // ---- the instruction database (BBScriptDX's GGSTRonRemake.ron and idNameWithDescription.json) ----
   using ops::Arg;
@@ -58,6 +60,8 @@ namespace {
   using ops::trim;
   using ops::quoted;
   Db g_db;
+  std::shared_mutex g_db_m;
+  std::atomic<bool> g_db_reload{false};
   bool readRon(const std::filesystem::path& file) { return ops::readRon(file, g_db); }
   ops::Ctx ctx() { return ops::Ctx{bbscript::instruction_sizes, static_cast<int>(bbscript::opcode::MAX), &g_db}; }
   std::string unescape(const std::string& s) {
@@ -368,9 +372,9 @@ namespace {
     if (g_undo.size() > 400) g_undo.erase(g_undo.begin(), g_undo.begin() + 100);
   }
   struct Req {
-    enum T { Set, Reset, ResetSprite, ResetAll, Undo, Copy, Redo, Goto } t = Set;
+    enum T { Set, Reset, ResetSprite, ResetAll, Undo, Copy, Redo, Goto, Add, Remove, Kind } t = Set;
     int side = -1, index = -1, fields = 0;
-    std::string chr, sprite;
+    std::string chr, sprite, move;
     BoxView b;
     bool undo_point = false, join = false;
     std::vector<std::string> to;  // Copy: the sprites
@@ -770,7 +774,7 @@ namespace {
       if (n != g_sedits.end() && n->second.now.size() == ed.sig.size()) ed.sig_alt = n->second.now;
     }
   }
-  struct SReq { enum T { Frames, Level, Reset, Arg, Version, Replace, ResetLine, Name, Insert, Copy, Remove, Tag, Paste } t = Frames; int side = -1; std::string state; int offset = 0, value = 0, field = 0; std::string folder, text; };
+  struct SReq { enum T { Frames, Level, Reset, Arg, Version, Replace, ResetLine, Name, Insert, Copy, Remove, Tag, Paste, File } t = Frames; int side = -1; std::string state; int offset = 0, value = 0, field = 0; std::string folder, text; };
   std::mutex g_sreq_m;
   std::vector<SReq> g_sreqs;
   void sask(SReq r) { std::lock_guard<std::mutex> lk(g_sreq_m); g_sreqs.push_back(std::move(r)); }
@@ -800,7 +804,49 @@ namespace {
     const std::vector<uint8_t>& s = o.copy->src;
     return std::memcmp(rec, s.data(), o.head + 7) == 0 && std::memcmp(rec, s.data(), o.boxes_at) == 0 && std::memcmp(rec, s.data(), s.size()) == 0;
   }
+  using ShapeKey = std::pair<std::string, std::string>;
+  struct ShapeCopy { ShapeKey key; std::vector<uint8_t> head, rec; const uint8_t* game_rec = nullptr; const uint8_t* game_boxes = nullptr; size_t boxes_at = 0; int counts[19] = {}, game_counts[19] = {}; bool live = false; };
+  std::map<ShapeKey, std::vector<hitbox>> g_shapes;
+  std::deque<ShapeCopy> g_shape_copies;
+  std::unordered_map<const uint8_t*, ShapeCopy*> g_shape_map;
+  std::unordered_map<const uint8_t*, std::vector<std::pair<const uint8_t*, ShapeCopy*>>> g_move_map;
+  constexpr char kMoveSep = '|';
+  std::string moveShapeName(const std::string& sprite, const std::string& state) { return sprite + kMoveSep + state; }
+  bool isMoveShape(const ShapeKey& k) { return k.second.find(kMoveSep) != std::string::npos; }
+  std::string shapeSprite(const ShapeKey& k) { return k.second.substr(0, k.second.find(kMoveSep)); }
+  std::string shapeState(const ShapeKey& k) { const size_t p = k.second.find(kMoveSep); return p == std::string::npos ? std::string() : k.second.substr(p + 1); }
+  const uint8_t* moveStartOfKey(int side, const std::string& chr, const std::string& key);
+  const uint8_t* stateOfReader(void* self) {
+    asw_engine* engine = asw_engine::get();
+    if (!engine || !self) return nullptr;
+    const asw_entity* e = reinterpret_cast<const asw_entity*>(reinterpret_cast<const uint8_t*>(self) - 0x60);
+    const int n = (std::min)(engine->entity_count, 107);
+    for (int k = 0; k < n; k++)
+      if (engine->entities[k] == e) return reinterpret_cast<const uint8_t*>(e->first_script_cmd);
+    return nullptr;
+  }
+  std::atomic<bool> g_shape_live{false};
+  bool g_shapes_dirty = false, g_shape_full = false;
+  size_t g_shape_cols = 0;
+  bool sameShape(const std::vector<hitbox>& a, const std::vector<hitbox>& b) { return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(hitbox)) == 0); }
+  hitbox* shapeBoxes(ShapeCopy& c) { return reinterpret_cast<hitbox*>(c.rec.data() + c.boxes_at); }
+  ShapeCopy* shapeCopyAt(const uint8_t* q) {
+    for (ShapeCopy& c : g_shape_copies) if (q >= c.rec.data() && q < c.rec.data() + c.rec.size()) return &c;
+    return nullptr;
+  }
   char hook_ReadBoxes(void* self, const uint8_t* rec) {
+    if (rec && g_shape_live.load(std::memory_order_relaxed) && combo_trials::trainingMode()) {
+      std::shared_lock<std::shared_mutex> lk(g_old_m);
+      if (!g_move_map.empty()) {
+        const auto mv = g_move_map.find(rec);
+        if (mv != g_move_map.end())
+          if (const uint8_t* now = stateOfReader(self))
+            for (const auto& [start, copy] : mv->second)
+              if (start == now && std::memcmp(rec, copy->head.data(), copy->head.size()) == 0) return orig_ReadBoxes(self, copy->rec.data());
+      }
+      const auto it = g_shape_map.find(rec);
+      if (it != g_shape_map.end() && std::memcmp(rec, it->second->head.data(), it->second->head.size()) == 0) return orig_ReadBoxes(self, it->second->rec.data());
+    }
     if (rec && g_old_live.load(std::memory_order_relaxed) && combo_trials::trainingMode()) {
       std::shared_lock<std::shared_mutex> lk(g_old_m);
       const auto it = g_old_map.find(rec);
@@ -809,7 +855,9 @@ namespace {
     return orig_ReadBoxes(self, rec);
   }
   const uint8_t* gameBoxes(const uint8_t* q) {
-    if (!q || g_old_map.empty()) return q;
+    if (!q) return q;
+    if (const ShapeCopy* c = shapeCopyAt(q)) return c->game_boxes;
+    if (g_old_map.empty()) return q;
     for (const auto& kv : g_old_map) {
       const uint8_t* a = kv.second.copy->rec.data();
       if (q >= a && q < a + kv.second.copy->rec.size()) return kv.second.game_boxes;
@@ -918,6 +966,151 @@ namespace {
       }
     }
     g_old_live = !g_old_map.empty();
+  }
+  int shapeKinds(const ColSprite& s) { return s.counts_at >= 7 ? static_cast<int>(s.rec[s.counts_at - 7]) - 3 : 0; }
+  void setEntityBoxes(asw_entity* e, hitbox* boxes, const int* counts) {
+    e->hitboxes = boxes;
+    std::memcpy(&e->box_counts[0], counts, 19 * sizeof(int));
+  }
+  void shapesOff(asw_engine* engine) {
+    g_shape_live = false;
+    {
+      std::unique_lock<std::shared_mutex> lk(g_old_m);
+      g_shape_map.clear();
+      g_move_map.clear();
+    }
+    for (ShapeCopy& c : g_shape_copies) c.live = false;
+    const int n = engine ? (std::min)(engine->entity_count, 107) : 0;
+    for (int k = 0; k < n; k++) {
+      asw_entity* e = engine->entities[k];
+      if (!e) continue;
+      const ShapeCopy* c = shapeCopyAt(reinterpret_cast<const uint8_t*>(e->hitboxes));
+      if (!c) continue;
+      if (readable(c->game_rec, c->head.size()) && std::memcmp(c->game_rec, c->head.data(), c->head.size()) == 0) setEntityBoxes(e, reinterpret_cast<hitbox*>(const_cast<uint8_t*>(c->game_boxes)), c->game_counts);
+    }
+  }
+  void shapesFresh() {
+    g_shape_live = false;
+    {
+      std::unique_lock<std::shared_mutex> lk(g_old_m);
+      g_shape_map.clear();
+      g_move_map.clear();
+    }
+    for (ShapeCopy& c : g_shape_copies) c.live = false;
+    g_shape_cols = 0;
+    g_shapes_dirty = !g_shapes.empty();
+  }
+  void shapesRepoint(asw_engine* engine) {
+    const int n = engine ? (std::min)(engine->entity_count, 107) : 0;
+    for (int k = 0; k < n; k++) {
+      asw_entity* e = engine->entities[k];
+      if (!e) continue;
+      const uint8_t* q = reinterpret_cast<const uint8_t*>(e->hitboxes);
+      const ShapeCopy* in = shapeCopyAt(q);
+      const uint8_t* game_boxes = in ? in->game_boxes : q;
+      ShapeCopy* to = nullptr;
+      for (const auto& mv : g_move_map) {
+        for (const auto& [start, copy] : mv.second)
+          if (copy->game_boxes == game_boxes && start == reinterpret_cast<const uint8_t*>(e->first_script_cmd)) { to = copy; break; }
+        if (to) break;
+      }
+      if (!to) for (const auto& kv : g_shape_map) if (kv.second->game_boxes == game_boxes) { to = kv.second; break; }
+      if (in && in->live && in == to) continue;
+      if (to) {
+        bool own = in != nullptr;
+        if (!own) { own = true; for (int j = 0; j < 19; j++) own = own && e->box_counts[j] == to->game_counts[j]; }
+        if (own) setEntityBoxes(e, shapeBoxes(*to), to->counts);
+      } else if (in && readable(in->game_rec, in->head.size()) && std::memcmp(in->game_rec, in->head.data(), in->head.size()) == 0) {
+        setEntityBoxes(e, reinterpret_cast<hitbox*>(const_cast<uint8_t*>(in->game_boxes)), in->game_counts);
+      }
+    }
+  }
+  void shapesSync(asw_engine* engine, asw_entity* const ents[2]) {
+    g_shapes_dirty = false;
+    g_shape_cols = g_cols.size();
+    std::unordered_map<const uint8_t*, ShapeCopy*> map;
+    std::unordered_map<const uint8_t*, std::vector<std::pair<const uint8_t*, ShapeCopy*>>> move_map;
+    for (ShapeCopy& c : g_shape_copies) c.live = false;
+    for (const auto& [key, boxes] : g_shapes) {
+      const bool for_move = isMoveShape(key);
+      const std::string key_sprite = shapeSprite(key), key_state = shapeState(key);
+      std::vector<const uint8_t*> starts;
+      if (for_move)
+        for (int i = 0; i < 2; i++)
+          if (ents[i] && sideChr(ents[i]) == key.first)
+            if (const uint8_t* st = moveStartOfKey(i, key.first, key_state); st && std::find(starts.begin(), starts.end(), st) == starts.end()) starts.push_back(st);
+      auto place = [&](const uint8_t* rec, ShapeCopy* c) {
+        if (!for_move) { map[rec] = c; return; }
+        for (const uint8_t* st : starts) move_map[rec].push_back({st, c});
+      };
+      if (for_move && starts.empty()) continue;
+      for (const Col& col : g_cols) {
+        const auto sp = col.sprites.find(key_sprite);
+        if (sp == col.sprites.end()) continue;
+        const ColSprite& s = sp->second;
+        if (!s.rec || !s.boxes || (!for_move && map.count(s.rec)) || !readable(s.rec, s.rec_size)) continue;
+        const int kinds = shapeKinds(s);
+        const size_t boxes_at = static_cast<size_t>(reinterpret_cast<const uint8_t*>(s.boxes) - s.rec);
+        if (kinds < 1 || kinds > 19 || boxes_at > s.rec_size) continue;
+        bool fits = boxes.size() <= 256;
+        for (const hitbox& b : boxes) fits = fits && static_cast<int>(b.type) >= 0 && static_cast<int>(b.type) < kinds;
+        if (!fits) continue;
+        ShapeCopy* same_copy = nullptr;
+        for (ShapeCopy& old : g_shape_copies) {
+          if (old.game_rec != s.rec || old.key != key || old.boxes_at != boxes_at || old.rec.size() != boxes_at + boxes.size() * sizeof(hitbox) + kOldPad) continue;
+          if (std::memcmp(old.head.data(), s.rec, boxes_at) != 0 || (!boxes.empty() && std::memcmp(old.rec.data() + boxes_at, boxes.data(), boxes.size() * sizeof(hitbox)) != 0)) continue;
+          same_copy = &old;
+          break;
+        }
+        if (same_copy) { same_copy->live = true; place(s.rec, same_copy); continue; }
+        if (g_shape_copies.size() >= 4096) {
+          static bool said = false;
+          if (!said) { said = true; COMBO_LOG("script & boxes: too many box layouts were made this session; added, removed and retyped boxes stop going on until the game is restarted"); }
+          g_shape_full = true;
+          continue;
+        }
+        g_shape_copies.emplace_back();
+        ShapeCopy& c = g_shape_copies.back();
+        c.key = key;
+        c.game_rec = s.rec;
+        c.game_boxes = reinterpret_cast<const uint8_t*>(s.boxes);
+        c.boxes_at = boxes_at;
+        c.head.assign(s.rec, s.rec + boxes_at);
+        c.rec = c.head;
+        for (int k = 0; k < 19; k++) c.game_counts[k] = s.counts[k];
+        for (const hitbox& b : boxes) c.counts[static_cast<int>(b.type)]++;
+        for (int k = 0; k < kinds; k++) {
+          const uint16_t m = static_cast<uint16_t>(c.counts[k]);
+          std::memcpy(c.rec.data() + s.counts_at + static_cast<size_t>(k) * 2, &m, 2);
+        }
+        const uint8_t* from = reinterpret_cast<const uint8_t*>(boxes.data());
+        c.rec.insert(c.rec.end(), from, from + boxes.size() * sizeof(hitbox));
+        c.rec.insert(c.rec.end(), kOldPad, 0);
+        c.live = true;
+        place(s.rec, &c);
+      }
+    }
+    {
+      std::unique_lock<std::shared_mutex> lk(g_old_m);
+      g_shape_map = map;
+      g_move_map = move_map;
+    }
+    g_shape_live = !map.empty() || !move_map.empty();
+    shapesRepoint(engine);
+  }
+  void shapesTick(asw_engine* engine, asw_entity* const ents[2], bool fresh) {
+    if (fresh) shapesFresh();
+    if (!orig_ReadBoxes || (g_shapes.empty() && !g_shapes_dirty && g_shape_map.empty())) return;
+    static ULONGLONG looked = 0;
+    if (g_shapes_dirty || GetTickCount64() - looked >= 500) {
+      looked = GetTickCount64();
+      for (int i = 0; i < 2; i++) if (ents[i]) colOf(ents[i]);
+    }
+    static unsigned long long synced_gen = 0;
+    bool moves = false;
+    for (const auto& kv : g_shapes) moves = moves || isMoveShape(kv.first);
+    if (g_shapes_dirty || g_cols.size() != g_shape_cols || (moves && synced_gen != g_code_gen)) { synced_gen = g_code_gen; shapesSync(engine, ents); }
+    else if (!g_shape_copies.empty()) shapesRepoint(engine);
   }
   const uint8_t* stateStart(const States& st, const std::string& name) {
     for (size_t k = 0; k < st.names.size(); k++) if (st.names[k] == name) return st.starts[k];
@@ -1181,6 +1374,7 @@ namespace {
     }
     return out;
   }
+  const std::vector<uint8_t>* g_ready_code = nullptr;
   std::string g_smsg;  // (a script request's result, shown on the window's status line)
   bool g_sclear = false;
   // ---- other battle versions of a move ----
@@ -2377,6 +2571,10 @@ namespace {
     }
     return now.sw.at.empty() ? 0 : 1;
   }
+  const uint8_t* moveStartOfKey(int side, const std::string& chr, const std::string& key) {
+    const URef u = unitOf(chr, key);
+    return moveStart(side, u.chr, u.state);
+  }
   const uint8_t* moveStart(int side, const std::string& chr, const std::string& name) {
     if (isShared(name)) return sharedStart(sharedName(name));
     if (const auto r = g_rswaps.find({chr, name}); r != g_rswaps.end())
@@ -2813,7 +3011,8 @@ namespace {
     std::vector<uint8_t> code;
     std::vector<int> file_lines;
     std::string err;
-    if (file) {
+    if (file && g_ready_code) code = *g_ready_code;
+    else if (file) {
       const std::filesystem::path f = unitDir(chr, r.state) / (stem + ".bbs");
       std::ifstream in(f, std::ios::binary);
       std::stringstream ss;
@@ -2828,7 +3027,7 @@ namespace {
       refuse(r, chr, (file ? stem + ".bbs: " : std::string()) + err);
       return;
     }
-    const std::string warn = shapeNote(todayBytes(r.side, chr, r.state, kind), code, file ? &file_lines : nullptr);
+    const std::string warn = shapeNote(todayBytes(r.side, chr, r.state, kind), code, file && !file_lines.empty() ? &file_lines : nullptr);
     const std::string from = file ? stem + ".bbs" : "version " + verLabel(r.folder);
     if (!routine) {
       Swap sw;
@@ -2859,11 +3058,155 @@ namespace {
       g_smsg = "Loaded " + from + " as the " + kindWord(kind) + " " + name + "." + wait + roundNote(kind, r.state) + warn;
     }
   }
+  struct NewUnit { std::string stem; std::vector<uint8_t> code; bool routine = false; };
+  std::map<std::pair<std::string, std::string>, NewUnit> g_new_units;
+  std::vector<std::pair<std::string, std::string>> fileBlocks(const std::string& text) {
+    std::vector<std::pair<std::string, std::string>> out;
+    static const std::pair<const char*, const char*> kKeys[] = {{"beginState", ""}, {"beginSubroutine", ""}, {"preSubroutineBegin", " (pre)"}, {"postSubroutineBegin", " (post)"}};
+    size_t pos = text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB && static_cast<unsigned char>(text[2]) == 0xBF ? 3 : 0;
+    while (pos < text.size()) {
+      size_t eol = text.find('\n', pos);
+      if (eol == std::string::npos) eol = text.size();
+      const std::string l = trim(text.substr(pos, eol - pos));
+      const size_t colon = l.find(':');
+      const char* suffix = nullptr;
+      if (colon != std::string::npos) {
+        const std::string head = trim(l.substr(0, colon));
+        for (const auto& [k, suf] : kKeys) if (head == k) suffix = suf;
+      }
+      if (suffix) {
+        const size_t a = l.find("s32'", colon);
+        const size_t b = a == std::string::npos ? a : l.find('\'', a + 4);
+        out.push_back({b == std::string::npos || b == a + 4 ? std::string() : l.substr(a + 4, b - a - 4) + suffix, std::string()});
+      }
+      if (!out.empty()) out.back().second.append(text, pos, (std::min)(eol + 1, text.size()) - pos);
+      pos = eol + 1;
+    }
+    return out;
+  }
+  struct FileItem { std::string key; int kind = 0; std::vector<uint8_t> code; bool back = false; };
+  struct FileJob { bool on = false; int side = -1; std::string chr, stem; std::vector<FileItem> items; size_t at = 0; int loaded = 0, same = 0, fresh = 0, failed = 0; std::string first_fail; };
+  FileJob g_file_job;
+  bool unitExists(int side, const std::string& chr, const std::string& key) {
+    if (isShared(key)) return sharedRoutines(asw_engine::get()).count(sharedName(key)) != 0;
+    const std::string name = objName(key);
+    if (isObj(key)) {
+      const auto it = g_ef.find(chr);
+      if (it == g_ef.end()) return false;
+      for (const States& f : it->second.files)
+        if (std::find(f.names.begin(), f.names.end(), name) != f.names.end() || std::find(f.routines.begin(), f.routines.end(), name) != f.routines.end()) return true;
+      return false;
+    }
+    if (side < 0 || side > 1) return false;
+    const States& st = g_states[side];
+    return std::find(st.names.begin(), st.names.end(), name) != st.names.end() || std::find(st.routines.begin(), st.routines.end(), name) != st.routines.end();
+  }
+  void fileJobDone(const std::string& lead) {
+    FileJob& j = g_file_job;
+    g_smsg = lead + j.stem + ".bbs: " + std::to_string(j.loaded) + " changed, " + std::to_string(j.same) + " the same as what is on" +
+             (j.fresh ? ", " + std::to_string(j.fresh) + " new (not in the game's file: they go into the exported pak and work after a restart with it)" : std::string()) +
+             (j.failed ? ", " + std::to_string(j.failed) + " not loaded (" + j.first_fail + ")" : std::string()) + ".";
+    COMBO_LOG("script & boxes: " + g_smsg);
+    j = FileJob{};
+  }
+  void versionRequest(const SReq& r, const std::string& chr, int kind, asw_entity* const ents[2]);
+  void wholeFile(const SReq& r, const std::string& chr, asw_entity* const ents[2]) {
+    const std::string prefix = r.state, stem = r.folder;
+    if (g_file_job.on) { g_smsg = "Still loading " + g_file_job.stem + ".bbs: wait for it to finish."; return; }
+    if (isObj(prefix + "x")) {
+      const auto ef = g_ef.find(chr);
+      if (ef == g_ef.end() || ef->second.files.empty()) { g_smsg = chr + "'s object script hasn't been found in the game yet, so nothing was loaded. " + kEfWait; return; }
+    }
+    const std::filesystem::path f = unitDir(chr, prefix + "x") / (stem + ".bbs");
+    std::ifstream in(f, std::ios::binary);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    if (!in) { g_smsg = "Couldn't read " + stem + ".bbs."; return; }
+    const std::vector<std::pair<std::string, std::string>> blocks = fileBlocks(ss.str());
+    if (blocks.empty()) { g_smsg = stem + ".bbs holds no state or routine."; return; }
+    for (auto it = g_new_units.begin(); it != g_new_units.end();) {
+      const bool same_place = it->first.first == chr && it->second.stem == stem && isObj(it->first.second) == isObj(prefix + "x") && isShared(it->first.second) == isShared(prefix + "x");
+      it = same_place ? g_new_units.erase(it) : std::next(it);
+    }
+    g_last_paste = LastPaste{};
+    FileJob& j = g_file_job;
+    j = FileJob{};
+    j.side = r.side;
+    j.chr = chr;
+    j.stem = stem;
+    std::vector<std::string> seen;
+    auto fail = [&](const std::string& why) { j.failed++; if (j.first_fail.empty()) j.first_fail = why; };
+    for (const auto& [name, text] : blocks) {
+      if (name.empty()) { fail("a block without a name"); continue; }
+      if (std::find(seen.begin(), seen.end(), name) != seen.end()) { fail(name + " is in the file twice"); continue; }
+      seen.push_back(name);
+      const std::string key = prefix + name;
+      std::vector<uint8_t> code;
+      std::string err;
+      if (!unitExists(r.side, chr, key)) {
+        const bool routine = trim(text).rfind("beginState", 0) != 0;
+        if (isShared(key) || name.find(" (") != std::string::npos || name.size() > 31) { fail(name + ": the game has no such " + std::string(routine ? "routine" : "state") + " and it can't be added as new"); continue; }
+        if (!assemble(text, name, routine, code, err) || code.size() < 40) { fail(name + ": " + (err.empty() ? std::string("couldn't be read") : err)); continue; }
+        g_new_units[{chr, key}] = NewUnit{stem, std::move(code), routine};
+        j.fresh++;
+        continue;
+      }
+      const int kind = unitKind(r.side, chr, key);
+      const std::vector<uint8_t> today = todayBytes(r.side, chr, key, kind);
+      if (today.empty()) { fail(name + ": the game's own couldn't be read"); continue; }
+      if (!assemble(text, name, routineKind(kind), code, err)) { fail(name + ": " + err); continue; }
+      const std::vector<uint8_t>* on = nullptr;
+      if (routineKind(kind)) { const auto rs = g_rswaps.find(rkeyOf(chr, key)); if (rs != g_rswaps.end()) on = &rs->second.sw.code; }
+      else { const auto sw = g_swaps.find({chr, key}); if (sw != g_swaps.end()) on = &sw->second.code; }
+      if (on ? *on == code : code == today) { j.same++; continue; }
+      FileItem item;
+      item.key = key;
+      item.kind = kind;
+      item.back = code == today;
+      item.code = std::move(code);
+      j.items.push_back(std::move(item));
+    }
+    if (j.items.empty()) { fileJobDone("Loaded "); return; }
+    j.on = true;
+    g_smsg = "Loading " + stem + ".bbs: " + std::to_string(j.items.size()) + " changed blocks to put on...";
+  }
+  void histMark(const std::string& text, const std::string& key);
+  bool fileJobStep(asw_entity* const ents[2]) {
+    FileJob& j = g_file_job;
+    if (!j.on) return false;
+    if (j.side < 0 || j.side > 1 || !ents[j.side] || sideChr(ents[j.side]) != j.chr) {
+      j.failed += static_cast<int>(j.items.size() - j.at);
+      if (j.first_fail.empty()) j.first_fail = "the fighter changed before the rest was put on";
+      fileJobDone("Stopped ");
+      return true;
+    }
+    const ULONGLONG t0 = GetTickCount64();
+    for (int n = 0; j.at < j.items.size() && n < 4 && GetTickCount64() - t0 < 6; n++, j.at++) {
+      FileItem& item = j.items[j.at];
+      for (int i = 0; i < 2; i++)
+        if (ents[i] && !g_states[i].buf) readStates(ents[i], g_states[i]);
+      SReq one;
+      one.t = SReq::Version;
+      one.side = j.side;
+      one.state = item.key;
+      one.folder = item.back ? std::string() : "file:" + j.stem;
+      g_smsg.clear();
+      g_ready_code = item.back ? nullptr : &item.code;
+      versionRequest(one, j.chr, item.kind, ents);
+      g_ready_code = nullptr;
+      if (item.back || g_smsg.rfind("Loaded", 0) == 0) j.loaded++;
+      else { j.failed++; if (j.first_fail.empty()) j.first_fail = g_smsg.empty() ? objName(sharedName(item.key)) + " couldn't be put on" : g_smsg; }
+    }
+    if (j.at >= j.items.size()) { fileJobDone("Loaded "); histMark("Loaded file", std::string()); }
+    else g_smsg = "Loading " + j.stem + ".bbs: " + std::to_string(j.at) + " of " + std::to_string(j.items.size()) + " changed blocks put on...";
+    return true;
+  }
   void handleUnit(const SReq& r, const std::string& chr, asw_entity* const ents[2]) {
     if (r.side < 0 || r.side > 1 || !ents[r.side]) return;
     if (!bbscript::scriptReaderAvailable() || !bbscript::instruction_sizes) return;
     for (int i = 0; i < 2; i++)
       if (ents[i] && !g_states[i].buf) readStates(ents[i], g_states[i]);
+    if (r.t == SReq::File) { wholeFile(r, chr, ents); return; }
     const int kind = unitKind(r.side, chr, r.state);
     if (g_last_paste.chr == chr && g_last_paste.state == r.state) g_last_paste = LastPaste{};
     if (r.t == SReq::Insert || r.t == SReq::Copy || r.t == SReq::Remove || r.t == SReq::Paste) { lineEdit(r, chr, ents); return; }
@@ -3307,8 +3650,14 @@ namespace {
     if (!f) return "Couldn't write " + name + ".txt";
     f << "# StriveLabs Script & boxes edits: box / script / version lines (written by the mod; a load checks each against the game)\n";
     int nb = 0, ns = 0, nv = 0;
+    for (const auto& [k, boxes] : g_shapes) {
+      f << "shape\t" << k.first << "\t" << k.second << "\t";
+      for (size_t j = 0; j < boxes.size(); j++) f << (j ? ";" : "") << static_cast<int>(boxes[j].type) << " " << fnum(boxes[j].x) << " " << fnum(boxes[j].y) << " " << fnum(boxes[j].w) << " " << fnum(boxes[j].h);
+      f << "\n";
+      nb++;
+    }
     for (const auto& [k, ed] : g_edits) {
-      if (sameBox(ed->now, ed->orig)) continue;
+      if (sameBox(ed->now, ed->orig) || g_shapes.count(ShapeKey{k.chr, k.sprite})) continue;
       f << "box\t" << k.chr << "\t" << k.sprite << "\t" << k.index << "\t" << ed->orig.kind << "\t" << fnum(ed->orig.x) << " " << fnum(ed->orig.y) << " "
         << fnum(ed->orig.w) << " " << fnum(ed->orig.h) << "\t" << fnum(ed->now.x) << " " << fnum(ed->now.y) << " " << fnum(ed->now.w) << " " << fnum(ed->now.h)
         << "\t" << ed->label << "\n";
@@ -3317,6 +3666,10 @@ namespace {
     for (const auto& [k, sw] : g_swaps) {
       if (sw.folder.rfind("file:", 0) == 0 || sw.folder.rfind("edit:", 0) == 0) f << "code\t" << k.first << "\t" << k.second << "\t" << sw.folder << "\t" << hexOf(sw.code) << "\t" << ops::flagsText(sw.added) << "\t" << sw.ver << "\n";  // (a file's move: its bytes)
       else f << "version\t" << k.first << "\t" << k.second << "\t" << sw.folder << "\n";
+      nv++;
+    }
+    for (const auto& [k, nu] : g_new_units) {
+      f << "new\t" << k.first << "\t" << k.second << "\t" << nu.stem << "\t" << hexOf(nu.code) << "\t" << (nu.routine ? 1 : 0) << "\n";
       nv++;
     }
     int nr = 0;
@@ -3358,10 +3711,12 @@ namespace {
     std::vector<std::string> chrs;
     std::vector<std::pair<std::string, std::string>> named;
     for (const std::vector<std::string>& c : rows) {
-      if (c.size() < 3 || (c[0] != "box" && c[0] != "script" && c[0] != "version" && c[0] != "code")) continue;
+      if (c.size() < 3 || (c[0] != "box" && c[0] != "script" && c[0] != "version" && c[0] != "code" && c[0] != "shape" && c[0] != "new")) continue;
       chrs.push_back(c[1]);
       if (c[0] == "version" || c[0] == "code") named.push_back({c[1], c[2]});
     }
+    g_file_job = FileJob{};
+    for (auto it = g_new_units.begin(); it != g_new_units.end();) it = std::find(chrs.begin(), chrs.end(), it->first.first) != chrs.end() ? g_new_units.erase(it) : std::next(it);
     for (auto it = g_swaps.begin(); it != g_swaps.end();) {
       if (std::find(chrs.begin(), chrs.end(), it->first.first) == chrs.end() || std::find(named.begin(), named.end(), it->first) != named.end()) { ++it; continue; }
       for (auto e = g_sedits.begin(); e != g_sedits.end();) {
@@ -3374,7 +3729,41 @@ namespace {
       off++;
     }
     for (const std::vector<std::string>& c : rows) {
+      if (c[0] == "new" && c.size() >= 6) {
+        NewUnit nu{c[3], bytesOf(c[4]), c[5] == "1"};
+        if (isShared(c[2]) || c[2].find(" (") != std::string::npos || objName(c[2]).size() > 31 || nu.code.size() < 40 || i32(nu.code.data()) != (nu.routine ? 15 : 0) || cstr(nu.code.data() + 4, 32) != objName(c[2]) || !codeWalks(nu.code)) { bad++; continue; }
+        g_new_units[{c[1], c[2]}] = std::move(nu);
+        nv++;
+        continue;
+      }
+      if (c[0] == "shape" && c.size() >= 4) {
+        std::vector<hitbox> boxes;
+        std::istringstream all(c[3]);
+        std::string one;
+        bool fine = true;
+        while (fine && std::getline(all, one, ';')) {
+          std::istringstream o(one);
+          int kind = -1;
+          hitbox b{};
+          fine = static_cast<bool>(o >> kind >> b.x >> b.y >> b.w >> b.h) && editable(kind) && std::isfinite(b.x) && std::isfinite(b.y) && std::isfinite(b.w) && std::isfinite(b.h);
+          b.type = static_cast<hitbox::box_type>(kind);
+          if (fine) boxes.push_back(b);
+        }
+        if (!fine || boxes.size() > 256) { bad++; continue; }
+        std::stable_sort(boxes.begin(), boxes.end(), [](const hitbox& a, const hitbox& b) { return static_cast<int>(a.type) < static_cast<int>(b.type); });
+        for (auto it = g_edits.lower_bound(Key{c[1], c[2], -1}); it != g_edits.end() && it->first.chr == c[1] && it->first.sprite == c[2];) {
+          apply(*it->second, it->second->orig);
+          const Key k = it->first;
+          g_undo.erase(std::remove_if(g_undo.begin(), g_undo.end(), [&](const UndoStep& u) { return !(u.k < k) && !(k < u.k); }), g_undo.end());
+          it = g_edits.erase(it);
+        }
+        g_shapes[ShapeKey{c[1], c[2]}] = std::move(boxes);
+        g_shapes_dirty = true;
+        nb++;
+        continue;
+      }
       if (c[0] == "box" && c.size() >= 7) {
+        if (g_shapes.count(ShapeKey{c[1], c[2]})) continue;
         auto ed = std::make_shared<Edit>();
         std::istringstream o(c[5]), n(c[6]);
         ed->orig.kind = ed->now.kind = std::atoi(c[4].c_str());
@@ -3493,6 +3882,149 @@ namespace {
     return msg;
   }
 
+  struct BoxVariant { std::string state, sprite, name; };
+  uint32_t boxNameHash(const std::string& n) {
+    uint32_t h = 0;
+    for (const char ch : n) h = h * 137u + static_cast<uint32_t>(static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(ch))));
+    return h;
+  }
+  std::string variantName(const std::string& sprite, const std::string& state) {
+    uint32_t h = 2166136261u;
+    for (const char ch : state) h = (h ^ static_cast<unsigned char>(ch)) * 16777619u;
+    char tail[8];
+    snprintf(tail, sizeof(tail), "_m%04x", static_cast<unsigned>(h & 0xFFFF));
+    return sprite + tail;
+  }
+  bool exportBoxFile(const std::string& chr, std::vector<uint8_t>& U, std::vector<uint8_t>& A, int& changed, int& left, std::string& err, std::vector<BoxVariant>& variants,
+                     const std::set<std::string>& skip) {
+    std::set<uint32_t> hashes;
+    struct Row { std::vector<uint8_t> name; uint32_t hash = 0; std::vector<uint8_t> E; };
+    struct Source { std::vector<uint8_t> E; bool parsed = false; int kinds = 0; size_t counts_at = 0, boxes_at = 0; };
+    std::vector<Row> rows;
+    std::map<std::string, Source> sources;
+    std::set<std::string> taken;
+    bool any_move = false;
+    for (const auto& kv : g_shapes) any_move = any_move || (kv.first.first == chr && isMoveShape(kv.first));
+    const std::string rel = "Chara/" + chr + "/Common/Data/COL_" + chr;
+    const std::wstring w = L"../../../RED/Content/" + std::wstring(rel.begin(), rel.end());
+    std::vector<uint8_t> u, a;
+    if (!pak_mount::readFile(w + L".uexp", u) || !pak_mount::readFile(w + L".uasset", a)) { err = "the game's box file couldn't be read"; return false; }
+    if (u.size() < 0x38 + 0x20) { err = "the box file is too short"; return false; }
+    const uint8_t* P = u.data() + 0x34;
+    const size_t pn = u.size() - 0x38;
+    const uint32_t ds = u32(P + 4), total = u32(P + 8), count = u32(P + 12), name_len = u32(P + 20);
+    if (std::memcmp(P, "FPAC", 4) != 0 || (name_len != 32 && name_len != 64) || count == 0 || count > 20000 || ds != 0x20 + count * (name_len + 16) || ds > total || total != pn) { err = "the box file isn't laid out as expected"; return false; }
+    std::vector<uint8_t> head(P, P + ds), data;
+    for (uint32_t i = 0; i < count; i++) {
+      uint8_t* ent = head.data() + 0x20 + static_cast<size_t>(i) * (name_len + 16);
+      const uint32_t off = u32(ent + name_len + 4), size = u32(ent + name_len + 8);
+      if (static_cast<uint64_t>(ds) + off + size > total) { err = "a box file entry runs past the file"; return false; }
+      std::vector<uint8_t> E(P + ds + off, P + ds + off + size);
+      const std::string name = cstr(ent, static_cast<int>(name_len));
+      size_t p = size >= 6 ? 6 + static_cast<size_t>(u16(E.data() + 4)) * 32 : size;
+      int kinds = 0;
+      size_t counts_at = 0, boxes_at = 0, n = 0;
+      bool parsed = size >= 15 && std::memcmp(E.data(), "JONB", 4) == 0 && p + 7 <= size;
+      if (parsed) {
+        kinds = static_cast<int>(E[p]) - 3;
+        parsed = kinds >= 1 && kinds <= 19 && p + 7 + static_cast<size_t>(kinds) * 2 <= size;
+      }
+      if (parsed) {
+        const size_t recs = static_cast<size_t>(u16(E.data() + p + 1)) * 0x34 + static_cast<size_t>(u16(E.data() + p + 3)) * 0x50 + static_cast<size_t>(u16(E.data() + p + 5)) * 0x134;
+        counts_at = p + 7;
+        boxes_at = counts_at + static_cast<size_t>(kinds) * 2 + recs;
+        for (int k = 0; k < kinds; k++) n += u16(E.data() + counts_at + static_cast<size_t>(k) * 2);
+        parsed = boxes_at + n * sizeof(hitbox) == size;
+      }
+      {
+        std::string low = name;
+        for (auto& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        taken.insert(low);
+      }
+      if (any_move) sources[name] = Source{E, parsed, kinds, counts_at, boxes_at};
+      const auto sh = g_shapes.find(ShapeKey{chr, name});
+      if (sh != g_shapes.end()) {
+        bool fits = parsed;
+        for (const hitbox& b : sh->second) fits = fits && static_cast<int>(b.type) >= 0 && static_cast<int>(b.type) < kinds;
+        if (!fits) left++;
+        else {
+          int counts[19] = {};
+          for (const hitbox& b : sh->second) counts[static_cast<int>(b.type)]++;
+          E.resize(boxes_at);
+          for (int k = 0; k < kinds; k++) { const uint16_t m = static_cast<uint16_t>(counts[k]); std::memcpy(E.data() + counts_at + static_cast<size_t>(k) * 2, &m, 2); }
+          const uint8_t* from = reinterpret_cast<const uint8_t*>(sh->second.data());
+          E.insert(E.end(), from, from + sh->second.size() * sizeof(hitbox));
+          changed++;
+        }
+      } else {
+        for (auto it = g_edits.lower_bound(Key{chr, name, -1}); it != g_edits.end() && it->first.chr == chr && it->first.sprite == name; ++it) {
+          const Edit& ed = *it->second;
+          if (sameBox(ed.now, ed.orig)) continue;
+          if (!parsed || it->first.index < 0 || static_cast<size_t>(it->first.index) >= n) { left++; continue; }
+          hitbox b;
+          uint8_t* at = E.data() + boxes_at + static_cast<size_t>(it->first.index) * sizeof(hitbox);
+          std::memcpy(&b, at, sizeof(hitbox));
+          if (static_cast<int>(b.type) != ed.orig.kind || !same(b, ed.orig)) { left++; continue; }
+          put(&b, ed.now);
+          std::memcpy(at, &b, sizeof(hitbox));
+          changed++;
+        }
+      }
+      Row row;
+      row.name.assign(ent, ent + name_len);
+      row.hash = u32(ent + name_len + 12);
+      hashes.insert(row.hash);
+      row.E = std::move(E);
+      rows.push_back(std::move(row));
+    }
+    for (const auto& [key, boxes] : g_shapes) {
+      if (key.first != chr || !isMoveShape(key) || skip.count(key.second)) continue;
+      const std::string sprite = shapeSprite(key), state = shapeState(key), vname = variantName(sprite, state);
+      std::string vlow = vname;
+      for (auto& ch : vlow) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      const auto src = sources.find(sprite);
+      bool fits = src != sources.end() && src->second.parsed && vname.size() < name_len && vname.size() <= 31 && !taken.count(vlow) && !hashes.count(boxNameHash(vname)) && boxes.size() <= 256;
+      for (const hitbox& b : boxes) fits = fits && static_cast<int>(b.type) >= 0 && static_cast<int>(b.type) < src->second.kinds;
+      if (!fits) { left++; continue; }
+      taken.insert(vlow);
+      hashes.insert(boxNameHash(vname));
+      int counts[19] = {};
+      for (const hitbox& b : boxes) counts[static_cast<int>(b.type)]++;
+      Row row;
+      row.name.assign(name_len, 0);
+      std::memcpy(row.name.data(), vname.data(), vname.size());
+      row.hash = boxNameHash(vname);
+      row.E.assign(src->second.E.begin(), src->second.E.begin() + static_cast<std::ptrdiff_t>(src->second.boxes_at));
+      for (int k = 0; k < src->second.kinds; k++) { const uint16_t m = static_cast<uint16_t>(counts[k]); std::memcpy(row.E.data() + src->second.counts_at + static_cast<size_t>(k) * 2, &m, 2); }
+      const uint8_t* from = reinterpret_cast<const uint8_t*>(boxes.data());
+      row.E.insert(row.E.end(), from, from + boxes.size() * sizeof(hitbox));
+      rows.push_back(std::move(row));
+      variants.push_back({state, sprite, vname});
+      changed++;
+    }
+    if (!changed) return true;
+    std::stable_sort(rows.begin(), rows.end(), [](const Row& x, const Row& y) { return x.hash < y.hash; });
+    const uint32_t new_count = static_cast<uint32_t>(rows.size()), new_ds = 0x20 + new_count * (name_len + 16);
+    std::vector<uint8_t> out_head(P, P + 0x20);
+    out_head.resize(new_ds, 0);
+    for (uint32_t i = 0; i < new_count; i++) {
+      uint8_t* ent = out_head.data() + 0x20 + static_cast<size_t>(i) * (name_len + 16);
+      const uint32_t new_off = static_cast<uint32_t>(data.size()), new_size = static_cast<uint32_t>(rows[i].E.size());
+      std::memcpy(ent, rows[i].name.data(), name_len);
+      std::memcpy(ent + name_len, &i, 4);
+      std::memcpy(ent + name_len + 4, &new_off, 4);
+      std::memcpy(ent + name_len + 8, &new_size, 4);
+      std::memcpy(ent + name_len + 12, &rows[i].hash, 4);
+      data.insert(data.end(), rows[i].E.begin(), rows[i].E.end());
+      while (data.size() % 4) data.push_back(0);
+    }
+    const uint32_t new_total = static_cast<uint32_t>(out_head.size() + data.size());
+    std::memcpy(out_head.data() + 4, &new_ds, 4);
+    std::memcpy(out_head.data() + 8, &new_total, 4);
+    std::memcpy(out_head.data() + 12, &new_count, 4);
+    out_head.insert(out_head.end(), data.begin(), data.end());
+    return script_pak::wrapPayload(u, a, out_head, U, A, err);
+  }
   std::string exportScriptPak(int side, asw_entity* const ents[2]) {
     if (side < 0 || side > 1 || !ents[side]) return "No fighter to export.";
     if (!pak_mount::found()) return "Can't export: the game's pak mount wasn't found (see combo_log.txt).";
@@ -3521,6 +4053,12 @@ namespace {
       e.now = ed.now;
       files[common_obj ? 2 : isObj(k.state) ? 1 : 0].edits.push_back(std::move(e));
     }
+    for (const auto& [k, nu] : g_new_units) {
+      if (k.first != chr || isShared(k.second)) continue;
+      script_pak::Block b{nu.routine ? 15 : 0, objName(k.second), nu.code};
+      b.add = true;
+      files[isObj(k.second) ? 1 : 0].swaps.push_back(std::move(b));
+    }
     int prepost = 0;
     for (const auto& [k, r] : g_rswaps) {
       if (r.sw.code.size() < 40 || (k.first != "CMN" && k.first != chr)) continue;
@@ -3539,8 +4077,28 @@ namespace {
     if (prepost) log.push_back(std::to_string(prepost) + " pre/post routines left out: the pak export only rebuilds moves and plain routines");
     if (other_layout) log.push_back(std::to_string(other_layout) + " value edits left out: they were made on the game's own lines of a move whose changed copy is exported");
     if (no_copy) log.push_back(std::to_string(no_copy) + " value edits left out: they were made on the lines of a changed copy that isn't loaded any more, and the game's own move is exported");
+    int boxes = 0, boxes_left = 0;
+    std::vector<uint8_t> bu, ba;
+    std::vector<BoxVariant> variants;
+    bool boxes_any = false, boxes_failed = false;
+    {
+      for (const auto& kv : g_shapes) boxes_any = boxes_any || kv.first.first == chr;
+      for (const auto& kv : g_edits) boxes_any = boxes_any || (kv.first.chr == chr && !sameBox(kv.second->now, kv.second->orig));
+      std::string berr;
+      if (boxes_any && !exportBoxFile(chr, bu, ba, boxes, boxes_left, berr, variants, std::set<std::string>())) {
+        log.push_back("COL_" + chr + ": " + berr + ", box changes left out");
+        boxes = 0;
+        boxes_left++;
+        boxes_failed = true;
+        variants.clear();
+      }
+    }
+    std::set<std::string> renamed_ok;
     for (File& f : files) {
-      if (f.swaps.empty() && f.edits.empty()) continue;
+      const bool file_obj = &f == &files[1];
+      bool wants_rename = false;
+      for (const BoxVariant& bv : variants) wants_rename = wants_rename || (&f != &files[2] && isObj(bv.state) == file_obj);
+      if (f.swaps.empty() && f.edits.empty() && !wants_rename) continue;
       const int asked = static_cast<int>(f.swaps.size() + f.edits.size());
       const std::string rel = "Chara/" + f.folder + "/Common/Data/" + f.base;
       const std::wstring w = L"../../../RED/Content/" + std::wstring(rel.begin(), rel.end());
@@ -3552,15 +4110,30 @@ namespace {
       }
       script_pak::Result r;
       std::string err;
-      if (!script_pak::rebuild(u, a, bbscript::instruction_sizes, static_cast<int>(bbscript::opcode::MAX), f.swaps, f.edits, r, err)) {
+      if (f.swaps.empty() && f.edits.empty()) { r.uexp = u; r.uasset = a; }
+      else if (!script_pak::rebuild(u, a, bbscript::instruction_sizes, static_cast<int>(bbscript::opcode::MAX), f.swaps, f.edits, r, err)) {
         log.push_back(f.base + ": " + err + ", " + std::to_string(asked) + " changes left out");
         left += asked;
-        continue;
+        if (!wants_rename) continue;
+        r = script_pak::Result{};
+        r.uexp = u;
+        r.uasset = a;
       }
       for (const std::string& s : r.left_out) log.push_back(f.base + ": left out: " + s);
       left += static_cast<int>(r.left_out.size());
       for (const std::string& s : r.notes) log.push_back(f.base + ": " + s);
-      if (r.blocks + r.lines == 0) continue;
+      int renamed_here = 0;
+      for (const BoxVariant& bv : variants) {
+        if (&f == &files[2] || isObj(bv.state) != file_obj) continue;
+        const int n = script_pak::renameSprites(r.uexp, bbscript::instruction_sizes, static_cast<int>(bbscript::opcode::MAX), objName(bv.state), bv.sprite, bv.name);
+        if (n > 0) {
+          renamed_here++;
+          renamed_ok.insert(moveShapeName(bv.sprite, bv.state));
+          log.push_back(f.base + ": " + objName(bv.state) + " shows " + bv.sprite + " as " + bv.name + " (its own boxes), " + std::to_string(n) + " sprite lines of its own (lines in routines it calls keep " + bv.sprite + ")");
+        } else
+          log.push_back(f.base + ": " + objName(bv.state) + "'s own boxes for " + bv.sprite + " left out: " + (n < 0 ? "the move wasn't found in the script file" : "the move doesn't name that sprite in its own lines"));
+      }
+      if (r.blocks + r.lines + renamed_here == 0) continue;
       (&f == &files[2] ? routines : moves) += r.blocks;
       lines += r.lines;
       log.push_back(f.base + ": " + std::to_string(r.blocks) + (&f == &files[2] ? " shared routines" : " moves and routines") + " replaced, " + std::to_string(r.lines) + " lines changed, " +
@@ -3574,6 +4147,36 @@ namespace {
       pak.push_back({"RED/Content/" + rel + ".uasset", r.uasset});
       pak.push_back({"RED/Content/" + rel + ".uexp", r.uexp});
     }
+    int moves_left = 0;
+    {
+      std::set<std::string> skip;
+      for (const BoxVariant& bv : variants)
+        if (!renamed_ok.count(moveShapeName(bv.sprite, bv.state))) skip.insert(moveShapeName(bv.sprite, bv.state));
+      moves_left = static_cast<int>(skip.size());
+      if (!skip.empty()) {
+        std::string berr;
+        std::vector<BoxVariant> again;
+        boxes = 0;
+        boxes_left = 0;
+        bu.clear();
+        ba.clear();
+        if (!exportBoxFile(chr, bu, ba, boxes, boxes_left, berr, again, skip)) { log.push_back("COL_" + chr + ": " + berr + ", box changes left out"); boxes = 0; boxes_left++; boxes_failed = true; }
+        log.push_back("COL_" + chr + ": " + std::to_string(moves_left) + " move-only box sets left out (see the lines above)");
+      }
+      if (boxes_left && !boxes_failed) log.push_back("COL_" + chr + ": " + std::to_string(boxes_left) + " box changes left out: the game's file doesn't hold the box they were made on");
+      if (boxes && !bu.empty()) {
+        const std::string rel = "Chara/" + chr + "/Common/Data/COL_" + chr;
+        log.push_back("COL_" + chr + ": " + std::to_string(boxes) + " box changes, " + std::to_string(bu.size()) + " bytes");
+        const std::filesystem::path loose = out / "RED" / "Content" / std::filesystem::path(rel).parent_path();
+        std::filesystem::create_directories(loose, ec);
+        for (const auto& [ext, data] : {std::pair<const char*, const std::vector<uint8_t>*>{".uexp", &bu}, {".uasset", &ba}}) {
+          std::ofstream o(loose / ("COL_" + chr + ext), std::ios::binary | std::ios::trunc);
+          o.write(reinterpret_cast<const char*>(data->data()), static_cast<std::streamsize>(data->size()));
+        }
+        pak.push_back({"RED/Content/" + rel + ".uasset", ba});
+        pak.push_back({"RED/Content/" + rel + ".uexp", bu});
+      } else boxes = 0;
+    }
     auto writeLog = [&]() {
       std::ofstream o(out / "export_log.txt", std::ios::trunc);
       for (const std::string& l : log) o << l << "\n";
@@ -3581,8 +4184,8 @@ namespace {
     if (pak.empty()) {
       writeLog();
       for (const std::string& l : log) COMBO_LOG("script & boxes: export pak: " + l);
-      return left ? "Nothing exported: " + std::to_string(left) + " changes didn't fit the game's file (see StriveLabs_scripts/export/" + chr + "/export_log.txt)."
-                  : "Nothing to export: " + chr + " has no script changes.";
+      return left + boxes_left ? "Nothing exported: " + std::to_string(left + boxes_left) + " changes didn't fit the game's file (see StriveLabs_scripts/export/" + chr + "/export_log.txt)."
+                  : "Nothing to export: " + chr + " has no script or box changes.";
     }
     const std::filesystem::path file = out / (chr + "_script_P.pak");
     std::string why;
@@ -3606,7 +4209,9 @@ namespace {
            (other_layout ? ". " + std::to_string(other_layout) + (other_layout == 1 ? " value edit isn't" : " value edits aren't") + " in it: made on the game's own lines of a move, while the pak has your changed copy of it" : std::string()) +
            (no_copy ? ". " + std::to_string(no_copy) + (no_copy == 1 ? " value edit isn't" : " value edits aren't") + " in it: made on a changed copy that isn't loaded any more, while the pak has the game's own move" : std::string()) +
            (no_sig ? ". The .sig wasn't copied (see export_log.txt)" : std::string()) +
-           ". Box edits aren't in it.";
+           (boxes ? ". " + std::to_string(boxes) + (boxes == 1 ? " box change is" : " box changes are") + " in it" : std::string()) +
+           (boxes_left ? ". " + std::to_string(boxes_left) + (boxes_left == 1 ? " box change was" : " box changes were") + " left out (see export_log.txt)" : std::string()) +
+           (moves_left ? ". " + std::to_string(moves_left) + (moves_left == 1 ? " move-only box set was" : " move-only box sets were") + " left out (see export_log.txt)" : std::string()) + ".";
   }
 
   bool sEdited(const std::string& chr, const std::string& state, int offset, bool copy) {
@@ -3615,6 +4220,11 @@ namespace {
     return false;
   }
 
+  std::string moveKeyOf(const SideView& s) {
+    if (s.state.empty()) return {};
+    if (s.object < 0) return std::find(s.states.begin(), s.states.end(), s.state) != s.states.end() ? s.state : std::string();
+    return {};
+  }
   void handle(const Req& r, asw_entity* const ents[2], View& v) {
     switch (r.t) {
       case Req::Set:
@@ -3626,6 +4236,38 @@ namespace {
         hitbox* p = &e->hitboxes[r.index];
         const int kind = static_cast<int>(p->type);
         if (!editable(kind) || kind != s.boxes[static_cast<size_t>(r.index)].kind) return;
+        {
+          const std::string cur_move = moveKeyOf(s);
+          if (!r.move.empty() && (r.move != cur_move || !orig_ReadBoxes)) { v.status = "The move changed before that: pause first."; return; }
+          auto sh = cur_move.empty() ? g_shapes.end() : g_shapes.find(ShapeKey{s.chr, moveShapeName(s.sprite, cur_move)});
+          if (sh == g_shapes.end() && r.t == Req::Set && !r.move.empty()) {
+            const int total = boxCount(e);
+            if (total != static_cast<int>(s.boxes.size())) return;
+            const Col* col = colOf(e);
+            const ColSprite* fe = nullptr;
+            if (col) {
+              const uint8_t* game_boxes = gameBoxes(reinterpret_cast<const uint8_t*>(e->hitboxes));
+              for (const auto& kv : col->sprites) if (reinterpret_cast<const uint8_t*>(kv.second.boxes) == game_boxes) { fe = &kv.second; break; }
+              const auto named = col->sprites.find(s.sprite);
+              if (fe && (named == col->sprites.end() || named->second.rec != fe->rec || g_old_map.count(fe->rec))) fe = nullptr;
+            }
+            if (!fe || g_shape_full) { v.status = "This sprite can't get its own boxes for this move right now (4.09 hurtboxes on, or its boxes don't match its file)."; return; }
+            sh = g_shapes.emplace(ShapeKey{s.chr, moveShapeName(s.sprite, cur_move)}, std::vector<hitbox>(e->hitboxes, e->hitboxes + total)).first;
+            g_shapes_dirty = true;
+            COMBO_LOG("script & boxes: " + s.sprite + " has its own boxes in " + objName(cur_move) + " from here on");
+          }
+          if (sh == g_shapes.end()) sh = g_shapes.find(ShapeKey{s.chr, s.sprite});
+          if (sh != g_shapes.end()) {
+            if (r.t == Req::Reset) { v.status = "This sprite has added, removed or retyped boxes, or its own boxes for this move: Reset sprite puts all of it back."; return; }
+            if (r.index >= static_cast<int>(sh->second.size()) || static_cast<int>(sh->second[static_cast<size_t>(r.index)].type) != kind) return;
+            hitbox& b = sh->second[static_cast<size_t>(r.index)];
+            b.x = r.b.x; b.y = r.b.y; b.w = r.b.w; b.h = r.b.h;
+            for (ShapeCopy& c : g_shape_copies)
+              if (c.live && c.key == sh->first && c.rec.size() >= c.boxes_at + sh->second.size() * sizeof(hitbox)) put(shapeBoxes(c) + r.index, r.b);
+            return;
+          }
+        }
+        if (shapeCopyAt(reinterpret_cast<const uint8_t*>(e->hitboxes))) return;
         const Key k{s.chr, s.sprite, r.index};
         if (r.t == Req::Reset && g_edits.find(k) == g_edits.end()) return;
         int nth = 0;
@@ -3650,6 +4292,11 @@ namespace {
         for (int j = 0; j < r.index; j++) if (static_cast<int>(e->hitboxes[j].type) == kind) nth++;
         const Col* col = colOf(e);
         if (!col) { v.status = "The fighter's box file wasn't found: nothing copied."; COMBO_LOG("script & boxes: " + v.status); return; }
+        if (g_shapes.count(ShapeKey{s.chr, s.sprite}) || (!moveKeyOf(s).empty() && g_shapes.count(ShapeKey{s.chr, moveShapeName(s.sprite, moveKeyOf(s))}))) {
+          v.status = "This sprite has added, removed or retyped boxes, or its own boxes for this move, so its boxes can't be copied to other frames.";
+          COMBO_LOG("script & boxes: " + v.status);
+          return;
+        }
         {
           bool old_boxes = gameBoxes(reinterpret_cast<const uint8_t*>(e->hitboxes)) != reinterpret_cast<const uint8_t*>(e->hitboxes);
           if (g_old_live.load(std::memory_order_relaxed))
@@ -3684,7 +4331,7 @@ namespace {
         for (const std::string& name : r.to) {
           if (name == s.sprite) continue;
           auto sp = col->sprites.find(name);
-          if (sp == col->sprites.end() || sp->second.counts[kind] <= nth) { without++; continue; }
+          if (sp == col->sprites.end() || sp->second.counts[kind] <= nth || g_shapes.count(ShapeKey{chrOf(name), name})) { without++; continue; }
           int idx = nth;
           for (int k = 0; k < kind; k++) idx += sp->second.counts[k];
           hitbox* p = sp->second.boxes + idx;
@@ -3706,8 +4353,88 @@ namespace {
         if (!r.join) COMBO_LOG("script & boxes: " + v.status);
         return;
       }
+      case Req::Add:
+      case Req::Remove:
+      case Req::Kind: {
+        if (r.side < 0 || r.side > 1 || !ents[r.side]) return;
+        const SideView& s = v.side[r.side];
+        asw_entity* e = ents[r.side];
+        if (s.sprite != r.sprite) { v.status = "The sprite changed before that: pause first."; return; }
+        if (!orig_ReadBoxes) { v.status = "The game's box reader wasn't found, so boxes can't be added, removed or retyped."; return; }
+        const int total = boxCount(e);
+        if (total < 0 || total != static_cast<int>(s.boxes.size())) return;
+        if (r.t != Req::Add && (r.index < 0 || r.index >= total)) return;
+        const Col* col = colOf(e);
+        if (!col) { v.status = "The fighter's box file wasn't found: nothing changed."; COMBO_LOG("script & boxes: " + v.status); return; }
+        const uint8_t* game_boxes = gameBoxes(reinterpret_cast<const uint8_t*>(e->hitboxes));
+        const ColSprite* fe = nullptr;
+        for (const auto& kv : col->sprites) if (reinterpret_cast<const uint8_t*>(kv.second.boxes) == game_boxes) { fe = &kv.second; break; }
+        const auto named = col->sprites.find(s.sprite);
+        if (!fe || named == col->sprites.end() || named->second.rec != fe->rec) { v.status = "This sprite's boxes don't match its file right now: nothing changed."; COMBO_LOG("script & boxes: " + v.status); return; }
+        if (g_old_map.count(fe->rec)) { v.status = "Set Hurtboxes When Hit Or Blocking to Current first: this sprite uses the Ver. 4.09 hurtboxes now, so nothing changed."; return; }
+        const int kinds = shapeKinds(*fe);
+        const int kind = r.t == Req::Remove ? 0 : r.fields;
+        if (r.t != Req::Remove && (kind < 0 || kind >= kinds || !editable(kind))) { v.status = "This sprite's entry has no room for that box type."; return; }
+        const std::string cur_move = moveKeyOf(s);
+        const bool to_move = !cur_move.empty() && (r.move == cur_move || g_shapes.count(ShapeKey{s.chr, moveShapeName(s.sprite, cur_move)}));
+        if (!r.move.empty() && !to_move) { v.status = "The move changed before that: pause first."; return; }
+        const ShapeKey key{s.chr, to_move ? moveShapeName(s.sprite, cur_move) : s.sprite};
+        std::vector<hitbox> boxes;
+        const auto had = g_shapes.find(key);
+        if (had != g_shapes.end()) {
+          const ShapeCopy* on = shapeCopyAt(reinterpret_cast<const uint8_t*>(e->hitboxes));
+          if (!on || !on->live || on->key != key || static_cast<int>(had->second.size()) != total) {
+            v.status = g_shape_full ? "Too many box layouts were made this session: restart the game to change this sprite's boxes again." : "This sprite's changed boxes aren't on it right now: nothing changed.";
+            return;
+          }
+          boxes = had->second;
+        } else boxes.assign(e->hitboxes, e->hitboxes + total);
+        if (r.t == Req::Add) {
+          if (boxes.size() >= 256) { v.status = "A sprite takes 256 boxes at most."; return; }
+          hitbox nb{};
+          const hitbox* like = nullptr;
+          for (const hitbox& b : boxes) if (static_cast<int>(b.type) == kind) like = &b;
+          if (r.index >= 0 && r.index < total) like = &boxes[static_cast<size_t>(r.index)];
+          if (!like && !boxes.empty()) like = &boxes.front();
+          if (like) { nb = *like; nb.x += 20; nb.y -= 20; }
+          else { nb.x = -60; nb.y = -220; nb.w = 120; nb.h = 120; }
+          nb.type = static_cast<hitbox::box_type>(kind);
+          boxes.push_back(nb);
+        } else if (r.t == Req::Remove) {
+          boxes.erase(boxes.begin() + r.index);
+        } else {
+          if (static_cast<int>(boxes[static_cast<size_t>(r.index)].type) == kind) return;
+          boxes[static_cast<size_t>(r.index)].type = static_cast<hitbox::box_type>(kind);
+        }
+        std::stable_sort(boxes.begin(), boxes.end(), [](const hitbox& a, const hitbox& b) { return static_cast<int>(a.type) < static_cast<int>(b.type); });
+        for (auto it = g_edits.lower_bound(Key{s.chr, s.sprite, -1}); !to_move && it != g_edits.end() && it->first.chr == s.chr && it->first.sprite == s.sprite;) {
+          apply(*it->second, it->second->orig);
+          const Key k = it->first;
+          g_undo.erase(std::remove_if(g_undo.begin(), g_undo.end(), [&](const UndoStep& u) { return !(u.k < k) && !(k < u.k); }), g_undo.end());
+          it = g_edits.erase(it);
+        }
+        std::vector<hitbox> game(fe->boxes, fe->boxes + [&] { int m = 0; for (int k = 0; k < 19; k++) m += fe->counts[k]; return m; }());
+        if (to_move)
+          if (const auto all = g_shapes.find(ShapeKey{s.chr, s.sprite}); all != g_shapes.end()) game = all->second;
+        if (sameShape(boxes, game)) g_shapes.erase(key);
+        else g_shapes[key] = std::move(boxes);
+        g_shapes_dirty = true;
+        const std::string where = s.sprite + (to_move ? " in " + objName(cur_move) + " only" : std::string());
+        v.status = r.t == Req::Add ? std::string("Added a ") + kindName(kind) + " box to " + where + "." : r.t == Req::Remove ? "Removed a box from " + where + "." : std::string("Box type set to ") + kindName(kind) + " on " + where + ".";
+        COMBO_LOG("script & boxes: " + v.status);
+        return;
+      }
       case Req::ResetSprite:
       case Req::ResetAll:
+        if (r.t == Req::ResetSprite && !r.move.empty()) {
+          if (g_shapes.erase(ShapeKey{r.chr, moveShapeName(r.sprite, r.move)})) g_shapes_dirty = true;
+          return;
+        }
+        for (auto it = g_shapes.begin(); it != g_shapes.end();) {
+          if (r.t == Req::ResetSprite && (it->first.first != r.chr || shapeSprite(it->first) != r.sprite)) { ++it; continue; }
+          it = g_shapes.erase(it);
+          g_shapes_dirty = true;
+        }
         for (auto it = g_edits.begin(); it != g_edits.end();) {
           if (r.t == Req::ResetSprite && (it->first.chr != r.chr || it->first.sprite != r.sprite)) { ++it; continue; }
           apply(*it->second, it->second->orig);
@@ -3727,6 +4454,8 @@ namespace {
     struct Box { BoxView orig, now; std::string label; };
     struct Code { std::string folder, note; std::vector<uint8_t> code; std::vector<char> added; int ver = -1; };
     std::map<Key, Box> boxes;
+    std::map<ShapeKey, std::vector<hitbox>> shapes;
+    std::map<std::pair<std::string, std::string>, NewUnit> news;
     std::map<SKey, SEdit> sedits;
     std::map<std::pair<std::string, std::string>, Code> swaps, routines;
   };
@@ -3737,6 +4466,8 @@ namespace {
   std::string g_hist_text, g_hist_key;
   Snap takeSnap() {
     Snap s;
+    s.shapes = g_shapes;
+    s.news = g_new_units;
     for (const auto& [k, ed] : g_edits)
       if (!sameBox(ed->now, ed->orig)) s.boxes[k] = {ed->orig, ed->now, ed->label};
     for (const auto& [k, ed] : g_sedits) {
@@ -3756,7 +4487,12 @@ namespace {
     return true;
   }
   bool sameSnap(const Snap& a, const Snap& b) {
-    if (a.boxes.size() != b.boxes.size() || a.sedits.size() != b.sedits.size()) return false;
+    if (a.boxes.size() != b.boxes.size() || a.sedits.size() != b.sedits.size() || a.shapes.size() != b.shapes.size()) return false;
+    for (auto x = a.shapes.begin(), y = b.shapes.begin(); x != a.shapes.end(); ++x, ++y)
+      if (x->first != y->first || !sameShape(x->second, y->second)) return false;
+    if (a.news.size() != b.news.size()) return false;
+    for (auto x = a.news.begin(), y = b.news.begin(); x != a.news.end(); ++x, ++y)
+      if (x->first != y->first || x->second.stem != y->second.stem || x->second.routine != y->second.routine || x->second.code != y->second.code) return false;
     for (auto x = a.boxes.begin(), y = b.boxes.begin(); x != a.boxes.end(); ++x, ++y)
       if (x->first < y->first || y->first < x->first || !sameBox(x->second.now, y->second.now)) return false;
     for (auto x = a.sedits.begin(), y = b.sedits.begin(); x != a.sedits.end(); ++x, ++y)
@@ -3797,6 +4533,10 @@ namespace {
   }
   void restoreSnap(const Snap& t, asw_entity* const ents[2]) {
     g_last_paste = LastPaste{};
+    g_shapes = t.shapes;
+    g_shapes_dirty = true;
+    g_new_units = t.news;
+    g_file_job = FileJob{};
     std::map<Edit*, BoxView> to;
     for (auto& [k, ed] : g_edits) {
       auto w = t.boxes.find(k);
@@ -3879,6 +4619,7 @@ namespace {
       case SReq::Replace: return name + ": line replaced";
       case SReq::ResetLine: return name + ": line reset";
       case SReq::Reset: return name + ": reset";
+      case SReq::File: return "Loaded file: " + r.folder + ".bbs";
       case SReq::Version:
         if (r.folder.empty()) return name + ": today's version";
         if (r.folder.rfind("file:", 0) == 0) return name + ": loaded " + r.folder.substr(5) + ".bbs";
@@ -4185,6 +4926,7 @@ void exportMove(int side, const std::string& name) {
   { std::lock_guard<std::mutex> lk(g_export_m); g_export_name[side] = name; }
   g_export_state = side;
 }
+void exportWholeFile(int side, bool objects) { exportMove(side, objects ? kWholeObjects : kWholeFighter); }
 void selectState(int side, const std::string& name) {
   if (side < 0 || side > 1) return;
   std::lock_guard<std::mutex> lk(g_sel_m);
@@ -4194,22 +4936,25 @@ void setInline(int side, const std::vector<std::string>& keys) {
   if (side < 0 || side > 1) return;
   std::lock_guard<std::mutex> lk(g_sel_m);
   g_inl_want[side] = keys;
-  if (g_inl_want[side].size() > 16) g_inl_want[side].resize(16);
+  if (g_inl_want[side].size() > 48) g_inl_want[side].resize(48);
 }
 void exportBoxes(int side) { g_export_boxes = side; }
 void exportPak(int side) { g_export_pak = side; }
-void editBox(int side, const std::string& sprite, int index, const BoxView& b, bool undo_point) {
+void editBox(int side, const std::string& sprite, int index, const BoxView& b, bool undo_point, const std::string& move) {
   Req r;
-  r.t = Req::Set; r.side = side; r.sprite = sprite; r.index = index; r.b = b; r.undo_point = undo_point;
+  r.t = Req::Set; r.side = side; r.sprite = sprite; r.move = move; r.index = index; r.b = b; r.undo_point = undo_point;
   ask(std::move(r));
 }
 void resetBox(int side, const std::string& sprite, int index) { Req r; r.t = Req::Reset; r.side = side; r.sprite = sprite; r.index = index; ask(std::move(r)); }
+void addBox(int side, const std::string& sprite, int kind, int like, const std::string& move) { Req r; r.t = Req::Add; r.side = side; r.sprite = sprite; r.move = move; r.index = like; r.fields = kind; ask(std::move(r)); }
+void removeBox(int side, const std::string& sprite, int index, const std::string& move) { Req r; r.t = Req::Remove; r.side = side; r.sprite = sprite; r.move = move; r.index = index; ask(std::move(r)); }
+void setBoxKind(int side, const std::string& sprite, int index, int kind, const std::string& move) { Req r; r.t = Req::Kind; r.side = side; r.sprite = sprite; r.move = move; r.index = index; r.fields = kind; ask(std::move(r)); }
 void copyBox(int side, const std::string& sprite, int index, int fields, const std::vector<std::string>& to, bool join) {
   Req r;
   r.t = Req::Copy; r.side = side; r.sprite = sprite; r.index = index; r.fields = fields; r.to = to; r.join = join;
   ask(std::move(r));
 }
-void resetSprite(const std::string& chr, const std::string& sprite) { Req r; r.t = Req::ResetSprite; r.chr = chr; r.sprite = sprite; ask(std::move(r)); }
+void resetSprite(const std::string& chr, const std::string& sprite, const std::string& move) { Req r; r.t = Req::ResetSprite; r.chr = chr; r.sprite = sprite; r.move = move; ask(std::move(r)); }
 void resetAll() { Req r; r.t = Req::ResetAll; ask(std::move(r)); }
 void setFrames(int side, const std::string& state, int offset, int frames) { SReq r; r.t = SReq::Frames; r.side = side; r.state = state; r.offset = offset; r.value = frames; sask(std::move(r)); }
 void setLevel(int side, const std::string& state, int offset, int level) { SReq r; r.t = SReq::Level; r.side = side; r.state = state; r.offset = offset; r.value = level; sask(std::move(r)); }
@@ -4244,16 +4989,19 @@ void pasteLines(int side, const std::string& state, int offset, const std::strin
 std::vector<int> removalPreview(const std::vector<uint8_t>& code, int offset) {
   std::vector<int> out;
   if (offset < 0 || !bbscript::instruction_sizes) return out;
+  std::shared_lock<std::shared_mutex> db_lk(g_db_m);
   for (size_t p : ops::removedLines(ctx(), code, static_cast<size_t>(offset))) out.push_back(static_cast<int>(p));
   return out;
 }
 std::string linesText(const std::vector<uint8_t>& code, int offset) {
   if (offset < 0 || !bbscript::instruction_sizes) return {};
+  std::shared_lock<std::shared_mutex> db_lk(g_db_m);
   return ops::linesText(ctx(), code, static_cast<size_t>(offset));
 }
 std::vector<std::pair<int, std::string>> insertable() {
   std::vector<std::pair<int, std::string>> out;
   if (!bbscript::instruction_sizes) return out;
+  std::shared_lock<std::shared_mutex> db_lk(g_db_m);
   const ops::Ctx c = ctx();
   for (const auto& [o, in] : g_db.instr) {
     if (in.name.empty() || ops::sizeOf(c, o) < 4) continue;
@@ -4267,6 +5015,7 @@ void setValueKind(int side, const std::string& state, int offset, int field, int
   SReq r; r.t = SReq::Tag; r.side = side; r.state = state; r.offset = offset; r.field = field; r.value = tag; sask(std::move(r));
 }
 std::vector<std::pair<int, std::string>> variables() {
+  std::shared_lock<std::shared_mutex> db_lk(g_db_m);
   std::vector<std::pair<int, std::string>> out(g_db.vars.begin(), g_db.vars.end());
   std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
   return out;
@@ -4289,6 +5038,8 @@ std::vector<std::pair<std::string, std::string>> moveFiles(const std::string& ch
   std::sort(out.begin(), out.end());
   return out;
 }
+void loadWholeFile(int side, const std::string& prefix, const std::string& file) { SReq r; r.t = SReq::File; r.side = side; r.state = prefix; r.folder = file; sask(std::move(r)); }
+void reloadDatabase() { g_db_reload = true; }
 void loadVersion(int side, const std::string& state, const std::string& folder) { SReq r; r.t = SReq::Version; r.side = side; r.state = state; r.folder = folder; sask(std::move(r)); }
 void saveEdits(const std::string& name) { std::lock_guard<std::mutex> lk(g_io_m); g_io_save = name; g_io_when = GetTickCount64(); }
 void loadEdits(const std::string& name) { std::lock_guard<std::mutex> lk(g_io_m); g_io_load = name; g_io_when = GetTickCount64(); }
@@ -4345,6 +5096,11 @@ void setOldHurtboxes(bool on) { g_old_want = on; }
 namespace { bool g_holding = false; }
 void outsideTraining() {
   if (g_old_live.load(std::memory_order_relaxed) || g_old_base[0] || g_old_base[1]) oldBoxesOff();
+  if (g_shape_live.load(std::memory_order_relaxed) || !g_shape_map.empty()) shapesOff(asw_engine::get());
+  g_shape_cols = 0;
+  g_shapes_dirty = !g_shapes.empty();
+  g_file_job = FileJob{};
+  if (!g_keep && !g_holding && !combo_trials::stockFight()) { g_shapes.clear(); g_new_units.clear(); }
   { std::lock_guard<std::mutex> lk(g_io_m); g_io_save.clear(); g_io_load.clear(); }  // (not carried into the next training)
   g_reload_at = 0;
   { std::lock_guard<std::mutex> lk(g_sreq_m); g_sreqs.clear(); }
@@ -4383,6 +5139,7 @@ namespace {
       const std::string sprite(sn, strnlen(sn, 32)), chr = chrOf(sprite);
       auto it = g_edits.lower_bound(Key{chr, sprite, -1});
       if (it == g_edits.end() || it->first.chr != chr || it->first.sprite != sprite) continue;  // (no edits for it: nothing to read)
+      if (shapeCopyAt(reinterpret_cast<const uint8_t*>(e->hitboxes))) continue;
       const int total = boxCount(e);
       if (total >= 0) sync(e, chr, sprite, total);
     }
@@ -4446,7 +5203,7 @@ void tick() {
         for (hitbox* p : ed.at) if (writable(p, sizeof(hitbox)) && static_cast<int>(p->type) == ed.orig.kind && same(*p, ed.now)) put(p, ed.orig);
         ed.at.clear();
       }
-      if (!g_keep) { g_edits.clear(); g_undo.clear(); g_sedits.clear(); g_swaps.clear(); g_rswaps.clear(); g_hist.clear(); g_hist_at = 0; g_hist_dirty = false; }
+      if (!g_keep) { g_new_units.clear(); g_shapes.clear(); g_edits.clear(); g_undo.clear(); g_sedits.clear(); g_swaps.clear(); g_rswaps.clear(); g_hist.clear(); g_hist_at = 0; g_hist_dirty = false; }
     }
     {
       static unsigned files_load = ~0u;
@@ -4476,8 +5233,29 @@ void tick() {
       synced = GetTickCount64();
       g_code_gen++;
     }
+    if (g_db_reload.exchange(false)) {
+      const auto db = g_dir / "db";
+      {
+        std::unique_lock<std::shared_mutex> db_lk(g_db_m);
+        g_db = Db{};
+        g_db.ok = readRon(db / "GGSTRonRemake.ron");
+        readLabels(db / "labels.json");
+        if (g_db.ok) readDescs(db / "idNameWithDescription.json");
+      }
+      const std::string note = g_db.ok ? std::to_string(g_db.instr.size()) + " instructions (BBScriptDX's database)"
+                                       : "No instruction database (StriveLabs_scripts/db/GGSTRonRemake.ron): instructions show as numbers.";
+      { std::lock_guard<std::mutex> lk(g_m); g_view.db = g_db.ok; g_view.db_note = note; }
+      g_smsg = "Database read again: " + note;
+      g_sel_cache[0] = Sel{};
+      g_sel_cache[1] = Sel{};
+      g_cache[0] = Cache{};
+      g_cache[1] = Cache{};
+      g_code_gen++;
+      COMBO_LOG("script & boxes: " + g_smsg);
+    }
     if (!g_pending.empty()) resolvePending(ents);
     oldBoxesTick(ents, fresh);
+    shapesTick(engine, ents, fresh);
   }
   histStart();
   {  // Script edits asked for by the UI
@@ -4569,6 +5347,7 @@ void tick() {
       if (!g_open) g_smsg.clear();
     }
     if (!sreqs.empty()) { linkSigs(); g_code_gen++; }
+    if (fileJobStep(ents)) { linkSigs(); g_code_gen++; }
   }
   if (g_open || std::any_of(g_sedits.begin(), g_sedits.end(), [](const auto& kv) { return isObj(kv.first.state); }) ||
       std::any_of(g_swaps.begin(), g_swaps.end(), [](const auto& kv) { return isObj(kv.first.second); }) ||
@@ -4841,6 +5620,9 @@ void tick() {
       const std::string status_was = v.status;
       handle(r, shown, v);
       if (r.t == Req::Set) histMark("Box changed: " + r.sprite, "b|" + r.sprite + "|" + std::to_string(r.index));
+      else if (r.t == Req::Add) histMark("Box added: " + r.sprite);
+      else if (r.t == Req::Remove) histMark("Box removed: " + r.sprite);
+      else if (r.t == Req::Kind) histMark("Box type changed: " + r.sprite);
       else if (r.t == Req::Reset) histMark("Box reset: " + r.sprite);
       else if (r.t == Req::Copy) histMark(v.status != status_was && v.status.rfind("Copied", 0) == 0 ? v.status : "Box copied: " + r.sprite, r.join ? "b|" + r.sprite + "|" + std::to_string(r.index) : std::string());
       else if (r.t == Req::ResetSprite) histMark("Boxes reset: " + r.sprite);
@@ -4859,7 +5641,15 @@ void tick() {
         b.edited = true;
         b.ox = o.x; b.oy = o.y; b.ow = o.w; b.oh = o.h;
       }
+      s.move_key = moveKeyOf(s);
+      s.move_boxes = !s.move_key.empty() && g_shapes.count(ShapeKey{s.chr, moveShapeName(s.sprite, s.move_key)}) != 0;
+      s.shaped = s.move_boxes || g_shapes.count(ShapeKey{s.chr, s.sprite}) != 0;
+      s.can_shape = orig_ReadBoxes != nullptr;
     }
+    for (const auto& kv : g_shapes)
+      v.edits.push_back({kv.first.first, shapeSprite(kv.first), isMoveShape(kv.first) ? "its own boxes in " + objName(shapeState(kv.first)) : std::string("boxes added, removed or retyped"), shapeState(kv.first)});
+    v.new_units.clear();
+    for (const auto& kv : g_new_units) v.new_units.push_back(kv.first.first + " " + kv.first.second + " (" + kv.second.stem + ".bbs)");
     for (const auto& kv : g_edits) {
       if (sameBox(kv.second->now, kv.second->orig)) continue;
       if (v.edits.empty() || v.edits.back().chr != kv.first.chr || v.edits.back().sprite != kv.first.sprite) v.edits.push_back({kv.first.chr, kv.first.sprite, ""});
@@ -4894,6 +5684,57 @@ void tick() {
     if (which == 0) {
       std::string state_name;
       { std::lock_guard<std::mutex> lk(g_export_m); state_name.swap(g_export_name[side]); }
+      if (state_name == kWholeFighter || state_name == kWholeObjects) {
+        const bool objects = state_name == kWholeObjects;
+        const std::string fchr = sideChr(ents[side]);
+        std::vector<std::string> keys;
+        if (objects) {
+          for (const std::string& n : s.obj_states) keys.push_back(kObjectPrefix + n);
+          for (const std::string& n : s.obj_routines) keys.push_back(kObjectPrefix + n);
+        } else {
+          keys = s.states;
+          keys.insert(keys.end(), s.routines.begin(), s.routines.end());
+        }
+        if (keys.empty()) { v.status = objects ? (s.obj_note.empty() ? std::string(kEfWait) : s.obj_note) : std::string("No script to export."); continue; }
+        std::string text;
+        int done = 0, missed = 0;
+        std::string first_missed;
+        for (const std::string& key : keys) {
+          const URef eu = unitOf(fchr, key);
+          const uint8_t* start = moveStart(side, eu.chr, eu.state);
+          const std::vector<uint8_t> code = start ? unitBytes(start) : std::vector<uint8_t>();
+          if (code.empty()) { missed++; if (first_missed.empty()) first_missed = objName(key); continue; }
+          text += ops::textOf(ctx(), code);
+          if (!text.empty() && text.back() != '\n') text += '\n';
+          done++;
+        }
+        int fresh = 0;
+        for (const auto& [nk, nu] : g_new_units) {
+          if (nk.first != fchr || isObj(nk.second) != objects || isShared(nk.second)) continue;
+          text += ops::textOf(ctx(), nu.code);
+          if (!text.empty() && text.back() != '\n') text += '\n';
+          fresh++;
+        }
+        if (!done) { v.status = "No script to export."; continue; }
+        const std::filesystem::path dir = objects ? g_dir / fchr / "objects" : g_dir / fchr;
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        const std::filesystem::path bbs = dir / (fchr + (objects ? "_objects_whole.bbs" : "_whole.bbs"));
+        std::string kept;
+        if (!keepOld(bbs, text, kept)) {
+          v.status = "Couldn't keep a copy of the old " + bbs.filename().string() + ", so it wasn't written over: nothing exported.";
+          COMBO_LOG("script & boxes: " + v.status);
+          continue;
+        }
+        writeFile(bbs, text, v.status);
+        if (v.status.rfind("Saved", 0) == 0) {
+          v.status += ": " + std::to_string(done) + " moves and routines" + (fresh ? ", " + std::to_string(fresh) + " new" : std::string()) +
+                      (missed ? ", " + std::to_string(missed) + " couldn't be read (" + first_missed + ")" : std::string()) +
+                      (kept.empty() ? std::string() : " (the old file is kept as " + kept + ")");
+          COMBO_LOG("script & boxes: " + v.status);
+        }
+        continue;
+      }
       if (state_name.empty()) state_name = s.selected;
       if (state_name.empty()) { v.status = "Nothing is picked to export: click a move in the list once, then Export."; continue; }
       const bool opened = state_name == s.selected;

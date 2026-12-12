@@ -4,6 +4,7 @@
 
 #include <Windows.h>
 #include <Psapi.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -285,6 +286,59 @@ namespace pak_mount {
       COMBO_LOG("pak read: reading a file from the game's own paks failed, so reading the game's own copy of a file is off until the game restarts");
     }
     return ok;
+  }
+
+  namespace {
+    bool guardedExists(PakManager* m, const wchar_t* path, bool& out) {
+      __try { out = slot<bool (*)(PakManager*, const wchar_t*)>(m, kExists)(m, path); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    }
+  }
+
+  int pakCount() {
+    if (!g_reader) return 0;
+    const PakManager* m = g_mount->pak;
+    return readable(m, sizeof(PakManager)) ? m->num : 0;
+  }
+
+  bool winningPak(const std::wstring& path, std::string& name, bool& mod) {
+    name.clear();
+    mod = false;
+    if (!g_reader || g_own_failed) return false;
+    PakManager* m = g_mount->pak;
+    if (paks(m).empty() || !readable(m, kManagerCopy)) return false;
+    if (g_lock_at < 0) g_lock_at = findLock(m);
+    if (g_lock_at < 0) return false;
+    std::vector<PakEntry> all(m->data, m->data + m->num);
+    std::stable_sort(all.begin(), all.end(), [](const PakEntry& a, const PakEntry& b) { return a.order > b.order; });
+    alignas(16) uint8_t copy[kManagerCopy];
+    auto ask = [&](PakEntry* list, int n, bool& has) {
+      std::memcpy(copy, m, kManagerCopy);
+      auto* fake = reinterpret_cast<PakManager*>(copy);
+      fake->data = list;
+      fake->num = fake->max = n;
+      const int32_t free_count = -1, none = 0;
+      const uint64_t nobody = 0;
+      std::memcpy(copy + g_lock_at + 8, &free_count, 4);
+      std::memcpy(copy + g_lock_at + 12, &none, 4);
+      std::memcpy(copy + g_lock_at + 16, &nobody, 8);
+      return guardedExists(fake, path.c_str(), has);
+    };
+    bool loose = false;
+    if (!ask(all.data(), 0, loose)) return false;
+    if (loose) { name = "a loose file on disk"; mod = true; return true; }
+    for (PakEntry& e : all) {
+      bool has = false;
+      if (!ask(&e, 1, has)) return false;
+      if (!has) continue;
+      FStr fs;
+      std::memcpy(&fs, e.file + 8, sizeof fs);
+      std::string n = narrow(fs.data, fs.num);
+      for (char& c : n) if (c == '\\') c = '/';
+      name = n;
+      mod = modPak(e);
+      return true;
+    }
+    return false;
   }
 
   namespace {

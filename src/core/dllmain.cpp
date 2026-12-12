@@ -13,6 +13,7 @@ namespace select_memory { void init(const std::filesystem::path& dir); void save
 namespace recolor_test { void init(const std::filesystem::path& dir); void update(bool round_started); void afterBattleUpdate(); void battleGone(); void menuUpdate(bool in_fight); void menuRelease(); bool isOpen(); bool holdsFight(); bool setupRunning();
                          void toggleCamera(); bool gameCameraPov(float out[7], const void** manager = nullptr); void gameCameraPutBack(); bool soloCamera(); void soloCameraOff(); void replayCamera(); void toggle(); void outsideTraining(); }
 #include "box_editor.h"
+#include "shot_tools.h"
 #include "menu.h"
 #include "recordings.h"
 #include "replay_manager.h"
@@ -128,11 +129,11 @@ static int g_no_battle_updates = 2, g_no_mode_battle_updates = 2;  // (none yet:
 static bool g_any_fight = false, g_mode_fight = false;  // set at the start of each system update
 constexpr uint32_t kFakeReset = 0x1000000, kFakeRecord = 0x2000000, kFakePlayback = 0x4000000;
 
-using funcKeyConfigLookup_t = uint32_t (*)(int pad, int entry);
+using funcKeyConfigLookup_t = uint32_t (*)(int pad, int entry, int set);
 funcKeyConfigLookup_t orig_KeyConfigLookup = nullptr;
-uint32_t hook_KeyConfigLookup(int pad, int entry)
+uint32_t hook_KeyConfigLookup(int pad, int entry, int set)
 {
-    uint32_t mask = orig_KeyConfigLookup(pad, entry);
+    uint32_t mask = orig_KeyConfigLookup(pad, entry, set);
     if (g_training_press && pad >= 0 && pad < PAD_ID_MAX)
     {
         if (entry == 0xB) mask |= g_training_press & kFakePlayback;
@@ -575,7 +576,7 @@ void hook_UpdateBattle(AREDGameState_Battle* GameState, float DeltaTime)
       imgui_overlay::setBattleVersion(battleVersionName(bv) + (combo_trials::onlineVersionInUse() ? " (online)" : ""));
     const bool mode_handled = game_state.checkMode();  // (also brings the mode up to date for the line below)
     if (!game_state.checkModeTraining()) input_delay::forget_wanted = true;
-    if (!game_state.checkModeTraining()) { box_editor::outsideTraining(); recolor_test::outsideTraining(); if (!game_state.checkModeReplay()) recolor_test::soloCameraOff(); recordings::streamStop(); combo_trials::streamRestore(false); }  // (never Script & boxes' edits, or the free camera, outside training)
+    if (!game_state.checkModeTraining()) { box_editor::outsideTraining(); shot_tools::off(); recolor_test::outsideTraining(); if (!game_state.checkModeReplay()) recolor_test::soloCameraOff(); recordings::streamStop(); combo_trials::streamRestore(false); }  // (never Script & boxes' edits, or the free camera, outside training)
     if (!mode_handled)
     {
         g_training_pending = 0;
@@ -650,7 +651,7 @@ void hook_UpdateBattle(AREDGameState_Battle* GameState, float DeltaTime)
         (style == 1 && pause_manager.cinematicShouldAdvance()) || scan_hold)
     {
         perf::Scope timed(perf::COLORS);
-        if (game_state.checkModeTraining()) { recolor_test::update(false); recolor_test::afterBattleUpdate(); box_editor::tick(); }  // paused here too
+        if (game_state.checkModeTraining()) { recolor_test::update(false); recolor_test::afterBattleUpdate(); box_editor::tick(); shot_tools::tick(); }  // paused here too
         else if (game_state.checkModeReplay()) recolor_test::replayCamera();
         fightSkipped();
         return;
@@ -707,6 +708,7 @@ void hook_UpdateBattle(AREDGameState_Battle* GameState, float DeltaTime)
         perf::Scope timed(perf::COLORS);
         recolor_test::afterBattleUpdate();
         box_editor::tick();
+        shot_tools::tick();
     }  // the free camera, paused
     if (game_state.checkModeReplay() && !Timeline::instance().canAdvanceFrame()) recolor_test::replayCamera();
     if (!Timeline::instance().canAdvanceFrame()) { fightSkipped(); return; }  // timeline pause: no fight update this frame
@@ -728,6 +730,7 @@ void hook_UpdateBattle(AREDGameState_Battle* GameState, float DeltaTime)
         perf::Scope timed(perf::COLORS);
         recolor_test::afterBattleUpdate();
         box_editor::tick();
+        shot_tools::tick();
     }
     else if (game_state.checkModeReplay()) recolor_test::replayCamera();
     {
@@ -916,7 +919,7 @@ void hook_UpdateSystem(uintptr_t System)
       was_fight = g_any_fight;
     }
     if (!g_any_fight) recolor_test::battleGone();  // effect colors go back once there's no fight of any kind
-    if (const int mode = game_state.currentMode(); mode >= 0 && mode != 8) { box_editor::outsideTraining(); recolor_test::outsideTraining(); if (mode != 0x17) recolor_test::soloCameraOff(); recordings::streamStop(); combo_trials::streamRestore(false); }  // (the menus too: never a Script & boxes edit while the next fight loads; 8 is training)
+    if (const int mode = game_state.currentMode(); mode >= 0 && mode != 8) { box_editor::outsideTraining(); shot_tools::off(); recolor_test::outsideTraining(); if (mode != 0x17) recolor_test::soloCameraOff(); recordings::streamStop(); combo_trials::streamRestore(false); }  // (the menus too: never a Script & boxes edit while the next fight loads; 8 is training)
     // Saved recolors on the menus' models (character select), only with no fight at all.
     if (!g_any_fight) recolor_test::menuUpdate(false);
     else if (!game_state.checkModeTraining()) recolor_test::menuUpdate(true);  // (any other fight: the saved recolors show by their bakes)
@@ -1235,8 +1238,8 @@ public:
         try
         {
             const uint64_t KeyConfigLookup_Addr = sigscan::get().scan(
-                "\x48\x89\x5C\x24\x10\x57\x48\x83\xEC\x50\x48\x8B\x05\x00\x00\x00\x00\x48\x33\xC4\x48\x89\x44\x24\x40\x8B\x05\x00\x00\x00\x00\x8B\xD9\x48\x63\xFA\x85\xC9\x74\x06",
-                "xxxxxxxxxxxxx????xxxxxxxxxx????xxxxxxxxx");
+                "\x48\x89\x6C\x24\x20\x56\x57\x41\x57\x48\x83\xEC\x60\x48\x8B\x05\x00\x00\x00\x00\x48\x33\xC4\x48\x89\x44\x24\x58\x8B\x05\x00\x00\x00\x00\x8B\xE9\x4C\x63\xFA\x85\xC9\x74\x06",
+                "xxxxxxxxxxxxxxxx????xxxxxxxxxx????xxxxxxxxx");
             KeyConfigLookup_Detour = new PLH::x64Detour(KeyConfigLookup_Addr, reinterpret_cast<uint64_t>(&hook_KeyConfigLookup),
                                                         reinterpret_cast<uint64_t*>(&orig_KeyConfigLookup));
             training_hook = KeyConfigLookup_Detour->hook();

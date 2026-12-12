@@ -129,12 +129,17 @@ namespace bake {
     for (int32_t k = 0; k < name_count && !r.bad; k++) {
       bool wide = false;
       NameEntry n;
+      const size_t from = r.at;
       n.s = r.fstr(&wide);
+      if (wide && !r.bad) n.wide.assign(uasset.begin() + static_cast<ptrdiff_t>(from), uasset.begin() + static_cast<ptrdiff_t>(r.at));
       n.h1 = r.u16();
       n.h2 = r.u16();
-      if (wide) { why = "a UTF-16 name"; return false; }
       names.push_back(n);
     }
+    for (size_t i = 0; i < names.size(); i++)
+      if (!names[i].wide.empty())
+        for (size_t j = 0; j < names.size(); j++)
+          if (j != i && names[j].s == names[i].s) { why = "two names that differ only in UTF-16 characters"; return false; }
     names_end_ = static_cast<int32_t>(r.at);
     r.at = static_cast<size_t>(import_off_);
     for (int32_t k = 0; k < import_count && !r.bad; k++) {
@@ -175,7 +180,7 @@ namespace bake {
   bool Package::build(const Bytes& newUexp, const std::vector<int64_t>& sizes, Bytes& outA, Bytes& outE, std::string& why) const {
     Bytes nm;
     for (const NameEntry& n : names) {
-      const Bytes s = fstrBytes(n.s);
+      const Bytes s = n.wide.empty() ? fstrBytes(n.s) : n.wide;
       nm.insert(nm.end(), s.begin(), s.end());
       put<uint16_t>(nm, n.h1);
       put<uint16_t>(nm, n.h2);
@@ -865,6 +870,25 @@ namespace bake {
     return out;
   }
 
+  namespace {
+    std::string classOf(const Package& p, size_t exp);
+    std::vector<float> fxRatioed(const std::vector<float>& orig, const float rgb[3]) {
+      if (!std::all_of(orig.begin(), orig.end(), [](float x) { return x == 0.0f; })) return ratioed(orig, rgb);
+      std::vector<float> out = orig;
+      for (size_t i = 0; i + 8 < out.size(); i += 3)
+        for (int c = 0; c < 3; c++) out[i + c] = rgb[c];
+      return out;
+    }
+    int32_t constOf(Package& ptc, std::vector<Prop>& module, const std::string& prop) {
+      Prop* col = field(module, prop.c_str());
+      Prop* dist = col && col->value.kind == Value::Props ? field(col->value.props, "Distribution") : nullptr;
+      int32_t di = 0;
+      if (dist && dist->value.kind == Value::Raw && dist->value.raw.size() == 4) std::memcpy(&di, dist->value.raw.data(), 4);
+      if (di <= 0 || static_cast<size_t>(di) > ptc.exports.size() || classOf(ptc, static_cast<size_t>(di - 1)) != "DistributionVectorConstant") return 0;
+      return di;
+    }
+  }
+
   bool setEffectColor(Package& ptc, const std::string& label, const float rgb[3], Bytes& outA, Bytes& outE, std::string& why) {
     // the palette's export: ColorTable [{Name, ColorOverLife (an export of this package, 1-based)}]
     int32_t module = 0;
@@ -893,8 +917,30 @@ namespace bake {
     Prop* vals = tab && tab->value.kind == Value::Props ? field(tab->value.props, "Values") : nullptr;
     if (!vals || vals->value.kind != Value::Array || vals->inner != "FloatProperty" || vals->value.count <= 0 || vals->value.count % 3 ||
         vals->value.raw.size() != static_cast<size_t>(vals->value.count) * 4) {
-      why = label + ": not an RGB table";
-      return false;
+      const int32_t di = constOf(ptc, props, "ColorOverLife");
+      if (!di) { why = label + ": not an RGB table"; return false; }
+      std::vector<Prop> dp;
+      Bytes dt;
+      size_t ds = 0, dz = 0;
+      if (!parseExport(ptc, static_cast<size_t>(di - 1), dp, dt, ds, dz, why)) return false;
+      Prop* k = field(dp, "Constant");
+      if (k && (k->value.kind != Value::Raw || k->value.raw.size() != 12)) { why = label + ": its fixed color isn't three numbers"; return false; }
+      std::vector<float> was(9, 0.0f);
+      if (k) std::memcpy(was.data(), k->value.raw.data(), 12);
+      const std::vector<float> now = fxRatioed(was, rgb);
+      if (!k) {
+        Prop c;
+        c.name = "Constant";
+        c.type = "StructProperty";
+        c.structName = "Vector";
+        c.sguid.assign(16, 0);
+        c.value.kind = Value::Raw;
+        c.value.raw.assign(12, 0);
+        dp.insert(dp.begin(), std::move(c));
+        k = &dp.front();
+      }
+      std::memcpy(k->value.raw.data(), now.data(), 12);
+      return rebuildExport(ptc, static_cast<size_t>(di - 1), dp, dt, ds, dz, outA, outE, why);
     }
     // laid out as the editor reads it: the table, then MinValueVec, MaxValueVec (zero when the file leaves them out)
     const size_t n = static_cast<size_t>(vals->value.count);
@@ -904,7 +950,7 @@ namespace bake {
     Prop* vmax = field(col->value.props, "MaxValueVec");
     if (vmin && vmin->value.raw.size() == 12) std::memcpy(orig.data() + n, vmin->value.raw.data(), 12);
     if (vmax && vmax->value.raw.size() == 12) std::memcpy(orig.data() + n + 3, vmax->value.raw.data(), 12);
-    const std::vector<float> out = ratioed(orig, rgb);
+    const std::vector<float> out = fxRatioed(orig, rgb);
     std::memcpy(vals->value.raw.data(), out.data(), n * 4);
     if (vmin && vmin->value.raw.size() == 12) std::memcpy(vmin->value.raw.data(), out.data() + n, 12);
     if (vmax && vmax->value.raw.size() == 12) std::memcpy(vmax->value.raw.data(), out.data() + n + 3, 12);
@@ -1012,7 +1058,7 @@ namespace bake {
       found = true;
     }
     if (!found) { why = "not an effect (no ParticleSystem in it)"; return false; }
-    for (size_t e = 0; e < emitters.size() && e < 32; e++) {
+    for (size_t e = 0; e < emitters.size() && e < 64; e++) {
       std::vector<Prop> em, lod;
       if (!propsOf(emitters[e], em)) continue;
       const std::vector<int32_t> lods = objectArray(field(em, "LODLevels"));
@@ -1073,7 +1119,18 @@ namespace bake {
           Bytes mt;
           size_t ms = 0, mz = 0;
           std::string w;
-          if (parseExport(ptc, static_cast<size_t>(module - 1), mp, mt, ms, mz, w)) distOf(mp, "ColorOverLife", vals);
+          if (parseExport(ptc, static_cast<size_t>(module - 1), mp, mt, ms, mz, w) && !distOf(mp, "ColorOverLife", vals)) {
+            if (const int32_t di = constOf(ptc, mp, "ColorOverLife")) {
+              std::vector<Prop> dp;
+              Bytes dt;
+              size_t ds = 0, dz = 0;
+              if (parseExport(ptc, static_cast<size_t>(di - 1), dp, dt, ds, dz, w)) {
+                vals.assign(9, 0.0f);
+                const Prop* k = field(dp, "Constant");
+                if (k && k->value.kind == Value::Raw && k->value.raw.size() == 12) std::memcpy(vals.data(), k->value.raw.data(), 12);
+              }
+            }
+          }
         }
         out.push_back({n->value.name.first, vals});
       }
@@ -1105,7 +1162,7 @@ namespace bake {
     Package p;
     if (!p.parse(a, e, why)) return false;
     for (const NameEntry& n : p.names)
-      if (n.h1 != hashNonCase(n.s) || n.h2 != hashCase(n.s)) { why = "name hash of " + n.s; return false; }
+      if (n.wide.empty() && (n.h1 != hashNonCase(n.s) || n.h2 != hashCase(n.s))) { why = "name hash of " + n.s; return false; }
     for (size_t i = 0; i < p.exports.size(); i++) {  // (every export's properties)
       std::vector<Prop> props;
       Bytes tail;

@@ -6,6 +6,7 @@
 #include "combo_trials.h"
 #include "recolor_test.h"
 #include "box_editor.h"
+#include "shot_tools.h"
 #include "recolor_share.h"
 #include "update_check.h"
 #include "hud_hide.h"

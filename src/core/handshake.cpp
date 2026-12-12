@@ -40,7 +40,7 @@ namespace {
   // Engine: GameFrame +0x3E7C; bit 0 of +0x330 set once players can act; inputs at
   // +0x3868, 0x7E apart, P1's at [0], P2's at [3]. Battle state (+0xC50 of the game
   // state): round number at +0x118.
-  int frameOf(uintptr_t e) { return *reinterpret_cast<int*>(e + 0x3E7C); }
+  int frameOf(uintptr_t e) { return *reinterpret_cast<int*>(e + 0x3E84); }
 
   struct Fight {
     uintptr_t engine = 0;
@@ -144,8 +144,8 @@ namespace {
 void install() {
   try {
     auto& s = sigscan::get();
-    const uintptr_t a = s.scan("\xE8\x00\x00\x00\x00\x0F\xB7\xD0\x49\x63\x47\x60\x48\x83\xC0\x04\x49\x8D\x0C\x87",
-                               "x????xxxxxxxxxxxxxxx");
+    const uintptr_t a = s.scan("\xE8\x00\x00\x00\x00\x0F\xB7\xD0\x49\x63\x86\xE0\x00\x00\x00\x48\x83\xC0\x24\x49\x8D\x0C\x86",
+                               "x????xxxxxxxxxxxxxxxxxx");
     const uintptr_t b = s.scan("\xE8\x00\x00\x00\x00\x0F\xB7\xD0\xEB\x19\x0F\xB6\x89\xF3\x02\x00\x00\x45\x33\xC0",
                                "x????xxxxxxxxxxxxxxx");
     const uintptr_t c = s.scan("\xE8\x00\x00\x00\x00\x0F\xB7\xD0\xEB\x03\x41\x8B\xD5\x48\x8D\x4D\x40\xE8",

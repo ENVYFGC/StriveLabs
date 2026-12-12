@@ -386,6 +386,351 @@ JKO	@jko_234_ring01_afro	2D
 JKO	jko_halo02	2D
 JKO	@jko_234_ring01	2D
 JKO	@jko_234_ring01_afro	2D
+KAO	kao_hakama	5K, 6K, Arcade Mode scene
+KAO	kao_hand	5P, 6P, Arcade Mode scene
+KAO	kao_wep_PointLight	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	kao_wep_Light	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	kao_wep_parts	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	kao_yamiarm	Black Onslaught, Devoured by Darkness
+KAO	@bg_dash	Hell's Fang
+KAO	@bg_jump	6H
+KAO	@body	2H, 5H, 6H, Axe Kick, and 11 more
+KAO	@Body	Black Onslaught, Blood Kain IDEA, Counter Blitz, Devoured by Darkness, and 3 more
+KAO	@chest	2H, 5H, 6H, Axe Kick, and 12 more
+KAO	@cmn_fd	Event N tate vs SOL
+KAO	@cmn_harituki	Wall Haritsuki, Wall Haritsuki Land
+KAO	@cmn_hit_offset	Arcade Mode scene
+KAO	@cmn_hit_sp	Not Over Yet
+KAO	@G_foot_L	Black Onslaught
+KAO	@G_foot_R	Black Onslaught
+KAO	@G_hand_L	Hell's Fang
+KAO	@G_hand_R	Black Onslaught, Blood Kain IDEA, Counter Blitz, Devoured by Darkness, and 1 more
+KAO	@handR	Black Onslaught, Devoured by Darkness
+KAO	@kao_011_dust01	crouching
+KAO	@kao_200_n01	5P
+KAO	@kao_200_n02	5P
+KAO	@kao_201_atk	5K, Arcade Mode scene
+KAO	@kao_202_n01	c.S, Arcade Mode scene
+KAO	@kao_202_n02	c.S, Arcade Mode scene
+KAO	@kao_202_n03	c.S, Arcade Mode scene
+KAO	@kao_203_n01	f.S, Arcade Mode scene
+KAO	@kao_203_n02	f.S, Arcade Mode scene
+KAO	@kao_203_n03	f.S, Arcade Mode scene
+KAO	@kao_203_n04	f.S, Arcade Mode scene
+KAO	@kao_204_beast	5H
+KAO	@kao_204_beast_cancel	5H
+KAO	@kao_204_beast_EH	5H
+KAO	@kao_204_beast_EH_cancel	5H
+KAO	@kao_204_n01	5H
+KAO	@kao_204_n02	5H
+KAO	@kao_204_n03	5H
+KAO	@kao_204_n04	5H
+KAO	@kao_204_n05	5H
+KAO	@kao_204_n06	5H
+KAO	@kao_210_n01	6P, Arcade Mode scene
+KAO	@kao_210_n02	6P, Arcade Mode scene
+KAO	@kao_211_floor	6K
+KAO	@kao_211_n01	6K
+KAO	@kao_211_n02	6K
+KAO	@kao_212_n01	6S, Arcade Mode scene
+KAO	@kao_212_n02	6S, Arcade Mode scene
+KAO	@kao_212_n03	6S, Arcade Mode scene
+KAO	@kao_213_bake01	6H
+KAO	@kao_213_bake02	6H
+KAO	@kao_213_bake03	6H
+KAO	@kao_213_bake04	6H
+KAO	@kao_213_eff01	6H
+KAO	@kao_213_eff01_EH	6H
+KAO	@kao_213_eff02	6H
+KAO	@kao_213_eff02_EH	6H
+KAO	@kao_213_eff03	6H
+KAO	@kao_213_eff03_EH	6H
+KAO	@kao_213_eff04	6H
+KAO	@kao_213_eff04_EH	6H
+KAO	@kao_213_eff05	6H
+KAO	@kao_213_eff05_EH	6H
+KAO	@kao_213_eff06	6H
+KAO	@kao_213_eff06_EH	6H
+KAO	@kao_213_eff07	6H
+KAO	@kao_213_eff07_EH	6H
+KAO	@kao_213_parts01	6H
+KAO	@kao_213_parts01_EH	6H
+KAO	@kao_213_parts02	6H
+KAO	@kao_213_parts02_EH	6H
+KAO	@kao_213_parts03	6H
+KAO	@kao_213_parts03_EH	6H
+KAO	@kao_213_parts04	6H
+KAO	@kao_213_parts04_EH	6H
+KAO	@kao_213_parts05	6H
+KAO	@kao_213_parts05_EH	6H
+KAO	@kao_213_parts06	6H
+KAO	@kao_213_parts06_EH	6H
+KAO	@kao_213_parts07	6H
+KAO	@kao_213_parts07_EH	6H
+KAO	@kao_230Bake_n01	2P
+KAO	@kao_230Bake_n02	2P
+KAO	@kao_231_n01	2K
+KAO	@kao_231Bake_n01	2K
+KAO	@kao_231Bake_n02	2K
+KAO	@kao_232Hibana01	2S
+KAO	@kao_232Smoke01	2S
+KAO	@kao_232Smoke02	2S
+KAO	@kao_232WindLine01	2S
+KAO	@kao_233GroundCrash01	2H
+KAO	@kao_233Slash01	2H
+KAO	@kao_233Slash01_EH	2H
+KAO	@kao_233Slash02	2H
+KAO	@kao_233Slash02_EH	2H
+KAO	@kao_233Slash03	2H
+KAO	@kao_233Slash03_EH	2H
+KAO	@kao_234_eff01	2D
+KAO	@kao_250_bake01	j.P
+KAO	@kao_250_bake02	j.P
+KAO	@kao_250_bake03	j.P
+KAO	@kao_251_bake01	j.K
+KAO	@kao_251_bake02	j.K
+KAO	@kao_251_bake03	j.K
+KAO	@kao_252_bake01	j.S
+KAO	@kao_252_bake02	j.S
+KAO	@kao_252_bake03	j.S
+KAO	@kao_252_bake04	j.S
+KAO	@kao_253_aura	j.H
+KAO	@kao_253_aura_EH	j.H
+KAO	@kao_253_bake01	j.H
+KAO	@kao_253_bake01_EH	j.H
+KAO	@kao_253_bake02	j.H
+KAO	@kao_253_bake02_EH	j.H
+KAO	@kao_253_bake03	j.H
+KAO	@kao_253_bake03_EH	j.H
+KAO	@kao_254_bake01	j.D
+KAO	@kao_254_bake02	j.D
+KAO	@kao_254_bake03	j.D
+KAO	@kao_254_bake04	j.D
+KAO	@kao_254_bake05	j.D
+KAO	@kao_254_bake06	j.D
+KAO	@kao_305_mnp01	Nml Atk 6F
+KAO	@kao_310_bake01	Throw Exe
+KAO	@kao_310_bake02	Throw Exe
+KAO	@kao_310_bake03	Throw Exe
+KAO	@kao_310_bake04	Throw Exe
+KAO	@kao_310_bake05	Throw Exe
+KAO	@kao_310_smoke01	Throw Exe
+KAO	@kao_320_eff01	Air Throw Exe, Dust Finish
+KAO	@kao_320_eff02	Air Throw Exe, Dust Finish
+KAO	@kao_320_eff03	Air Throw Exe, Dust Finish
+KAO	@kao_320_eff04	Air Throw Exe, Dust Finish
+KAO	@kao_320_eff05	Air Throw Exe, Dust Finish
+KAO	@kao_320_eff06	Air Throw Exe, Dust Finish
+KAO	@kao_360_2nd	Counter Blitz
+KAO	@kao_360Move01	Counter Blitz
+KAO	@kao_360Slash01	Counter Blitz
+KAO	@kao_400_hellsfang01	Hell's Fang
+KAO	@kao_400_hellsfang02	Hell's Fang, Hell's Fang follow-up
+KAO	@kao_400_hellsfang03	Hell's Fang, Hell's Fang follow-up
+KAO	@kao_400_hellsfang_hand	Hell's Fang
+KAO	@kao_401_hellsfang_atk	Counter Blitz, Hell's Fang follow-up
+KAO	@kao_401_hellsfang_atk_1f	Counter Blitz, Hell's Fang follow-up
+KAO	@kao_401_hellsfang_atk_2f	Counter Blitz, Hell's Fang follow-up
+KAO	@kao_401_hellsfang_atk_EH	Counter Blitz, Hell's Fang follow-up
+KAO	@kao_401_hellsfang_atk_EH_1f	Counter Blitz, Hell's Fang follow-up
+KAO	@kao_401_hellsfang_atk_EH_2f	Counter Blitz, Hell's Fang follow-up
+KAO	@kao_401_hellsfang_del	Counter Blitz, Hell's Fang follow-up
+KAO	@kao_401_hellsfang_del_EH	Counter Blitz, Hell's Fang follow-up
+KAO	@kao_401_hellsfang_dust	Counter Blitz, Hell's Fang follow-up
+KAO	@kao_401_hellsfang_dust_EH	Counter Blitz, Hell's Fang follow-up
+KAO	@kao_401_hellsfang_hand	Counter Blitz, Hell's Fang follow-up
+KAO	@kao_402_charge	Gauntlet Hades, Gauntlet Hades (mid-air)
+KAO	@kao_402_eff01	Gauntlet Hades, Gauntlet Hades (mid-air)
+KAO	@kao_402_eff02	Gauntlet Hades, Gauntlet Hades (mid-air)
+KAO	@kao_402_eff03	Gauntlet Hades, Gauntlet Hades (mid-air)
+KAO	@kao_402_eff04	Gauntlet Hades, Gauntlet Hades (mid-air)
+KAO	@kao_402_eff05	Gauntlet Hades, Gauntlet Hades (mid-air)
+KAO	@kao_402_eff06	Gauntlet Hades, Gauntlet Hades (mid-air)
+KAO	@kao_404_bake01	Rising Kick
+KAO	@kao_404_bake01_EH	Rising Kick
+KAO	@kao_404_bake02	Rising Kick
+KAO	@kao_404_bake02_EH	Rising Kick
+KAO	@kao_404_bake03	Rising Kick
+KAO	@kao_404_bake03_EH	Rising Kick
+KAO	@kao_404_bake04	Rising Kick
+KAO	@kao_404_bake04_EH	Rising Kick
+KAO	@kao_404_bake05	Rising Kick
+KAO	@kao_404_bake05_EH	Rising Kick
+KAO	@kao_405JumpSmoke01	H Inferno Divider, S Inferno Divider
+KAO	@kao_405Slash_n01_HS	H Inferno Divider, H Inferno Divider (mid-air)
+KAO	@kao_405Slash_n01_HS_EH	H Inferno Divider, H Inferno Divider (mid-air)
+KAO	@kao_405Slash_n02_HS	H Inferno Divider, H Inferno Divider (mid-air)
+KAO	@kao_405Slash_n02_HS_EH	H Inferno Divider, H Inferno Divider (mid-air)
+KAO	@kao_405Slash_n03_HS	H Inferno Divider, H Inferno Divider (mid-air)
+KAO	@kao_405Slash_n03_HS_EH	H Inferno Divider, H Inferno Divider (mid-air)
+KAO	@kao_405Slash_n04_HS	H Inferno Divider, H Inferno Divider (mid-air)
+KAO	@kao_405Slash_n04_HS_EH	H Inferno Divider, H Inferno Divider (mid-air)
+KAO	@kao_405Slash_n05_HS	H Inferno Divider, H Inferno Divider (mid-air)
+KAO	@kao_405Slash_n05_HS_EH	H Inferno Divider, H Inferno Divider (mid-air)
+KAO	@kao_405Slash_n06_HS	H Inferno Divider, H Inferno Divider (mid-air)
+KAO	@kao_405Slash_n06_HS_EH	H Inferno Divider, H Inferno Divider (mid-air)
+KAO	@kao_405SlashAura_HS01	H Inferno Divider, H Inferno Divider (mid-air)
+KAO	@kao_405SlashAura_HS01_EH	H Inferno Divider, H Inferno Divider (mid-air)
+KAO	@kao_405WindEff_HS	H Inferno Divider, H Inferno Divider (mid-air)
+KAO	@kao_406WindEff01_S	S Inferno Divider, S Inferno Divider (mid-air)
+KAO	@kao_406WindEff02_S	S Inferno Divider, S Inferno Divider (mid-air)
+KAO	@kao_406WindS_n02_S	S Inferno Divider, S Inferno Divider (mid-air)
+KAO	@kao_406WindS_n03_S	S Inferno Divider, S Inferno Divider (mid-air)
+KAO	@kao_406WindS_n04_S	S Inferno Divider, S Inferno Divider (mid-air)
+KAO	@kao_407Upper_n01	Uppercut
+KAO	@kao_408Foot01	Axe Kick
+KAO	@kao_408Foot01_EH	Axe Kick
+KAO	@kao_408Foot02	Axe Kick
+KAO	@kao_408Foot02_EH	Axe Kick
+KAO	@kao_408Foot03	Axe Kick
+KAO	@kao_408Foot03_EH	Axe Kick
+KAO	@kao_408Foot04	Axe Kick
+KAO	@kao_408Foot04_EH	Axe Kick
+KAO	@kao_408Foot05	Axe Kick
+KAO	@kao_408Foot05_EH	Axe Kick
+KAO	@kao_408Foot06	Axe Kick
+KAO	@kao_408Foot06_EH	Axe Kick
+KAO	@kao_408Foot06_Impact	Axe Kick
+KAO	@kao_408Foot06_Smash	Axe Kick
+KAO	@kao_408Foot06_Smash_EH	Axe Kick
+KAO	@kao_409_deadspike_1st	Dead Spike
+KAO	@kao_409_deadspike_atk	Dead Spike
+KAO	@kao_409_deadspike_atk_dust	Dead Spike
+KAO	@kao_409_deadspike_atk_EH	Dead Spike
+KAO	@kao_409_deadspike_del	Dead Spike
+KAO	@kao_409_deadspike_del2	Dead Spike
+KAO	@kao_409_deadspike_del2_EH	Dead Spike
+KAO	@kao_409_deadspike_del_EH	Dead Spike
+KAO	@kao_409_n01	Dead Spike
+KAO	@kao_409_n02	Dead Spike
+KAO	@kao_409_n03	Dead Spike
+KAO	@kao_409_n04	Dead Spike
+KAO	@kao_409_start	Dead Spike
+KAO	@kao_410_bake01	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	@kao_410_bake01_EH	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	@kao_410_bake02	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	@kao_410_bake02_EH	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	@kao_410_bake03	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	@kao_410_bake03_EH	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	@kao_410_bake04	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	@kao_410_bake04_EH	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	@kao_410_bake05	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	@kao_410_bake05_EH	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	@kao_410_bake06	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	@kao_410_bake06_EH	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	@kao_410_bake07	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	@kao_410_bake07_EH	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	@kao_410_bake08	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	@kao_410_bake08_EH	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	@kao_410_bake09	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	@kao_410_bake09_EH	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	@kao_410_bake10	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	@kao_410_bake10_EH	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	@kao_410_bake11	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	@kao_410_bake11_EH	Blood Scythe, Blood Scythe (mid-air), Arcade Mode scene
+KAO	@kao_410_parts_air_EH	Blood Scythe (mid-air)
+KAO	@kao_410_parts_EH	Blood Scythe
+KAO	@kao_412Slash_n01	Nightmare Edge
+KAO	@kao_412SlashAfter01	Nightmare Edge
+KAO	@kao_412SlashAfter02	Nightmare Edge
+KAO	@kao_412SlashAfter03	Nightmare Edge
+KAO	@kao_412SlashGround01	Nightmare Edge
+KAO	@kao_412SlashLoop01	Nightmare Edge
+KAO	@kao_412SlashLoop02	Nightmare Edge
+KAO	@kao_413Slash01	Nightmare Edge follow-up
+KAO	@kao_413Slash01_1f	Nightmare Edge follow-up
+KAO	@kao_413Slash01_2f	Nightmare Edge follow-up
+KAO	@kao_413Slash01_EH	Nightmare Edge follow-up
+KAO	@kao_413Slash01_EH_1f	Nightmare Edge follow-up
+KAO	@kao_413Slash01_EH_2f	Nightmare Edge follow-up
+KAO	@kao_415_crater	Not Over Yet
+KAO	@kao_415_hit	Not Over Yet
+KAO	@kao_500_1stHit01	Carnage Scissors
+KAO	@kao_500_1stSlash01	Carnage Scissors
+KAO	@kao_500_1stThrough	Carnage Scissors
+KAO	@kao_500_hibana01	Carnage Scissors
+KAO	@kao_500Dash01	Carnage Scissors
+KAO	@kao_500Hit01	Carnage Scissors
+KAO	@kao_500Scissors01	Carnage Scissors
+KAO	@kao_500Scissors01_Hold_EH	Carnage Scissors
+KAO	@kao_500Sphere01	Carnage Scissors
+KAO	@kao_500Sphere_Hold	Carnage Scissors
+KAO	@kao_500Squirt01	Carnage Scissors
+KAO	@kao_500Swing01	Carnage Scissors
+KAO	@kao_500Swing02	Carnage Scissors
+KAO	@kao_500Zanzo01	Carnage Scissors
+KAO	@kao_500Zanzo02	Carnage Scissors
+KAO	@kao_501_BK_hand	Blood Kain IDEA
+KAO	@kao_501Aura01	Hide
+KAO	@kao_501Aura01_end	Hide
+KAO	@kao_502_fail01	Devoured by Darkness
+KAO	@kao_502_yamiarm_n01	Devoured by Darkness
+KAO	@kao_502_yamiarm_n02	Black Onslaught, Devoured by Darkness
+KAO	@kao_502_yamiarm_n03	Black Onslaught, Devoured by Darkness
+KAO	@kao_502CS_BG	Devoured by Darkness
+KAO	@kao_502fix_BG	Black Onslaught, Devoured by Darkness
+KAO	@kao_502fix_BG_fin	Devoured by Darkness
+KAO	@kao_502UniqueHit01	Black Onslaught, Devoured by Darkness
+KAO	@kao_504_finalslash	Black Onslaught
+KAO	@kao_504_finslash	Black Onslaught
+KAO	@kao_504_wing01	Black Onslaught
+KAO	@kao_504_wing02	Black Onslaught
+KAO	@kao_504_wing03	Black Onslaught
+KAO	@kao_504_wing04	Black Onslaught
+KAO	@kao_504_wing05	Black Onslaught
+KAO	@kao_504CS_BG	Black Onslaught
+KAO	@kao_504CS_BG_B	Black Onslaught
+KAO	@kao_504CS_BG_C	Black Onslaught
+KAO	@kao_504CS_BGspeedline01	Black Onslaught
+KAO	@kao_504cs_Finish	Black Onslaught
+KAO	@kao_504cs_hit01	Black Onslaught
+KAO	@kao_504cs_hit02	Black Onslaught
+KAO	@kao_504cs_hit03	Black Onslaught
+KAO	@kao_504cs_JumpLine01	Black Onslaught
+KAO	@kao_504cs_JumpLine02	Black Onslaught
+KAO	@kao_504cs_JumpLine03	Black Onslaught
+KAO	@kao_504cs_JumpSpin01	Black Onslaught
+KAO	@kao_504cs_JumpSpin02	Black Onslaught
+KAO	@kao_504CS_ryuhai	Black Onslaught
+KAO	@kao_504cs_SlashSlow01	Black Onslaught
+KAO	@kao_504CS_soulcharge	Black Onslaught
+KAO	@kao_504CS_soulcharge_B	Black Onslaught
+KAO	@kao_504CS_soulcharge_C	Black Onslaught
+KAO	@kao_504csRush_n01	Black Onslaught
+KAO	@kao_504csRush_n02	Black Onslaught
+KAO	@kao_504csRush_n03	Black Onslaught
+KAO	@kao_504csRush_n04	Black Onslaught
+KAO	@kao_504csRush_n05	Black Onslaught
+KAO	@kao_615_dust01	round win
+KAO	@kao_616_floor_impact01	round win
+KAO	@kao_616_spark01	round win
+KAO	@kao_640_floor_impact01	Lose
+KAO	@kao_900_hibana	Entry To Stand 1P
+KAO	@kao_chain_bind	Black Onslaught
+KAO	@kao_chain_bind2	Black Onslaught
+KAO	@kao_chain_bind_end	Black Onslaught
+KAO	@kao_darkarm_yoin	Black Onslaught, Devoured by Darkness
+KAO	@kao_kakuseiBG01	Carnage Scissors
+KAO	@kao_kakuseiBG02	Carnage Scissors, Devoured by Darkness
+KAO	@kao_kakuseiCS_dash	Black Onslaught
+KAO	@kao_kakuseiCS_footsmokeL	Black Onslaught
+KAO	@kao_kakuseiCS_footsmokeR	Black Onslaught
+KAO	@kao_kakuseiCS_wepburst	Black Onslaught
+KAO	@kao_kakuseiCS_yami	Devoured by Darkness
+KAO	@kao_kausei_hit01	Black Onslaught, Devoured by Darkness
+KAO	@kao_kausei_hit02	Black Onslaught
+KAO	@kao_kausei_hit03	Devoured by Darkness
+KAO	@kao_magic_cirlce02	Blood Kain IDEA
+KAO	@kao_scr_800cs_Aura01	match win
+KAO	@kao_scr_800cs_Aura02	match win
+KAO	@kao_scr_800cs_Aura02_afro	match win
+KAO	@kao_scr_800cs_Aura03	match win
+KAO	@kao_scr_800cs_Aura03_loop01	match win
+KAO	@kao_scr_800cs_Aura03_loop02	match win
+KAO	@kao_scr_800cs_Aura03_Ptc01	match win
+KAO	@kao_soul_eater	2H, 5H, 6H, Axe Kick, and 11 more
+KAO	@kao_soul_eater_get	2H, 5H, 6H, Axe Kick, and 11 more
+KAO	@kao_soul_EH	Blood Scythe, Blood Scythe (mid-air), Carnage Scissors, Dead Spike, and 10 more
 KYK	kyk_swordbloom01	2H, 2S, 5D, 5H, 6H, Counter Blitz, Throw Exe, c.S, and 3 more
 KYK	@kyk_202_bake01	c.S
 KYK	@kyk_202_bake02	c.S

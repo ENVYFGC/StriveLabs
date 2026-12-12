@@ -77,9 +77,7 @@ namespace update_check {
   std::string newer() { std::lock_guard<std::mutex> lk(g_m); return g_newer; }
   const char* releasesUrl() { return "https://github.com/ENVYFGC/StriveLabs/releases/latest"; }
   bool gamePatchedSince() {
-    // ponytail: compare the game exe's link time with the newest tested one, allowing a week's slack since the
-    // Steam and Xbox builds of one patch are linked days apart. Add each new patch's stamp here once tested.
-    constexpr uint32_t kNewestTested = 0x6A843AAA;  // the Steam build linked 2026-08-18 (installed 2026-09-24)
+    constexpr uint32_t kNewestTested = 0x6B0EAF06;  // the Steam build linked 2026-12-01 (Ver. 2.04)
     static const bool patched = [] {
       const auto* base = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
       if (!base) return false;

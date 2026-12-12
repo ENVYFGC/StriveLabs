@@ -49,7 +49,7 @@ namespace {
   // Network manager: request in progress (API id, 0 = none) +0x2FF1CC; has a session
   // +0x2F4184; responses: combo search +0x2FC8C8, combo load +0x2FC538 (each: status
   // +0xA8, 0 = ok).
-  constexpr uintptr_t kCurrentApi = 0x2FF1CC, kHasSession = 0x2F4184, kSearchResp = 0x2FC8C8, kLoadResp = 0x2FC538;
+  constexpr uintptr_t kCurrentApi = 0x2FF1F4, kHasSession = 0x2F4184, kSearchResp = 0x2FC8F0, kLoadResp = 0x2FC550;
   constexpr int kApiGetCombo = 0x60, kApiLoad = 0x5E;
   // Save data: saving enabled +0x28229AC; a save job queued +0x2822190 (0 = none).
   constexpr uintptr_t kSaveEnabled = 0x28229AC, kSaveJob = 0x2822190;
@@ -75,8 +75,6 @@ namespace {
     if (auto it = cache.find(key); it != cache.end()) return it->second;
     std::wstring s;
     if (g_text && g_to_string) {
-      // ponytail: the FText is never released (each key once, cached): a few hundred
-      // bytes kept for good; release it if this ever runs per frame.
       alignas(8) uint8_t t[0x18] = {};
       g_text(t, key.c_str(), false);
       if (const auto* fs = static_cast<const uint8_t*>(g_to_string(t))) {  // FString: data, count with the NUL
@@ -238,10 +236,10 @@ void init() {
   try {
     auto& s = sigscan::get();
     g_get_combo = reinterpret_cast<Request_t>(s.scan(
-        "\x40\x55\x53\x56\x41\x54\x41\x55\x48\x8D\x6C\x24\xC9\x48\x81\xEC\xB0\x00\x00\x00\x83\xB9\xCC\xF1\x2F\x00\x00\x4D\x8B\xE8\x4C\x8B\xE2\x48\x89\x55\xCF\x48\x8B\xD9\x74\x23\x48\x8D\x91\xC8\xC8\x2F\x00",
+        "\x40\x55\x53\x56\x41\x54\x41\x55\x48\x8D\x6C\x24\xC9\x48\x81\xEC\xB0\x00\x00\x00\x83\xB9\xF4\xF1\x2F\x00\x00\x4D\x8B\xE0\x4C\x89\x45\xCF\x4C\x8B\xEA\x48\x8B\xD9\x74\x23\x48\x8D\x91\xF0\xC8\x2F\x00",
         "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
     g_load = reinterpret_cast<Request_t>(s.scan(
-        "\x40\x55\x53\x41\x54\x41\x56\x41\x57\x48\x8D\x6C\x24\xC9\x48\x81\xEC\xB0\x00\x00\x00\x83\xB9\xCC\xF1\x2F\x00\x00\x4C\x8D\xA1\x38\xC5\x2F\x00\x4D\x8B\xF0\x48\x89\x55\xCF\x4C\x8B\xFA\x48\x8B\xD9",
+        "\x40\x55\x53\x41\x54\x41\x56\x41\x57\x48\x8D\x6C\x24\xC9\x48\x81\xEC\xB0\x00\x00\x00\x83\xB9\xF4\xF1\x2F\x00\x00\x4C\x8D\xA1\x50\xC5\x2F\x00\x4D\x8B\xF0\x48\x89\x55\xCF\x4C\x8B\xFA\x48\x8B\xD9",
         "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
     g_kept_count = reinterpret_cast<RootInt_t>(s.scan(
         "\x33\xD2\x48\x81\xC1\x20\xDF\x79\x01\x44\x8D\x4A\x02\x0F\x1F\x00\x80\xB9\xA0\x47\xFF\xFF\x00\x8D\x42\x01",
@@ -270,11 +268,11 @@ void init() {
         "\x48\x89\x5C\x24\x18\x48\x89\x6C\x24\x20\x56\x48\x83\xEC\x20\x33\xDB\x8B\xEA\x48\x8B\xF1\x83\xFA\x05\x75\x4D\x48\x89\x19\x8D\x55\x0B",
         "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
     g_input_key = reinterpret_cast<InputKey_t>(s.scan(
-        "\x40\x55\x53\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8D\xAC\x24\xF8\xFE\xFF\xFF\x48\x81\xEC\x08\x02\x00\x00\x48\x8B\x05\x00\x00\x00\x00\x48\x33\xC4\x48\x89\x85\xF0\x00\x00\x00\x49\x8B\xF8",
-        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx????xxxxxxxxxxxxx"));
+        "\x40\x55\x53\x56\x57\x41\x54\x41\x56\x41\x57\x48\x8D\x6C\x24\x80\x48\x81\xEC\x80\x01\x00\x00\x48\x8B\x05\x00\x00\x00\x00\x48\x33\xC4\x48\x89\x45\x70\x48\x8B\xF2\x48\x8B\xF9\x49\x8B\xD0\x48\x8D\x4C\x24\x50\x45\x8B\xF9",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxx????xxxxxxxxxxxxxxxxxxxxxxxx"));
     {  // in the game's recipe rows: cmp dword [order flag], 0
-      const uintptr_t o = s.scan("\x83\x3D\x00\x00\x00\x00\x00\x75\x4D\x44\x8D\x43\xFF\x85\xDB\x75", "xx????xxxxxxxxxx");
-      g_input_first = reinterpret_cast<const int*>(o + 7 + at<int32_t>(o + 2));
+      const uintptr_t o = s.scan("\x44\x39\x35\x00\x00\x00\x00\x75\x4D\x44\x8D\x43\xFF\x85\xDB\x75", "xxx????xxxxxxxxx");
+      g_input_first = reinterpret_cast<const int*>(o + 7 + at<int32_t>(o + 3));
     }
   } catch (...) {
     g_get_combo = nullptr;
@@ -304,10 +302,11 @@ std::wstring search(const Filter& f, int sort, int page) {
   if (busy()) return L"Still waiting...";
   const uintptr_t mgr = g_mgr();
   if (auto why = notReady(mgr); !why.empty()) return why;
-  // The search screen's parameters (0x70 bytes): page, sort and order, count, then the
-  // filter: player, user ids (empty), character, vs character, cleared, version, type,
-  // number, tags (empty), and the platform (6: every platform, like the game sends).
-  alignas(8) uint8_t p[0x70] = {};
+  // The search screen's parameters (0x78 bytes since Ver. 2.04): page, sort and order, count,
+  // then the filter: player, user ids (empty), character, vs character, cleared, version,
+  // type, number, two filters added in 2.04 (any), tags (empty), and the platform (6: every
+  // platform, like the game sends).
+  alignas(8) uint8_t p[0x78] = {};
   static const int kSort[7][2] = {{4, 2}, {3, 2}, {1, 2}, {1, 1}, {5, 2}, {5, 1}, {2, 2}};
   const int* const so = kSort[sort < 0 || sort > 6 ? 0 : sort];
   at<int>(reinterpret_cast<uintptr_t>(p) + 0x08) = page;
@@ -316,10 +315,10 @@ std::wstring search(const Filter& f, int sort, int page) {
   at<int>(reinterpret_cast<uintptr_t>(p) + 0x14) = kPerPage;
   at<int>(reinterpret_cast<uintptr_t>(p) + 0x18) = f.player >= 0 && f.player <= 3 ? f.player : -1;
   at<int>(reinterpret_cast<uintptr_t>(p) + 0x38) = f.chara;
-  for (uintptr_t o : {0x3C, 0x40, 0x44, 0x48, 0x4C}) at<int>(reinterpret_cast<uintptr_t>(p) + o) = -1;
+  for (uintptr_t o : {0x3C, 0x40, 0x44, 0x48, 0x4C, 0x50, 0x54}) at<int>(reinterpret_cast<uintptr_t>(p) + o) = -1;
   at<int>(reinterpret_cast<uintptr_t>(p) + 0x3C) = f.vs;
   if (f.not_cleared) at<int>(reinterpret_cast<uintptr_t>(p) + 0x40) = 2;
-  if (f.current) at<int>(reinterpret_cast<uintptr_t>(p) + 0x44) = 39;
+  if (f.current) at<int>(reinterpret_cast<uintptr_t>(p) + 0x44) = 40;
   if (f.type == 1 || f.type == 2) at<int>(reinterpret_cast<uintptr_t>(p) + 0x48) = f.type;
   if (f.number > 0) at<int>(reinterpret_cast<uintptr_t>(p) + 0x4C) = f.number;
   // Tags: a std::vector<int> (first, last, end of storage); the game copies it.
@@ -327,9 +326,9 @@ std::wstring search(const Filter& f, int sort, int page) {
   const size_t n = (std::min)(f.tags.size(), std::size(tags));
   for (size_t i = 0; i < n; i++) tags[i] = f.tags[i];
   if (n) {
-    at<int*>(reinterpret_cast<uintptr_t>(p) + 0x50) = tags;
-    at<int*>(reinterpret_cast<uintptr_t>(p) + 0x58) = tags + n;
+    at<int*>(reinterpret_cast<uintptr_t>(p) + 0x58) = tags;
     at<int*>(reinterpret_cast<uintptr_t>(p) + 0x60) = tags + n;
+    at<int*>(reinterpret_cast<uintptr_t>(p) + 0x68) = tags + n;
   }
   static std::string creator;
   creator = f.creator_id;
@@ -338,7 +337,7 @@ std::wstring search(const Filter& f, int sort, int page) {
     at<std::string*>(reinterpret_cast<uintptr_t>(p) + 0x28) = &creator + 1;
     at<std::string*>(reinterpret_cast<uintptr_t>(p) + 0x30) = &creator + 1;
   }
-  at<int>(reinterpret_cast<uintptr_t>(p) + 0x68) = f.own_platform ? 3 : 6;
+  at<int>(reinterpret_cast<uintptr_t>(p) + 0x70) = f.own_platform ? 3 : 6;
   alignas(8) uint8_t delegate[16] = {};  // no callback: the reply is polled
   if (!g_get_combo(mgr, p, delegate)) return L"Request failed, try again.";
   g_job = Job::Search;
@@ -424,32 +423,34 @@ bool update(std::wstring& message) {
     const int status = at<int>(resp + 0xA8);
     if (status != 0) { message = failed(status); COMBO_LOG("combo online: search failed " + std::to_string(status)); return true; }
     g_results.clear();
-    // Each result is 0x148 bytes: number, title, characters, the creator (name at +0x50),
-    // platform, date, downloads, likes, clear rate, cleared, comment, recipe, tags.
+    // Each result is 0x150 bytes since Ver. 2.04 (two fields added after the characters, so
+    // everything from the creator on sits 8 bytes later): number, title, characters, the
+    // creator (name at +0x58), platform, date, downloads, likes, clear rate, cleared, comment,
+    // recipe, tags.
     const uintptr_t first = at<uintptr_t>(resp + 0xB0), last = at<uintptr_t>(resp + 0xB8);
-    for (uintptr_t e = first; e && e < last && g_results.size() < 50; e += 0x148) {
+    for (uintptr_t e = first; e && e + 0x150 <= last && g_results.size() < 50; e += 0x150) {
       Result r;
       r.number = at<uint32_t>(e + 0x00);
       r.chara = at<int>(e + 0x28);
       r.vs_chara = at<int>(e + 0x2C);
-      r.author = gameString(e + 0x50);
-      r.platform = at<int>(e + 0xB0);
-      r.downloads = at<int>(e + 0xD8);
-      r.likes = at<int>(e + 0xDC);
-      r.clear_rate = at<int>(e + 0xE0);
-      r.cleared = at<int>(e + 0xE4) != 0;
-      r.comment = gameString(e + 0xF0);
-      r.version = at<int>(e + 0xEC);
+      r.author = gameString(e + 0x58);
+      r.platform = at<int>(e + 0xB8);
+      r.downloads = at<int>(e + 0xE0);
+      r.likes = at<int>(e + 0xE4);
+      r.clear_rate = at<int>(e + 0xE8);
+      r.cleared = at<int>(e + 0xEC) != 0;
+      r.comment = gameString(e + 0xF8);
+      r.version = at<int>(e + 0xF4);
       std::vector<int> tags;
-      for (uintptr_t t = at<uintptr_t>(e + 0x130); t && t < at<uintptr_t>(e + 0x138) && tags.size() < 16; t += 4) {
+      for (uintptr_t t = at<uintptr_t>(e + 0x138); t && t < at<uintptr_t>(e + 0x140) && tags.size() < 16; t += 4) {
         tags.push_back(at<int>(t));
         if (at<int>(t) == 1) r.official = true;
       }
       r.title = titleText(gameString(e + 0x08));
       r.tags = tagTexts(tags);
-      r.steps = stepTexts(gameString(e + 0x110), r.version);
-      r.stage = stageText(at<int>(e + 0xE8));
-      r.creator_id = gameString(e + 0x30);
+      r.steps = stepTexts(gameString(e + 0x118), r.version);
+      r.stage = stageText(at<int>(e + 0xF0));
+      r.creator_id = gameString(e + 0x38);
       g_results.push_back(std::move(r));
     }
     message = g_results.empty() ? L"No combos found" : std::to_wstring(g_results.size()) + L" combos found";

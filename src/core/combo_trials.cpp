@@ -247,10 +247,11 @@ namespace {
                                 18, 20, 22, 23,                           // JHN, ELP, ABA, SLY
                                 26, 29, 31, 33,                           // DZY, VEN, UNI, LUC
                                 36,                                       // USG
-                                38};                                      // ABS
+                                38,                                       // ABS
+                                40};                                      // KAO
   constexpr const char* kFirstCodes[] = {"SOL", "KYK", "MAY", "AXL", "CHP", "POT", "FAU", "MLL", "ZAT", "RAM", "LEO", "NAG", "GIO",
                                          "ANJ", "INO", "GLD", "JKO", "COS", "BKN", "TST", "BGT", "SIN", "BED", "ASK",
-                                         "JHN", "ELP", "ABA", "SLY", "DZY", "VEN", "UNI", "LUC", "USG", "ABS"};
+                                         "JHN", "ELP", "ABA", "SLY", "DZY", "VEN", "UNI", "LUC", "USG", "ABS", "KAO"};
   static_assert(std::size(kFirst) == std::size(kFirstCodes));
   int firstVersionOf(const std::string& code) {
     for (size_t i = 0; i < std::size(kFirstCodes); i++)
@@ -372,12 +373,13 @@ namespace {
         }
       }
     }
-    for (const auto& v : in) if (v.size() != 2) return false;
+    if (in[0].size() != 2 || in[1].size() != 2 || in[2].size() != in[3].size() || in[2].empty() || in[2].size() > 2) return false;
+    const bool inl = in[2].size() == 2;
     list = 0;
     for (uintptr_t f : in[0])
-      if (std::find(in[1].begin(), in[1].end(), f) != in[1].end() && std::find(in[2].begin(), in[2].end(), f) != in[2].end() && std::find(in[3].begin(), in[3].end(), f) != in[3].end()) list = f;
+      if (std::find(in[1].begin(), in[1].end(), f) != in[1].end() && (!inl || (std::find(in[2].begin(), in[2].end(), f) != in[2].end() && std::find(in[3].begin(), in[3].end(), f) != in[3].end()))) list = f;
     if (!list) return false;
-    const auto other = [&](const std::vector<uintptr_t>& v) { return v[0] == list ? v[1] : v[0]; };
+    const auto other = [&](const std::vector<uintptr_t>& v) { return v.size() == 1 || v[0] != list ? v[0] : v[1]; };
     adv = other(in[0]);
     col = other(in[1]);
     bbs = other(in[2]);
@@ -388,7 +390,11 @@ namespace {
     static const char kFourMask[] = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx????xxxxxxxxx";
     static const char kList[] = "\x48\x89\x5C\x24\x18\x48\x89\x4C\x24\x08\x55\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8D\x6C\x24\xD9\x48\x81\xEC\xE0\x00\x00\x00\x4C\x8B\xE2\x48\x8B\xF9\x48\x8D\x55\xB7\xE8\x00\x00\x00\x00\x48\x63\x77\x10\x45\x33\xD2\x48\x8B\x5F\x08";
     static const char kListMask[] = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx????xxxxxxxxxxx";
-    return startsWith(adv, kTwo, kTwoMask) && startsWith(col, kTwo, kTwoMask) && startsWith(bbs, kFour, kFourMask) && startsWith(list, kList, kListMask);
+    static const char kFourB[] = "\x48\x89\x5C\x24\x08\x48\x89\x74\x24\x10\x48\x89\x7C\x24\x18\x4C\x89\x64\x24\x20\x55\x41\x56\x41\x57\x48\x8D\x6C\x24\xC1\x48\x81\xEC\x90\x00\x00\x00\x4D\x63\xF9";
+    static const char kFourBMask[] = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    static const char kListB[] = "\x48\x89\x5C\x24\x10\x48\x89\x74\x24\x18\x48\x89\x7C\x24\x20\x55\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8D\x6C\x24\xC9\x48\x81\xEC\xC0\x00\x00\x00\x4C\x8B\xE2\x48\x8B\xF1\x48\x8D\x55\xC7\xE8";
+    static const char kListBMask[] = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    return startsWith(adv, kTwo, kTwoMask) && startsWith(col, kTwo, kTwoMask) && (inl ? startsWith(bbs, kFour, kFourMask) && startsWith(list, kList, kListMask) : startsWith(bbs, kFourB, kFourBMask) && startsWith(list, kListB, kListBMask));
   }
   constexpr int kLastSeason4 = 35, kBeforeRiscRework = 32;
   constexpr size_t kRiscChecks = 8;
@@ -425,7 +431,7 @@ namespace {
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
     const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
     static const uint8_t cmp33[3] = {0x83, 0xF8, 0x21};
-    static const uint8_t gauge[4] = {0xA4, 0xCA, 0x00, 0x00}, scale[4] = {0xA8, 0xCA, 0x00, 0x00};
+    static const uint8_t gauge[4] = {0xF4, 0xCA, 0x00, 0x00}, scale[4] = {0xF8, 0xCA, 0x00, 0x00};
     const auto has = [](const uint8_t* p, size_t n, const uint8_t* what, size_t m) { return std::search(p, p + n, what, what + m) != p + n; };
     size_t found = 0;
     for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
@@ -481,7 +487,7 @@ namespace {
     const uint8_t side = at<uint8_t>(*g_chara_owner + 0x2F4) ^ (other_side ? 1 : 0);
     const uintptr_t b = reinterpret_cast<uintptr_t>(asw_engine::get());
     if (!b) return -1;
-    return at<uint8_t>(b + side * 0xADB80 + 0x274DDE);
+    return at<uint8_t>(b + side * 0xAFF20 + 0x276D7E);
   }
   int charaPlayed() { return charaAt(false); }
 
@@ -505,7 +511,7 @@ namespace {
 
 namespace {
   using ReqCtor_t = void* (*)(void*);
-  using SideFill_t = void (*)(void*, int, int);
+  using SideFill_t = void (*)(void*, int, int, bool);
   using Submit_t = bool (*)(void*);
   ReqCtor_t g_req_ctor = nullptr;
   SideFill_t g_side_fill = nullptr;
@@ -552,7 +558,7 @@ namespace {
     s.stage = at<uint8_t>(gc + 0x370);
     s.bgm = at<uint32_t>(gc + 0x37C);
     for (int i = 0; i < 2; i++)
-      if (const uintptr_t e = at<uintptr_t>(gc + 0x4D0 + static_cast<size_t>(i) * 8)) s.color[i] = at<uint8_t>(e + 0x2A);
+      if (const uintptr_t e = at<uintptr_t>(gc + 0x4D0 + static_cast<size_t>(i) * 8)) s.color[i] = at<uint8_t>(e + 0x2B);
     return s;
   }
 
@@ -636,9 +642,9 @@ namespace {
     const int me = at<uint8_t>(gc + 0x2F4) & 1;
     const uintptr_t entry = at<uintptr_t>(gc + 0x4D0 + static_cast<size_t>(me) * 8);
     if (!entry) return false;
-    const int mine = at<uint8_t>(entry + 0x29);
-    g_side_fill(&ctx, me, mine);
-    g_side_fill(&ctx, me ^ 1, opponent);
+    const int mine = at<uint8_t>(entry + 0x2A);
+    g_side_fill(&ctx, me, mine, false);
+    g_side_fill(&ctx, me ^ 1, opponent, false);
     const uintptr_t r = reinterpret_cast<uintptr_t>(req);
     int32_t& my_color = at<int32_t>(r + 0xC + static_cast<size_t>(me) * 0x48 + 4);
     int32_t& their_color = at<int32_t>(r + 0xC + static_cast<size_t>(me ^ 1) * 0x48 + 4);
@@ -683,6 +689,7 @@ namespace {
     alignas(16) uint8_t req[0x100] = {};
     g_req_ctor(req);
     const uintptr_t r = reinterpret_cast<uintptr_t>(req);
+    const int32_t nobody = at<int32_t>(r + 0xC + 0x18);
     at<int32_t>(r + 8) = 0x25;
     at<int32_t>(r + 0xA0) = at<int32_t>(b + 0xFC);
     at<int32_t>(r + 0x9C) = g_cm_bgm(mine, opp);
@@ -698,14 +705,14 @@ namespace {
       at<uint8_t>(slot + 0x14) = 0;
       for (int extra = 1; extra < 3; extra++) {
         const uintptr_t x = slot + static_cast<size_t>(extra) * 0x18;
-        at<int32_t>(x) = 0x26;
+        at<int32_t>(x) = nobody;
         at<int32_t>(x + 4) = 0;
         at<int32_t>(x + 8) = 0;
         at<int32_t>(x + 0xC) = 0;
         at<int32_t>(x + 0x10) = 2;
         at<uint8_t>(x + 0x14) = 0;
       }
-      for (size_t off : {0x2F, 0x3F, 0x4F}) at<uint8_t>(slots[side] + off) = 0;
+      for (size_t off : {0x30, 0x44, 0x58}) at<uint8_t>(slots[side] + off) = 0;
     }
     const bool queued = g_submit(req);
     if (void* text = at<void*>(r + 0xA8)) (*RC::Unreal::GMalloc)->Free(text);
@@ -738,10 +745,10 @@ namespace {
     const int me = at<uint8_t>(gc + 0x2F4) & 1;
     const uintptr_t entry = at<uintptr_t>(gc + 0x4D0 + static_cast<size_t>(me) * 8);
     if (!entry) return false;
-    const int mine = at<uint8_t>(entry + 0x29);
+    const int mine = at<uint8_t>(entry + 0x2A);
     const int opponent = was.valid && dummyValid(was.opponent) ? was.opponent : charaAt(true);
-    g_side_fill(&ctx, me, mine);
-    g_side_fill(&ctx, me ^ 1, opponent);
+    g_side_fill(&ctx, me, mine, false);
+    g_side_fill(&ctx, me ^ 1, opponent, false);
     const uintptr_t r = reinterpret_cast<uintptr_t>(req);
     {
       const int32_t my_color = at<int32_t>(r + 0xC + static_cast<size_t>(me) * 0x48 + 4);
@@ -853,8 +860,8 @@ std::wstring record(int& version) {
   alignas(16) uint8_t req[0x100] = {};
   g_req_ctor(req);
   struct { uintptr_t* gc; void* req; } ctx{&gc, req};
-  g_side_fill(&ctx, me, at<uint8_t>(entry + 0x29));
-  g_side_fill(&ctx, me ^ 1, opp);
+  g_side_fill(&ctx, me, at<uint8_t>(entry + 0x2A), false);
+  g_side_fill(&ctx, me ^ 1, opp, false);
   const uintptr_t r = reinterpret_cast<uintptr_t>(req);
   {
     const int32_t my_color = at<int32_t>(r + 0xC + static_cast<size_t>(me) * 0x48 + 4);
@@ -962,7 +969,7 @@ void init(const std::filesystem::path& dir) {
   try {
     auto& sc = sigscan::get();
     g_req_ctor = reinterpret_cast<ReqCtor_t>(sc.scan("\x48\x89\x5C\x24\x08\x57\x48\x83\xEC\x20\x48\x8D\x41\x0C\x33\xFF\xC6\x40\x14\x00\x48\x8D\x50\x48", "xxxxxxxxxxxxxxxxxxxxxxxx"));
-    g_side_fill = reinterpret_cast<SideFill_t>(sc.scan("\x48\x89\x5C\x24\x08\x48\x89\x6C\x24\x18\x48\x89\x74\x24\x20\x57\x41\x56\x41\x57\x48\x83\xEC\x20\x4C\x8B\xF1\x48", "xxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
+    g_side_fill = reinterpret_cast<SideFill_t>(sc.scan("\x48\x89\x5C\x24\x08\x48\x89\x6C\x24\x10\x56\x57\x41\x54\x41\x56\x41\x57\x48\x83\xEC\x20\x4C\x8B\xF1\x48\x63\xEA\x48\x8B\x09\x45\x8B\xE0\x45\x33\xC0\x8B\xD5\x45\x0F\xB6\xF9", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
     g_submit = reinterpret_cast<Submit_t>(sc.scan(
         "\x40\x53\x48\x83\xEC\x20\x80\x3D\x00\x00\x00\x00\x00\x48\x8B\xD9\x74\x3D\xE8\x00\x00\x00\x00\x84\xC0\x75\x34\x48\x8B\xD3\x48\x8D\x0D\x00\x00\x00\x00\xE8\x00\x00\x00\x00\x33\xC0\x33\xD2\xB1\x01\x89\x05\x00\x00\x00\x00\x89\x05\x00\x00\x00\x00",
         "xxxxxxxx????xxxxxxx????xxxxxxxxxx????x????xxxxxxxx????xx????"));
@@ -987,7 +994,7 @@ void init(const std::filesystem::path& dir) {
     g_cm_bgm = nullptr;
   }
   try {
-    g_owns = reinterpret_cast<Owns_t>(sigscan::get().scan("\x40\x53\x48\x83\xEC\x20\x8B\xD9\x83\xF9\x26\x75\x08\x32\xC0\x48\x83\xC4\x20\x5B\xC3", "xxxxxxxxxxxxxxxxxxxxx"));
+    g_owns = reinterpret_cast<Owns_t>(sigscan::get().scan("\x40\x53\x48\x83\xEC\x20\x8B\xD9\x83\xF9\x00\x75\x08\x32\xC0\x48\x83\xC4\x20\x5B\xC3", "xxxxxxxxxx?xxxxxxxxxx"));
   } catch (...) {
     g_owns = nullptr;
   }
@@ -1001,17 +1008,14 @@ void init(const std::filesystem::path& dir) {
   }
   g_stream_file = dir / "StriveLabs_stream_settings.bin";
   try {
-    const uintptr_t m = sigscan::get().scan(
-        "\x0F\x85\x00\x00\x00\x00\x0F\x10\x03\x48\x8D\x54\x24\x30\x0F\x10\x4B\x10\x48\x8D\x0D\x00\x00\x00\x00\x0F\x29\x44\x24\x30",
-        "xx????xxxxxxxxxxxxxxx????xxxxx");
-    g_recipe = reinterpret_cast<uintptr_t>(get_rip_relative(m + 21));
     const uintptr_t s = sigscan::get().scan("\x48\x8B\x3D\x00\x00\x00\x00\x48\x81\xC7\xE0\x8C\x75\x01", "xxx????xxxxxxx");
     g_save_root = static_cast<uintptr_t*>(get_rip_relative(s + 3));
     const uintptr_t c = sigscan::get().scan(
-        "\x48\x8B\x05\x00\x00\x00\x00\x0F\xB6\x98\xF4\x02\x00\x00\xE8\x00\x00\x00\x00\x48\x69\xD3\x80\xDB\x0A\x00\x0F\xB6\x84\x02\xDE\x4D\x27\x00\x3B\x87\xF4\x00\x00\x00",
-        "xxx????xxxxxxxx????xxxxxxxxxxxxxxxxxxxxx");
+        "\x48\x8B\x05\x00\x00\x00\x00\x0F\xB6\x98\xF4\x02\x00\x00\xE8\x00\x00\x00\x00\x48\x69\xD3\x20\xFF\x0A\x00\x0F\xB6\x84\x02\x7E\x6D\x27\x00\x3B\x87\xF4\x00\x00\x00\x0F\x85\x00\x00\x00\x00\x48\x8D\x0D\x00\x00\x00\x00",
+        "xxx????xxxxxxxx????xxxxxxxxxxxxxxxxxxxxxxx????xxx????");
     g_chara_owner = static_cast<uintptr_t*>(get_rip_relative(c + 3));
     g_chara_base = reinterpret_cast<GetBase_t>(reinterpret_cast<uintptr_t>(get_rip_relative(c + 15)));
+    g_recipe = reinterpret_cast<uintptr_t>(get_rip_relative(c + 0x31));
     g_refresh = reinterpret_cast<Refresh_t>(sigscan::get().scan(
         "\x40\x55\x53\x48\x8D\xAC\x24\x78\xFC\xFF\xFF\x48\x81\xEC\x88\x04\x00\x00\x48\x8B\x05\x00\x00\x00\x00\x48\x33\xC4\x48\x89\x85\x70\x03\x00\x00\x48\x8B\xD9\xE8\x00\x00\x00\x00",
         "xxxxxxxxxxxxxxxxxxxxx????xxxxxxxxxxxxxx????"));
@@ -1024,8 +1028,8 @@ void init(const std::filesystem::path& dir) {
   COMBO_LOG(available() ? "combo trials: ready" : "combo trials: not found, page disabled");
   try {
     const uintptr_t v = sigscan::get().scan(
-        "\x40\x53\x48\x83\xEC\x20\x48\x83\x3D\x00\x00\x00\x00\x00\xBB\x27\x00\x00\x00\x74\x20",
-        "xxxxxxxxx????xxxxxxxx");
+        "\x40\x53\x48\x83\xEC\x20\x48\x83\x3D\x00\x00\x00\x00\x00\xBB\x00\x00\x00\x00\x74\x20",
+        "xxxxxxxxx????xx?xxxxx");
     g_common = static_cast<uintptr_t*>(get_rip_relative(v + 0x18));  // mov rax, [common] at +0x15
     g_version_fn = v;
     auto* d = new PLH::x64Detour(v, reinterpret_cast<uint64_t>(&hook_GetVersion), reinterpret_cast<uint64_t*>(&orig_GetVersion));
@@ -1150,11 +1154,11 @@ void setOnlineVersion(int version) {
 }
 int onlineVersion() { return g_online_version; }
 void stepOnlineVersion(int dir) {
-  // Off, then 38 (5.02) down to 1 (1.00); the current version needs no pick.
+  // Off, then the newest older version down to 1 (1.00); the current version needs no pick.
   const int v = g_online_version;
-  int idx = v == 0 ? 0 : 39 - v;  // position in that list
-  idx = ((idx + (dir > 0 ? 1 : -1)) % 39 + 39) % 39;
-  setOnlineVersion(idx == 0 ? 0 : 39 - idx);
+  int idx = v == 0 ? 0 : 40 - v;  // position in that list
+  idx = ((idx + (dir > 0 ? 1 : -1)) % 40 + 40) % 40;
+  setOnlineVersion(idx == 0 ? 0 : 40 - idx);
 }
 int onlineVersionUsed() { return g_online_in_use; }
 uintptr_t saveRoot() { return g_save_root && *g_save_root ? *g_save_root : 0; }

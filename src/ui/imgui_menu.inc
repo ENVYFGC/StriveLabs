@@ -135,8 +135,6 @@ namespace menu_ui {
     }
     bool jp = true;  // off for the timeline's set, which never shows Combo Maker text
     auto merge_jp = [&](ImFont* into, float px, float s) {
-      // ponytail: size cap instead of measuring the atlas; ~3000 glyphs per font at 48 px
-      // keeps it far under the 16384 rows a texture can have.
       if (!jp || !into || jp_path.empty() || px * s > 48.0f) return;
       ImFontConfig cfg;
       cfg.MergeMode = true;
@@ -1924,6 +1922,13 @@ namespace menu_ui {
     return hit;
   }
   float small_button_w(const char* label) { return text_w(f_small, label) + 22 * S; }
+  void files_tip(const std::string& files) {
+    if (files.empty() || !ModMenu::fileTips() || ImGui::IsAnyItemActive() || !ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_ForTooltip)) return;
+    ImGui::BeginTooltip();
+    if (ImGui::GetCursorPosY() > ImGui::GetStyle().WindowPadding.y + 1.0f) ImGui::Separator();
+    ImGui::TextUnformatted(files.c_str());
+    ImGui::EndTooltip();
+  }
   // ImGui's own widgets (picker, popups) in the menu's colors.
   void push_widget_style() {
     const auto c = [](ImU32 v) { return ImGui::ColorConvertU32ToFloat4(v); };
@@ -2118,7 +2123,7 @@ namespace menu_ui {
   }
   int g_regions_n = 0;  // the regions listed now
   std::string part_name(const std::string& k) { return recolor_test::partName(k); }
-  std::string part_label(const recolor_test::View& v, const std::string& k) { return k == "WEP" && v.title.rfind("GIO", 0) == 0 ? std::string("Rei") : k == "WEP_E01" && v.title.rfind("SOL", 0) == 0 ? std::string("Iron Slab") : part_name(k); }
+  std::string part_label(const recolor_test::View& v, const std::string& k) { return recolor_test::partLabel(v.title.substr(0, v.title.find(' ')), k); }
   std::vector<int> g_leads;  // Per region, the row it's listed under. Regions that look the same share one
   int lead_of(int r) { return r >= 0 && r < static_cast<int>(g_leads.size()) ? g_leads[static_cast<size_t>(r)] : r; }
   void set_selection(const std::vector<int>& s) {
@@ -2691,10 +2696,12 @@ namespace menu_ui {
             tool = i;
           }
           if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tips[i]);
+          if (i != kPick && i != kDropper) files_tip(v.part_files);
           ImGui::PopID();
           bx += small_button_w(names[i]) + 4 * S;
         }
         if (v.painted && small_button(dl, "tv_clear", "Clear paint", ImVec2(bx + 8 * S, y), can_paint)) recolor_test::paintClear(map == 1 ? 1 : shadow_too ? 2 : 0);
+        if (v.painted) files_tip(v.part_files);
         if (v.painted) bx += 8 * S + small_button_w("Clear paint") + 4 * S;
         {  // Undo and redo are the editor's own (paint and colors, in the order they were made)
           float rx = f.o.x + f.w - pad - small_button_w("Redo") - 4 * S - small_button_w("Undo");
@@ -3282,6 +3289,9 @@ namespace menu_ui {
     box_editor::shownSide(side);
     static std::string picked_of;
     static std::vector<std::string> back_to[2];
+    static bool whole_file[2] = {false, false};
+    static std::vector<std::string> whole_open[2];
+    static std::string whole_scroll[2];
     if (!f.collapsed) {
       ImGui::SetCursorScreenPos(ImVec2(f.o.x + pad, f.o.y + f.head + 6 * S));
       push_widget_style();
@@ -3365,6 +3375,27 @@ namespace menu_ui {
           const auto r = slots({{"Move", ""}}, 1);
           line_start();
           field(r[0], "Move", s.state.empty() ? std::string("?") : s.state, false);
+          std::string now_key;
+          if (s.object < 0) { if (std::find(s.states.begin(), s.states.end(), s.state) != s.states.end()) now_key = s.state; }
+          else if (std::find(s.obj_states.begin(), s.obj_states.end(), s.state) != s.obj_states.end()) now_key = std::string(box_editor::kObjectPrefix) + s.state;
+          else if (std::find(v.shared_objects.begin(), v.shared_objects.end(), s.state) != v.shared_objects.end()) now_key = std::string(box_editor::kCommonObjPrefix) + s.state;
+          ImGui::SameLine();
+          ImGui::BeginDisabled(now_key.empty() || now_key == s.selected);
+          if (ImGui::SmallButton("Open script##be_open_now")) { box_editor::selectState(side, now_key); back_to[side].clear(); }
+          ImGui::EndDisabled();
+          if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip(now_key.empty() ? "This move's script isn't in the list" : "Opens the script of the move playing now");
+          ImGui::SameLine();
+          if (ImGui::SmallButton("Whole script##be_whole_now")) {
+            std::string to = !s.selected.empty() ? s.selected : !now_key.empty() ? now_key : !s.states.empty() ? s.states.front() : std::string();
+            if (to.rfind(box_editor::kSharedPrefix, 0) == 0 || to.rfind(box_editor::kCommonObjPrefix, 0) == 0) to = !s.states.empty() ? s.states.front() : std::string();
+            if (!to.empty()) {
+              if (s.selected != to) { box_editor::selectState(side, to); back_to[side].clear(); }
+              whole_file[side] = true;
+              if (std::find(whole_open[side].begin(), whole_open[side].end(), to) == whole_open[side].end() && whole_open[side].size() < 24) whole_open[side].push_back(to);
+              whole_scroll[side] = to;
+            }
+          }
+          if (ImGui::IsItemHovered()) ImGui::SetTooltip("Opens the whole script file as blocks, one for each move and routine.\nClick a block to unfold it. Its lines are edited like any move's.");
         }
         bool sprite_edited = false;
         for (const box_editor::BoxView& b : s.boxes) sprite_edited |= b.edited;
@@ -3438,8 +3469,9 @@ namespace menu_ui {
             if ((scope == 2 || (scope == 1 && after)) && std::find(scope_to.begin(), scope_to.end(), name) == scope_to.end()) scope_to.push_back(name);
           }
         }
+        const std::string only_move = scope == 3 ? (s.move_key.empty() ? std::string("|") : s.move_key) : std::string();
         auto spread = [&](int index, int fields) {  // the edit just made, to the other frames chosen (in its undo step)
-          if (scope > 0 && !scope_to.empty() && fields) box_editor::copyBox(side, s.sprite, index, fields, scope_to, true);
+          if ((scope == 1 || scope == 2) && !scope_to.empty() && fields) box_editor::copyBox(side, s.sprite, index, fields, scope_to, true);
         };
         static ImGuiID drag_id = 0;  // the value being dragged: one undo step for the whole drag
         if (!ImGui::IsAnyItemActive()) drag_id = 0;
@@ -3468,6 +3500,17 @@ namespace menu_ui {
             ImGui::PushStyleColor(ImGuiCol_Text, col);
             if (ImGui::Selectable(name.c_str(), picked == i)) picked = picked == i ? -1 : i;
             ImGui::PopStyleColor();
+            if (s.can_shape && ImGui::BeginPopupContextItem("##box_shape")) {
+              if (ImGui::BeginMenu("Change type")) {
+                for (int k = 0; k < 19; k++)
+                  if (ImGui::MenuItem(box_editor::kindName(k), nullptr, b.kind == k) && b.kind != k) { box_editor::setBoxKind(side, s.sprite, i, k, only_move); picked = -1; }
+                ImGui::EndMenu();
+              }
+              if (ImGui::MenuItem("Copy as a new box")) { box_editor::addBox(side, s.sprite, b.kind, i, only_move); picked = -1; }
+              if (ImGui::MenuItem("Remove box")) { box_editor::removeBox(side, s.sprite, i, only_move); picked = -1; }
+              ImGui::EndPopup();
+            }
+            if (s.can_shape && ImGui::IsItemHovered()) ImGui::SetTooltip("Right-click: change its type, copy it as a new box, or remove it");
             const bool can = box_editor::editable(b.kind);
             const float now[4] = {b.x, b.y, b.w, b.h}, was[4] = {b.ox, b.oy, b.ow, b.oh};
             static const char* const ids[4] = {"##x", "##y", "##w", "##h"};
@@ -3507,7 +3550,7 @@ namespace menu_ui {
                 else if (c == 2) nb.w = val;
                 else nb.h = val;
                 const ImGuiID id = ImGui::GetItemID();
-                box_editor::editBox(side, s.sprite, i, nb, id != drag_id);
+                box_editor::editBox(side, s.sprite, i, nb, id != drag_id, only_move);
                 drag_id = id;
               }
               if (ImGui::IsItemDeactivatedAfterEdit()) spread(i, c == 0 ? 1 : c == 1 ? 2 : c == 2 ? 4 : 8);
@@ -3527,6 +3570,19 @@ namespace menu_ui {
           }
           ImGui::PopID();
           ImGui::EndTable();
+          if (s.can_shape) {
+            ImGui::TextDisabled("Add");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Hurtbox##add_box")) { box_editor::addBox(side, s.sprite, 0, -1, only_move); picked = -1; }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Adds a hurtbox to this sprite. It works in training; Save edits keeps it.");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Hitbox##add_box")) { box_editor::addBox(side, s.sprite, 1, -1, only_move); picked = -1; }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Adds a hitbox to this sprite. It works in training; Save edits keeps it.");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Combo hitbox##add_box")) { box_editor::addBox(side, s.sprite, 18, -1, only_move); picked = -1; }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Adds a combo-only hitbox to this sprite. It works in training; Save edits keeps it.");
+            if (s.shaped) { ImGui::SameLine(); ImGui::TextDisabled("%s", s.move_boxes ? "(its own boxes in this move)" : "(boxes added, removed or retyped)"); }
+          }
         }
         {  // On the fighter: hover a box to light it, click to pick it, drag an edge or corner to resize, the middle to move
           struct Drag { bool on = false, first = false; int index = -1, edges = 0, side = 0; ImVec2 from; box_editor::BoxView start; std::string sprite; };
@@ -3574,7 +3630,7 @@ namespace menu_ui {
                 if (drag.edges & 4) { nb.y += dv; nb.h -= dv; }
                 if (drag.edges & 8) nb.h += dv;
                 const box_editor::BoxView& cur = s.boxes[static_cast<size_t>(drag.index)];
-                if (nb.x != cur.x || nb.y != cur.y || nb.w != cur.w || nb.h != cur.h) { box_editor::editBox(side, s.sprite, drag.index, nb, drag.first); drag.first = false; }
+                if (nb.x != cur.x || nb.y != cur.y || nb.w != cur.w || nb.h != cur.h) { box_editor::editBox(side, s.sprite, drag.index, nb, drag.first, only_move); drag.first = false; }
               }
               cursor(drag.start, drag.edges);
               hovered = drag.index;
@@ -3668,13 +3724,23 @@ namespace menu_ui {
           ImGui::RadioButton("the rest of the move", &scope, 1);
           flow("the whole move", false);
           ImGui::RadioButton("the whole move", &scope, 2);
-          if (scope > 0)
+          flow("this move only", false);
+          ImGui::BeginDisabled(!s.can_shape || s.move_key.empty());
+          ImGui::RadioButton("this move only", &scope, 3);
+          ImGui::EndDisabled();
+          if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("%s", !s.can_shape ? "The game's box reader wasn't found, so a sprite can't have its own boxes in one move."
+                                    : s.move_key.empty() ? "The state playing now isn't one of this script's own moves."
+                                                         : "Box changes made with this stay inside the move the fighter is in now.\nThe same sprite keeps its other boxes in every other move.\nExport pak gives the move its own copy of the sprite.");
+          if (scope == 3 && !s.move_key.empty())
+            ImGui::TextDisabled("%s", (s.move_boxes ? s.sprite + " has its own boxes in " + s.state + "." : "The next change gives " + s.sprite + " its own boxes in " + s.state + ".").c_str());
+          if (scope == 1 || scope == 2)
             ImGui::TextDisabled("%s", !v.db ? "The move's frames need the instruction database (StriveLabs_scripts/db)."
                                       : !scope_has ? (move + " doesn't use " + s.sprite + ". Open a move that does, or close the Move panel to use the one playing.").c_str()
                                       : scope_to.empty() ? ("No other sprites in " + move + ".").c_str()
                                                        : ("Also " + std::to_string(scope_to.size()) + (scope_to.size() == 1 ? " other sprite" : " other sprites") + " of " + move +
                                                           ", when you let go of a drag or finish typing.").c_str());
-          if (scope > 0) {  // or now, with the picked box as it is (the row is there whenever a range is chosen)
+          if (scope == 1 || scope == 2) {  // or now, with the picked box as it is (the row is there whenever a range is chosen)
             const bool ok = !scope_to.empty() && picked >= 0 && picked < static_cast<int>(s.boxes.size()) && box_editor::editable(s.boxes[static_cast<size_t>(picked)].kind);
             ImGui::BeginDisabled(!ok);
             if (ImGui::SmallButton("Apply to those sprites now")) {
@@ -3689,7 +3755,7 @@ namespace menu_ui {
           }
         }
         if (sprite_edited || !v.edits.empty())
-          ImGui::TextWrapped("Box edits belong to the sprite: every move that uses it changes, on both sides in a mirror match.");
+          ImGui::TextWrapped("Box edits belong to the sprite: every move that uses it changes, on both sides in a mirror match. Edits made with \"this move only\" stay in that move.");
         {  // Save / load everything edited (boxes, script lines, versions), by name
           static char save_name[64] = "";
           if (ImGui::SmallButton("Save edits...")) ImGui::OpenPopup("be_save");
@@ -3713,6 +3779,59 @@ namespace menu_ui {
             for (const std::string& nm : saved)
               if (ImGui::Selectable(nm.c_str())) { box_editor::loadEdits(nm); ImGui::CloseCurrentPopup(); }
             ImGui::EndPopup();
+          }
+        }
+        {
+          static std::vector<std::string> whole_own, whole_obj;
+          if (ImGui::SmallButton("Load whole file...")) {
+            whole_own.clear();
+            whole_obj.clear();
+            for (const auto& [file, st] : box_editor::moveFiles(s.chr)) if (std::find(whole_own.begin(), whole_own.end(), file) == whole_own.end()) whole_own.push_back(file);
+            for (const auto& [file, st] : box_editor::moveFiles(s.chr + "/objects")) if (std::find(whole_obj.begin(), whole_obj.end(), file) == whole_obj.end()) whole_obj.push_back(file);
+            ImGui::OpenPopup("be_whole_file");
+          }
+          if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Loads every state and routine of a .bbs text file at once: a whole character script from StriveLabs_scripts/%s/,\n"
+                              "or a whole object (EF) script from StriveLabs_scripts/%s/objects/.\n"
+                              "Blocks the same as the game's are skipped. Blocks the game's file doesn't have are kept as new:\n"
+                              "the running game can't take those, they go into Export pak and work after a restart with that pak.", s.chr.c_str(), s.chr.c_str());
+          if (ImGui::BeginPopup("be_whole_file")) {
+            if (whole_own.empty() && whole_obj.empty()) {
+              ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 360 * S);
+              ImGui::TextDisabled("No .bbs file in StriveLabs_scripts/%s/ or its objects folder.", s.chr.c_str());
+              ImGui::PopTextWrapPos();
+            }
+            for (const std::string& file : whole_own)
+              if (ImGui::Selectable((file + ".bbs  (fighter script)").c_str())) { box_editor::loadWholeFile(side, std::string(), file); ImGui::CloseCurrentPopup(); }
+            for (const std::string& file : whole_obj)
+              if (ImGui::Selectable((file + ".bbs  (object script)##obj").c_str())) { box_editor::loadWholeFile(side, box_editor::kObjectPrefix, file); ImGui::CloseCurrentPopup(); }
+            ImGui::EndPopup();
+          }
+          ImGui::SameLine();
+          if (ImGui::SmallButton("Export whole file...")) ImGui::OpenPopup("be_whole_export");
+          if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Writes the whole script as it is in the game right now, with your changes, as one .bbs text file\ninto StriveLabs_scripts/%s/ (the object script into its objects folder).\nLoad whole file... reads it back.", s.chr.c_str());
+          if (ImGui::BeginPopup("be_whole_export")) {
+            if (ImGui::Selectable((s.chr + "_whole.bbs  (fighter script)").c_str())) box_editor::exportWholeFile(side, false);
+            ImGui::BeginDisabled(s.obj_states.empty());
+            if (ImGui::Selectable((s.chr + "_objects_whole.bbs  (object script)").c_str())) box_editor::exportWholeFile(side, true);
+            ImGui::EndDisabled();
+            if (s.obj_states.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+              ImGui::SetTooltip("%s", s.obj_note.empty() ? "This fighter's object script isn't loaded yet." : s.obj_note.c_str());
+            ImGui::EndPopup();
+          }
+          ImGui::SameLine();
+          if (ImGui::SmallButton("Reload database")) box_editor::reloadDatabase();
+          if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Reads StriveLabs_scripts/db/ again (GGSTRonRemake.ron, labels.json, idNameWithDescription.json),\nso a file you replaced there is used without restarting the game.");
+          if (!v.new_units.empty()) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("%d new, for the pak", static_cast<int>(v.new_units.size()));
+            if (ImGui::IsItemHovered()) {
+              std::string all;
+              for (const std::string& n : v.new_units) all += n + "\n";
+              ImGui::SetTooltip("%sStates and routines the game's file doesn't have. Export pak adds them; they work after a restart with that pak.", all.c_str());
+            }
           }
         }
         if (ImGui::SmallButton("Export boxes (COL JSON)")) box_editor::exportBoxes(side);
@@ -3739,7 +3858,7 @@ namespace menu_ui {
                             "as a real game file and a .pak, into StriveLabs_scripts/export/%s/.\n"
                             "Put the .pak and its .sig in the game's Paks/~mods folder to use it without the editor, or send both to a friend.\n"
                             "A script pak changes the character in every mode, online too: both players need the same one.\n"
-                            "Box edits aren't part of it.", s.chr.c_str(), s.chr.c_str());
+                            "Box changes are in it too.", s.chr.c_str(), s.chr.c_str());
         ImGui::BeginDisabled(!v.can_undo);
         ImGui::SameLine();
         if (ImGui::SmallButton("Undo")) box_editor::undo();
@@ -3777,6 +3896,22 @@ namespace menu_ui {
           if (ImGui::IsKeyPressed(ImGuiKey_Z, false)) { if (io.KeyShift) box_editor::redo(); else box_editor::undo(); }
           else if (ImGui::IsKeyPressed(ImGuiKey_Y, false)) box_editor::redo();
         }
+        if (ImGui::TreeNode("Screenshots")) {
+          static const char* const kHide[] = {"Nobody", "Player 1", "Player 2"};
+          static const char* const kBoxes[] = {"Both players", "Player 1 only", "Player 2 only"};
+          static const char* const kStage[] = {"The stage", "Green", "Blue", "Red", "Black"};
+          int hide = shot_tools::hiddenFighter(), boxes_of = shot_tools::boxes(), stage = shot_tools::stage();
+          ImGui::SetNextItemWidth(150.0f);
+          if (ImGui::Combo("Hide fighter", &hide, kHide, 3)) shot_tools::setHiddenFighter(hide);
+          if (ImGui::IsItemHovered()) ImGui::SetTooltip("Hides that fighter, the models on them and their particle effects.\nAttacks and throws go through them while hidden.");
+          ImGui::SetNextItemWidth(150.0f);
+          if (ImGui::Combo("Boxes shown", &boxes_of, kBoxes, 3)) shot_tools::setBoxes(boxes_of);
+          if (ImGui::IsItemHovered()) ImGui::SetTooltip("Whose boxes the box display draws, with their projectiles' and summons'.");
+          ImGui::SetNextItemWidth(150.0f);
+          if (ImGui::Combo("Background", &stage, kStage, 5)) shot_tools::setStage(stage);
+          if (ImGui::IsItemHovered()) ImGui::SetTooltip("Hides the stage and puts a flat color behind the fight, for keying.");
+          ImGui::TreePop();
+        }
         {
           bool keep = v.keep;
           if (ImGui::Checkbox("Keep edits for new fights", &keep)) box_editor::setKeep(keep);
@@ -3790,7 +3925,7 @@ namespace menu_ui {
             for (size_t k = 0; k < v.edits.size(); k++) {
               const box_editor::EditedView& ev = v.edits[k];
               ImGui::PushID(static_cast<int>(k));
-              if (ImGui::SmallButton("Reset")) box_editor::resetSprite(ev.chr, ev.sprite);
+              if (ImGui::SmallButton("Reset")) box_editor::resetSprite(ev.chr, ev.sprite, ev.move);
               ImGui::SameLine();
               ImGui::Text("%s  %s", ev.sprite.c_str(), ev.boxes.c_str());
               ImGui::PopID();
@@ -4374,9 +4509,40 @@ namespace menu_ui {
           static std::string edit_of;
           static std::string edit_key;
           static std::vector<std::string> inl_open[2];
-          if (edit_of != s.selected) { edit_line = -1; edit_of = s.selected; edit_key.clear(); }
-          struct ScriptRow { const box_editor::InstrView* in; const box_editor::SideView::UnitView* u; int i; int indent; };
+          if (edit_of != s.chr + "/" + s.selected) {
+            edit_line = -1;
+            edit_of = s.chr + "/" + s.selected;
+            edit_key.clear();
+            static std::string whole_chr[2];
+            if (whole_chr[side] != s.chr) { whole_chr[side] = s.chr; whole_open[side].clear(); }
+            if (whole_file[side] && !sel_shared && !sel_cmnobj) {
+              if (whole_open[side].size() < 24 && std::find(whole_open[side].begin(), whole_open[side].end(), s.selected) == whole_open[side].end()) whole_open[side].push_back(s.selected);
+              whole_scroll[side] = s.selected;
+            }
+          }
+          struct ScriptRow { const box_editor::InstrView* in; const box_editor::SideView::UnitView* u; int i; int indent; const std::string* head = nullptr; int head_state = 0; bool block = false; };
           std::vector<ScriptRow> rows;
+          std::vector<std::string> file_keys;
+          const bool whole = whole_file[side] && !sel_shared && !sel_cmnobj;
+          if (whole) {
+            if (sel_obj) {
+              for (const std::string& n : s.obj_states) file_keys.push_back(box_editor::kObjectPrefix + n);
+              for (const std::string& n : s.obj_routines) file_keys.push_back(box_editor::kObjectPrefix + n);
+            } else {
+              file_keys = s.states;
+              file_keys.insert(file_keys.end(), s.routines.begin(), s.routines.end());
+            }
+          }
+          int whole_shown = 0;
+          for (const std::string& k : whole_open[side]) whole_shown += std::find(file_keys.begin(), file_keys.end(), k) != file_keys.end();
+          auto send_inline = [&]() {
+            std::vector<std::string> keys = inl_open[side];
+            if (whole)
+              for (const std::string& k : whole_open[side])
+                if (k != s.selected && std::find(file_keys.begin(), file_keys.end(), k) != file_keys.end() && std::find(keys.begin(), keys.end(), k) == keys.end()) keys.push_back(k);
+            box_editor::setInline(side, keys);
+            box_editor::setInline(1 - side, std::vector<std::string>());
+          };
           const box_editor::SideView::UnitView* edit_unit = nullptr;
           {
             std::vector<const box_editor::SideView::UnitView*> stack;
@@ -4410,20 +4576,46 @@ namespace menu_ui {
                 stack.pop_back();
               }
             };
-            add(add, s.sel_script, nullptr, 0);
+            if (!whole) add(add, s.sel_script, nullptr, 0);
+            else
+              for (const std::string& key : file_keys) {
+                const bool open = std::find(whole_open[side].begin(), whole_open[side].end(), key) != whole_open[side].end();
+                const box_editor::SideView::UnitView* unit = nullptr;
+                bool have = key == s.selected;
+                if (open && !have) {
+                  for (const auto& x : s.inl) if (x.key == key && x.found) unit = &x;
+                  have = unit != nullptr;
+                  if (!have) partial = true;
+                }
+                ScriptRow h{nullptr, nullptr, 0, 0};
+                h.head = &key;
+                h.head_state = !open ? 0 : have ? 1 : 2;
+                rows.push_back(h);
+                if (!open || !have) continue;
+                if (unit && unit->key == edit_key) edit_unit = unit;
+                const size_t from = rows.size();
+                if (unit) stack.push_back(unit);
+                add(add, unit ? unit->script : s.sel_script, unit, 2);
+                if (unit) stack.pop_back();
+                for (size_t k = from; k < rows.size(); k++) if (rows[k].u == unit) rows[k].block = true;
+              }
             if (!partial && reach.size() != inl_open[side].size()) {
               std::vector<std::string> keep;
               for (const std::string& k : inl_open[side]) if (std::find(reach.begin(), reach.end(), k) != reach.end()) keep.push_back(k);
               inl_open[side] = keep;
-              box_editor::setInline(side, inl_open[side]);
+              send_inline();
             }
+            send_inline();
           }
-          if (!edit_key.empty() && std::find(inl_open[side].begin(), inl_open[side].end(), edit_key) == inl_open[side].end()) { edit_key.clear(); edit_line = -1; }
+          if (!edit_key.empty() && std::find(inl_open[side].begin(), inl_open[side].end(), edit_key) == inl_open[side].end() &&
+              !(whole && std::find(whole_open[side].begin(), whole_open[side].end(), edit_key) != whole_open[side].end())) { edit_key.clear(); edit_line = -1; }
           const bool edit_wait = !edit_key.empty() && !edit_unit;
           const std::string& ek = edit_unit ? edit_unit->key : s.selected;
           const std::vector<box_editor::InstrView>& escript = edit_unit ? edit_unit->script : s.sel_script;
           const std::vector<uint8_t>& ecode = edit_unit ? edit_unit->code : s.sel_code;
-          const std::string ereset_words = edit_unit ? std::string("To put the game's whole object state back, open it from the ") +
+          const bool edit_block = edit_unit && whole && std::find(file_keys.begin(), file_keys.end(), edit_unit->key) != file_keys.end();
+          const std::string ereset_words = edit_block ? std::string("To put the game's own back, double-click it in the Moves list and press Reset move.")
+                                           : edit_unit ? std::string("To put the game's whole object state back, open it from the ") +
                                                            (edit_unit->key.rfind(box_editor::kCommonObjPrefix, 0) == 0 ? "Shared objects" : "Objects") + " list and press Reset move."
                                                      : std::string("Reset move puts the game's ") + kind_word + " back.";
           const std::string eunit_name = edit_unit ? bare(edit_unit->key) : std::string();
@@ -4693,6 +4885,42 @@ namespace menu_ui {
               if (ImGui::IsItemHovered()) ImGui::SetTooltip("Drag up or down to resize the two boxes.");
             }
           }
+          {
+            bool wf = whole_file[side];
+            ImGui::BeginDisabled(sel_shared || sel_cmnobj);
+            if (ImGui::Checkbox("Whole file##be_whole", &wf)) {
+              whole_file[side] = wf;
+              if (wf) {
+                if (whole_open[side].size() < 24 && std::find(whole_open[side].begin(), whole_open[side].end(), s.selected) == whole_open[side].end()) whole_open[side].push_back(s.selected);
+                whole_scroll[side] = s.selected;
+              }
+            }
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+              ImGui::SetTooltip(sel_shared || sel_cmnobj ? "The shared scripts open one routine at a time."
+                                                         : "Shows every move and routine of this script file as a block.\nClick a block to unfold it. The search below also finds blocks by name.");
+            if (whole) {
+              ImGui::SameLine();
+              if (ImGui::SmallButton("Fold all##be_whole_fold")) { whole_open[side].clear(); edit_key.clear(); edit_line = -1; }
+              ImGui::SameLine();
+              ImGui::BeginDisabled(!sel_obj || s.states.empty());
+              if (ImGui::SmallButton("Fighter script##be_whole_f")) { box_editor::selectState(side, s.states.front()); back_to[side].clear(); whole_scroll[side] = s.states.front(); }
+              ImGui::EndDisabled();
+              ImGui::SameLine();
+              ImGui::BeginDisabled(sel_obj || s.obj_states.empty());
+              if (ImGui::SmallButton("Object script##be_whole_o")) {
+                const std::string to = box_editor::kObjectPrefix + s.obj_states.front();
+                box_editor::selectState(side, to);
+                back_to[side].clear();
+                whole_scroll[side] = to;
+              }
+              ImGui::EndDisabled();
+              if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && !sel_obj && s.obj_states.empty())
+                ImGui::SetTooltip("%s", s.obj_note.empty() ? "This fighter's object script isn't loaded yet." : s.obj_note.c_str());
+              ImGui::SameLine();
+              ImGui::TextDisabled("%d blocks, %d open", static_cast<int>(file_keys.size()), whole_shown);
+            }
+          }
           // Search the script: lines whose text (or description) holds it are lit; the current one is scrolled to
           static char find[64] = "";
           static int find_at = 0, find_scroll = -1;  // (which match is current; the line to scroll to once)
@@ -4703,6 +4931,11 @@ namespace menu_ui {
             const std::string q = low(find);
             if (!q.empty())
               for (int i = 0; i < static_cast<int>(rows.size()); i++) {
+                if (const std::string* head = rows[static_cast<size_t>(i)].head) {
+                  const std::string* lb = label_of(*head);
+                  if (low(bare(*head)).find(q) != std::string::npos || (lb && low(*lb).find(q) != std::string::npos)) found.push_back(i);
+                  continue;
+                }
                 const box_editor::InstrView& in = *rows[static_cast<size_t>(i)].in;
                 if (low(in.name + ": " + in.args).find(q) != std::string::npos || low(in.desc).find(q) != std::string::npos) found.push_back(i);
               }
@@ -4758,6 +4991,41 @@ namespace menu_ui {
             const float gap_y = ImGui::GetStyle().ItemSpacing.y;
             for (int r = 0; r < static_cast<int>(rows.size()); r++) {
               const ScriptRow& row = rows[static_cast<size_t>(r)];
+              if (row.head) {
+                const std::string& key = *row.head;
+                const bool hit = std::binary_search(found.begin(), found.end(), r);
+                const bool hit_now = hit && !found.empty() && found[static_cast<size_t>(find_at)] == r;
+                const ImVec2 row0 = ImGui::GetCursorScreenPos();
+                const float row_h = ImGui::GetTextLineHeight();
+                const float row_w = ImGui::GetContentRegionAvail().x;
+                ImGui::GetWindowDrawList()->AddRectFilled(row0, ImVec2(row0.x + row_w, row0.y + row_h), hit ? (hit_now ? IM_COL32(90, 140, 40, 200) : IM_COL32(60, 90, 30, 140)) : IM_COL32(255, 255, 255, 14));
+                if (r == find_scroll) { ImGui::SetScrollHereY(0.3f); find_scroll = -1; }
+                if (whole_scroll[side] == key) { ImGui::SetScrollHereY(0.1f); whole_scroll[side].clear(); }
+                const bool playing = !sel_obj && s.object < 0 && key == s.state;
+                const std::string text = std::string(row.head_state ? "[-] " : "[+] ") + bare(key) + (row.head_state == 2 ? "   (reading...)" : "") + "###wh";
+                if (playing) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.85f, 0.3f, 1));
+                ImGui::PushID(r);
+                if (ImGui::Selectable(text.c_str(), false, ImGuiSelectableFlags_AllowOverlap)) {
+                  auto& open_list = whole_open[side];
+                  const auto at_open = std::find(open_list.begin(), open_list.end(), key);
+                  if (at_open != open_list.end()) {
+                    open_list.erase(at_open);
+                    if (edit_key == key || (key == s.selected && edit_key.empty())) { edit_key.clear(); edit_line = -1; }
+                  } else if (whole_shown < 24) open_list.push_back(key);
+                }
+                ImGui::PopID();
+                if (playing) ImGui::PopStyleColor();
+                if (ImGui::IsItemHovered()) {
+                  if (!row.head_state && whole_shown >= 24) ImGui::SetTooltip("24 blocks are unfolded already. Fold one away first, or press Fold all.");
+                  else ImGui::SetTooltip("%s", row.head_state ? "Click to fold this block away." : "Click to unfold this block.");
+                }
+                if (const std::string* lb = label_of(key)) {
+                  ImGui::SameLine();
+                  ImGui::TextColored(ImVec4(0.55f, 0.8f, 1.0f, 1), "%s", lb->c_str());
+                }
+                if (r + 1 == static_cast<int>(rows.size())) remove_hidden = hidden_now;
+                continue;
+              }
               const box_editor::InstrView& in = *row.in;
               const int i = row.i;
               const std::string& unit = row.u ? row.u->key : s.selected;
@@ -4765,6 +5033,15 @@ namespace menu_ui {
               const size_t unit_lines = row.u ? row.u->script.size() : s.sel_script.size();
               const int paste_id = row.u ? row.u->paste_id : s.sel_paste_id;
               const bool edit_row = !edit_wait && unit == ek && i == edit_line;
+              if (whole && !edit_row && r != find_scroll && !(!row.u && i == pick_line) && !(added.size() == unit_lines && added[static_cast<size_t>(i)] == 2) &&
+                  !(remove_hover && unit == ek)) {
+                const ImVec2 c0 = ImGui::GetCursorScreenPos();
+                if (!ImGui::IsRectVisible(c0, ImVec2(c0.x + 8.0f, c0.y + ImGui::GetTextLineHeight()))) {
+                  ImGui::Dummy(ImVec2(1.0f, ImGui::GetTextLineHeight()));
+                  if (r + 1 == static_cast<int>(rows.size())) remove_hidden = hidden_now;
+                  continue;
+                }
+              }
               const std::string lead(static_cast<size_t>(row.indent + in.depth * 2), ' ');
               const std::string line = lead + in.name + ": " + in.args;
               const bool hit = std::binary_search(found.begin(), found.end(), r);
@@ -4773,7 +5050,7 @@ namespace menu_ui {
               const float row_h = ImGui::GetTextLineHeight();
               const float row_w = ImGui::GetContentRegionAvail().x;
               const int mark = added.size() == unit_lines ? added[static_cast<size_t>(i)] : 0;
-              if (row.u) {
+              if (row.u && !row.block) {
                 ImGui::GetWindowDrawList()->AddRectFilled(row0, ImVec2(row0.x + row_w, row0.y + row_h + gap_y), (RED & 0x00FFFFFF) | 0x1A000000);
                 ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(row0.x + 8 * S, row0.y), ImVec2(row0.x + 10 * S, row0.y + row_h + gap_y), RED);
               }
@@ -4860,7 +5137,7 @@ namespace menu_ui {
                       open.erase(at);
                       if (edit_key == key) { edit_key.clear(); edit_line = -1; }
                     } else if (open.size() < 16) open.push_back(key);
-                    box_editor::setInline(side, open);
+                    send_inline();
                   }
                   ImGui::PopID();
                 }
@@ -4958,7 +5235,16 @@ namespace menu_ui {
               recolor_test::showPart(v.part_ids[static_cast<size_t>(i)]);
               forget_selection();
             }
-            if (ImGui::IsItemHovered() && v.part_hidden[static_cast<size_t>(i)]) ImGui::SetTooltip("Only seen during a move");
+            if (ImGui::IsItemHovered()) {
+              const std::string when = recolor_test::partWhen(v.title.substr(0, v.title.find(' ')), v.parts[static_cast<size_t>(i)]);
+              if (!when.empty()) {
+                ImGui::BeginTooltip();
+                ImGui::PushTextWrapPos(420 * S);
+                ImGui::TextUnformatted(when.c_str());
+                ImGui::PopTextWrapPos();
+                ImGui::EndTooltip();
+              } else if (v.part_hidden[static_cast<size_t>(i)]) ImGui::SetTooltip("Only seen during a move");
+            }
             ImGui::PopID();
             cx += w + 4 * S;
           }
@@ -5037,6 +5323,17 @@ namespace menu_ui {
           if (small_button(dl, "tab", tabs[i], ImVec2(tx, y), true, g_tab == i) && g_tab != i) { g_tab = i; g_pick_armed = false; }  // An armed pick is dropped, since its button is gone
           ImGui::PopID();
           tx += small_button_w(tabs[i]) + 4 * S;
+        }
+        {
+          push_widget_style();
+          const char* fl = "Show files on hover";
+          const float fw = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize(fl).x;
+          if (tx + fw > x1) y += CHIP_H * S + 4 * S;
+          ImGui::SetCursorScreenPos(ImVec2(x1 - fw, y + (CHIP_H * S - ImGui::GetFrameHeight()) * 0.5f));
+          bool on = ModMenu::fileTips();
+          if (ImGui::Checkbox(fl, &on)) ModMenu::setFileTips(on);
+          if (ImGui::IsItemHovered()) ImGui::SetTooltip("Hovering a control that changes the fighter shows the game file it changes and the pak that file comes from.");
+          pop_widget_style();
         }
         y += CHIP_H * S + 8 * S;
         dl->AddLine(ImVec2(f.o.x + 1, y - 1), ImVec2(f.o.x + f.w - 1, y - 1), BORDER);
@@ -5153,6 +5450,7 @@ namespace menu_ui {
             ImGui::PushID(static_cast<int>(i));
             const bool hit = clicked_rect("preset", a, b);
             const bool hov = ImGui::IsItemHovered();
+            files_tip(v.part_files);
             ImGui::PopID();
             dl->AddRect(a, b, hov ? RED : BORDER);
             text(dl, f_small, ImVec2(a.x + 4 * S, b.y - f_small->FontSize - 2 * S), hov ? TEXT : LABEL, ps[i].name);
@@ -5162,6 +5460,7 @@ namespace menu_ui {
           {  // a palette's colors as the gradient
             const char* pl = "A palette's colors...";
             if (small_button(dl, "gpal", pl, ImVec2(x0, y), !g_sel.empty())) ImGui::OpenPopup("grad_palettes");
+            files_tip(v.part_files);
             push_widget_style();
             if (ImGui::BeginPopup("grad_palettes")) {
               ImGui::BeginChild("gpals", ImVec2(272 * S, 320 * S));
@@ -5195,6 +5494,7 @@ namespace menu_ui {
           const bool enough = g_sel.size() > 1 || (g_grad_each && !g_sel.empty());
           const char* apply = enough ? "Apply" : "Select 2+ rows first";
           if (small_button(dl, "gapply", apply, ImVec2(x1 - small_button_w(apply), y - 2 * S), enough)) apply_gradient(-1, v);
+          files_tip(v.part_files);
           y += CHIP_H * S + 10 * S;
         }
       }
@@ -5480,6 +5780,7 @@ namespace menu_ui {
           if (r.edited) {
             const float bw = small_button_w("Reset");
             if (small_button(cl, "reset", "Reset", ImVec2(rx - bw, cy - CHIP_H * S * 0.5f))) recolor_test::reset(i);
+            files_tip(v.part_files);
             rx -= bw + 8 * S;
           }
           if (depth == 0 && !r.detail && !kids[static_cast<size_t>(i)].empty()) {  // Open or close its small details here
@@ -5493,7 +5794,9 @@ namespace menu_ui {
           }
           // A swatch opens (or closes) its picker; the rest of the row selects the region.
           for (int which = 0; which < 2; which++) {
-            if (!clicked_rect(which ? "sw_s" : "sw_l", which ? sa : la, which ? sb : lb)) continue;
+            const bool sw_hit = clicked_rect(which ? "sw_s" : "sw_l", which ? sa : la, which ? sb : lb);
+            files_tip(v.part_files);
+            if (!sw_hit) continue;
             if (picking && g_pick_which == which) { g_pick_region = -1; continue; }
             g_pick_region = i;
             g_pick_which = which;
@@ -5506,6 +5809,7 @@ namespace menu_ui {
           }
           const bool row_hit = clicked_rect("row", ImVec2(sb.x + 4 * S, a.y), ImVec2(rx - text_w(f_small, pct) - 6 * S, b.y));
           if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s of the texture", pct);
+          files_tip(v.part_files);
           if (row_hit) {
             if (io.KeyShift && g_sel_anchor >= 0) {
               std::vector<int> range;  // In the list's order, where a region's details sit under it
@@ -5573,6 +5877,7 @@ namespace menu_ui {
             ImGui::SetNextItemWidth(std::min(cw - 2 * pad, 280 * S));
             ImGui::ColorPicker3("##pick", g_pick_col, ImGuiColorEditFlags_NoSidePreview | ImGuiColorEditFlags_NoSmallPreview |
                                                       ImGuiColorEditFlags_PickerHueBar | ImGuiColorEditFlags_NoLabel | ImGuiColorEditFlags_DisplayHex);
+            files_tip(v.part_files);
             if (ImGui::IsItemDeactivatedAfterEdit()) {
               if (g_pick_which == 0) recolor_test::setLit(i, pack_rgb(g_pick_col));
               else recolor_test::setShadow(i, pack_rgb(g_pick_col));
@@ -5599,9 +5904,11 @@ namespace menu_ui {
                                                        ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_PickerHueWheel))
               recolor_test::setMaterialColor(i, c);
             if (mc.label == "Lines (decal)" && ImGui::IsItemHovered()) ImGui::SetTooltip("The decal lines' color shows in training only for now.");
+            files_tip(mc.files);
             if (mc.edited) {
               ImGui::SameLine();
               if (ImGui::SmallButton("Reset")) recolor_test::resetMaterialColor(i);
+              files_tip(mc.files);
             }
             ImGui::PopID();
           }
@@ -5624,9 +5931,11 @@ namespace menu_ui {
                 recolor_test::setMaterialColor(i, c);
               }
               if (ImGui::IsItemHovered()) ImGui::SetTooltip("Drag to change, or Ctrl+click to type. The game's own value is %.4f.", mc.base);
+              files_tip(mc.files);
               if (mc.edited) {
                 ImGui::SameLine();
                 if (ImGui::SmallButton("Reset")) recolor_test::resetMaterialColor(i);
+                files_tip(mc.files);
               }
               ImGui::PopID();
             }
@@ -5663,9 +5972,11 @@ namespace menu_ui {
                 ImGui::EndCombo();
               }
               if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s%s%s", mc.tip.c_str(), mc.pic_note.empty() ? "" : "\n", mc.pic_note.c_str());
+              files_tip(mc.files);
               if (mc.edited) {
                 ImGui::SameLine();
                 if (ImGui::SmallButton("Reset")) recolor_test::resetMaterialColor(i);
+                files_tip(mc.files);
               }
               if (!mc.pic_note.empty()) {
                 { const ImVec2 at = ImGui::GetCursorScreenPos(); ImGui::SetCursorScreenPos(ImVec2(at.x + pad, at.y)); }
@@ -5700,9 +6011,11 @@ namespace menu_ui {
               recolor_test::setEffectColor(i, c, v.fx_slot);
             if ((!ec.uses.empty() || !ec.used_by.empty()) && ImGui::IsItemHovered())  // What it colors: the game's moves, and the effects taking it by name
               ImGui::SetTooltip("%s%s%s%s", ec.uses.c_str(), !ec.uses.empty() && !ec.used_by.empty() ? "\n" : "", ec.used_by.empty() ? "" : "Used by: ", ec.used_by.c_str());
+            files_tip(ec.files);
             if (ec.edited) {
               ImGui::SameLine();
               if (ImGui::SmallButton("Reset")) recolor_test::resetEffectColor(i, v.fx_slot);
+              files_tip(ec.files);
             }
             const int own = static_cast<int>(std::count_if(ec.per.begin(), ec.per.end(), [](const recolor_test::EffectUse& p) { return p.edited; }));
             if (ec.per.size() > 1 || own > 0) {  // Each effect taking it can have its own color over this one. A saved one shows even alone
@@ -5718,9 +6031,11 @@ namespace menu_ui {
                     recolor_test::setEffectColorFor(i, p.effect, pc, v.fx_slot);
                   if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("%s\n%s", p.effect.c_str(), p.edited ? "Its own color" : "Takes the color above (pick one to give it its own)");
+                  files_tip(p.files);
                   if (p.edited) {
                     ImGui::SameLine();
                     if (ImGui::SmallButton("Reset")) recolor_test::resetEffectColorFor(i, p.effect, v.fx_slot);
+                    files_tip(p.files);
                   }
                   ImGui::PopID();
                 }
@@ -5798,9 +6113,11 @@ namespace menu_ui {
               float c[3] = {m.rgb[0], m.rgb[1], m.rgb[2]};
               if (ImGui::ColorEdit3(m.label.c_str(), c, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_PickerHueWheel)) recolor_test::setCapturedMatColor(k, c, v.cap_gen);
               if (ImGui::IsItemHovered()) ImGui::SetTooltip("The effect's material color (every effect using this material)");
+              files_tip(m.files);
               if (m.edited) {
                 ImGui::SameLine();
                 if (ImGui::SmallButton("Reset")) recolor_test::resetCapturedMatColor(k, v.cap_gen);
+                files_tip(m.files);
               }
               ImGui::PopID();
             }
@@ -5873,6 +6190,7 @@ namespace menu_ui {
                     if (ck.effect == cc.effect && ck.label.find("color scale") == std::string::npos) recolor_test::setCapturedColor(k, all, v.cap_gen);
                   }
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Set all colors");
+                files_tip(cc.files);
                 ImGui::PopID();
                 ImGui::SameLine();
                 ImGui::TextDisabled("Set all");
@@ -5892,9 +6210,11 @@ namespace menu_ui {
             { const ImVec2 at = ImGui::GetCursorScreenPos(); ImGui::SetCursorScreenPos(ImVec2(at.x + pad + 8 * S, at.y)); }
             float c[3] = {cc.rgb[0], cc.rgb[1], cc.rgb[2]};
             if (ImGui::ColorEdit3(cc.label.c_str(), c, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_PickerHueWheel)) recolor_test::setCapturedColor(i, c, v.cap_gen);
+            files_tip(cc.files);
             if (cc.edited) {
               ImGui::SameLine();
               if (ImGui::SmallButton("Reset")) recolor_test::resetCapturedColor(i, v.cap_gen);
+              files_tip(cc.files);
             }
             ImGui::PopID();
           }
@@ -5918,6 +6238,8 @@ namespace menu_ui {
         push_widget_style();
         ImGui::BeginDisabled(left > 0 || v.unsaved);
         if (ImGui::SmallButton("Bake this slot")) recolor_test::bakeRecolor();
+        files_tip("Writes a pak in StriveLabs_colors/baked/ holding edited copies of the files the controls of " + recolor_test::slotLabel(v.slot) +
+                  " change. The game's own paks aren't touched.");
         ImGui::SameLine();
         static std::vector<recolor_test::BakeCandidate> cands;
         static std::vector<char> ticked;
@@ -6004,8 +6326,10 @@ namespace menu_ui {
           if (ImGui::SmallButton("Export recolor")) recolor_test::exportRecolor();
           ImGui::SameLine();
           if (ImGui::SmallButton("Import recolor...")) { recolor_test::listRecolors(); ImGui::OpenPopup("import_recolor"); }
+          files_tip("Changes: every file the controls of " + recolor_test::slotLabel(v.slot) + " change that the recolor holds a value for (hover a control to see its files)");
           ImGui::SameLine();
           if (ImGui::SmallButton("Copy to slot...")) { recolor_test::listRecolors(); ImGui::OpenPopup("copy_slot"); }
+          files_tip("Changes: the same files in the slot you pick (its own textures, materials and palette)");
           if (ImGui::BeginPopup("import_recolor")) {
             if (v.recolor_files.empty()) ImGui::TextDisabled("No exported recolors for this character yet.");
             for (const std::string& f : v.recolor_files)
@@ -6049,6 +6373,7 @@ namespace menu_ui {
               if (ImGui::SmallButton("Load")) recolor_test::loadPalette(pal.file);
               ImGui::EndDisabled();
               if (ImGui::IsItemHovered()) ImGui::SetTooltip("Load onto %s (the current one is backed up in recolors/palettes/%s/.trash)", recolor_test::slotLabel(v.slot).c_str(), v.title.substr(0, v.title.find(' ')).c_str());
+              files_tip("Changes: every file the controls of " + recolor_test::slotLabel(v.slot) + " change that the palette holds a value for (hover a control to see its files)");
               ImGui::SameLine();
               if (ImGui::SmallButton("Overwrite")) {
                 p_file = pal.file; p_info_only = false;
@@ -6117,14 +6442,22 @@ namespace menu_ui {
           ImGui::SameLine();
           if (ImGui::SmallButton("Import textures...")) tex_browser_open();
           if (ImGui::IsItemHovered()) ImGui::SetTooltip("An export's <Part>_Lit/_Shadow PNGs and <Part>_material_colors.txt and effects.txt (each goes on its part), or any PNG, BMP or TIFF at the shown part's size. The regions take a picture's colors (an edited copy of this color's own export only brings what was changed in it); the rest comes in as paint.");
+          files_tip(v.part_files.empty() ? std::string() : "For the shown part, and the same files of each part an export file names:\n" + v.part_files);
           ImGui::EndDisabled();
           ImGui::Dummy(ImVec2(cw, 6 * S));
           { const ImVec2 at = ImGui::GetCursorScreenPos(); ImGui::SetCursorScreenPos(ImVec2(at.x + pad, at.y)); }
           if (ImGui::SmallButton("Reset part")) { recolor_test::reset(-1); g_pick_region = -1; }
           if (ImGui::IsItemHovered()) ImGui::SetTooltip("The shown part's region and material colors back to the game's (its paint stays)");
+          if (ImGui::IsItemHovered()) {
+            std::string all = v.part_files;
+            for (const auto& mc : v.material_colors)
+              if (!mc.files.empty()) all += (all.empty() ? "" : "\n") + mc.files;
+            files_tip(all);
+          }
           ImGui::SameLine();
           if (ImGui::SmallButton("Reset whole color")) { recolor_test::resetColor(); g_pick_region = -1; }
           if (ImGui::IsItemHovered()) ImGui::SetTooltip("Every part, paint and effect color of this slot back to the game's. The old recolor is kept in palettes/.trash.");
+          files_tip("Changes: every file the controls of " + recolor_test::slotLabel(v.slot) + " change, for every part (hover a control to see its files)");
           pop_widget_style();
           ImGui::Dummy(ImVec2(cw, 6 * S));
         }
@@ -6154,9 +6487,27 @@ namespace menu_ui {
         ImGui::Spacing();
         auto list = [&](const char* id, const char* head, const std::vector<std::string>& lines, float h) {
           ImGui::TextDisabled("%s (%d)", head, static_cast<int>(lines.size()));
-          ImGui::BeginChild(id, ImVec2(0, h), true);
+          if (!lines.empty()) {
+            ImGui::SameLine();
+            ImGui::PushID(id);
+            if (ImGui::SmallButton("Copy all")) {
+              std::string all;
+              for (const std::string& l : lines) all += l + "\r\n";
+              ImGui::SetClipboardText(all.c_str());
+            }
+            ImGui::PopID();
+          }
+          ImGui::SetNextWindowSizeConstraints(ImVec2(0, 60 * S), ImVec2(FLT_MAX, ImGui::GetMainViewport()->Size.y * 0.6f));
+          ImGui::BeginChild(id, ImVec2(0, h), ImGuiChildFlags_Borders | ImGuiChildFlags_ResizeY);
           if (lines.empty()) ImGui::TextDisabled("none");
-          for (const std::string& l : lines) ImGui::TextWrapped("%s", l.c_str());
+          for (size_t i = 0; i < lines.size(); i++) {
+            ImGui::TextWrapped("%s", lines[i].c_str());
+            if (ImGui::IsItemHovered()) {
+              ImGui::GetWindowDrawList()->AddRectFilled(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), IM_COL32(255, 255, 255, 22));
+              if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) ImGui::SetClipboardText(lines[i].c_str());
+              ImGui::SetTooltip("Click to copy this line");
+            }
+          }
           ImGui::EndChild();
         };
         if (r.ok) list("bake_in", "Baked", r.baked, 170 * S);
@@ -6391,10 +6742,10 @@ namespace menu_ui {
           const ImVec2 la(o.x + (nav_w - lw) * 0.5f, credit_y - 6 * S - lh);
           dl->AddImage(logo, la, ImVec2(la.x + lw, la.y + lh), ImVec2(0, 0), ImVec2(1, 1), IM_COL32(255, 255, 255, 230));
           logo_drawn = true;
-          if (ImGui::IsMouseHoveringRect(la, ImVec2(la.x + lw, la.y + lh)) && over_window()) ImGui::SetTooltip("Built on WistfulHopes' work");
+          if (ImGui::IsMouseHoveringRect(la, ImVec2(la.x + lw, la.y + lh)) && over_window()) ImGui::SetTooltip("StriveLabs v%s", update_check::kVersion);
         }
       }
-      if (!logo_drawn) text(dl, f_small, ImVec2(o.x + pad, credit_y), DIM, "Built on WistfulHopes' work");
+      if (!logo_drawn) text(dl, f_small, ImVec2(o.x + pad, credit_y), DIM, std::string("StriveLabs v") + update_check::kVersion);
 
       // Page header
       const float px = o.x + nav_w;

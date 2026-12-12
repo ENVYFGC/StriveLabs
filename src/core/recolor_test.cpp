@@ -14,6 +14,7 @@
 // region then glides the camera straight to it.
 #include <polyhook2/Detour/x64Detour.hpp>
 #include "recolor_test.h"
+#include "shot_tools.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -33,6 +34,8 @@
 namespace crash_log { void quiet(bool on); }
 #include "matpics.h"
 #include "pak_mount.h"
+#include "mesh_read.h"
+#include "mesh_data.h"
 #include "perf_log.h"
 #include "object_scan.h"
 
@@ -136,6 +139,7 @@ namespace {
   // Kept on disk (cache/<CHR>/extra_parts.txt) so the menus know them before any fight, in every color slot.
   std::map<std::string, std::string> g_extra_mi;      // "CHR/MI_NAME" (upper case) -> kind
   std::map<std::string, std::wstring> g_extra_read;   // "CHR/KIND" -> the material's own name
+  std::map<std::string, std::wstring> g_extra_pkg;
   bool slotOfPath(const std::string& name, std::string& chr, std::string& color);
   std::string extraKey(const std::string& full) {  // "CHR/MI_NAME" for a color material's full name, or "" if it isn't one
     std::string chr, color;
@@ -502,6 +506,10 @@ namespace {
   };
   struct PieceLabels { int w = 0, h = 0; std::vector<uint16_t> at; std::vector<std::string> names; };
   std::filesystem::path pickFile(const std::string& chr) { return g_dir / "atlas" / (chr + "_pick.bin"); }
+  enum MeshFile { kMeshUv, kMeshAtlas, kMeshPick, kMeshSlots };
+  std::filesystem::path meshFile(const std::string& chr, MeshFile which);
+  std::map<std::string, std::set<std::string>> g_slot_tables;
+  int g_mesh_files_serial = 0;
   bool piecesFor(const std::string& kind) { return kind.rfind("MAIN", 0) != 0; }
   std::string pieceStamp(const std::string& chr, const std::string& kind) {
     if (!piecesFor(kind)) return "pieces none";
@@ -1292,8 +1300,15 @@ namespace {
     const std::string have = old ? old->piece_stamp : std::string();
     const bool pieces_fresh = have == want || (have.empty() && want == "pieces none");
     std::error_code ec;
-    const bool fresh = own.empty() || (old && std::filesystem::last_write_time(file, ec) >= std::filesystem::last_write_time(dir / (own + "_BaseMap.png"), ec) &&
-                                       std::filesystem::last_write_time(file, ec) >= std::filesystem::last_write_time(dir / (own + "_SssMap.png"), ec) && !ec);
+    bool fresh = own.empty() || (old && std::filesystem::last_write_time(file, ec) >= std::filesystem::last_write_time(dir / (own + "_BaseMap.png"), ec) &&
+                                 std::filesystem::last_write_time(file, ec) >= std::filesystem::last_write_time(dir / (own + "_SssMap.png"), ec) && !ec);
+    if (fresh && !own.empty())
+      for (const std::string& c : prefixes)
+        for (const char* m : {"_BaseMap.png", "_SssMap.png"}) {
+          std::error_code pe;
+          const auto pin = dir / "pinned" / (c + m);
+          if (c != own && std::filesystem::exists(pin, pe) && std::filesystem::last_write_time(pin, pe) > std::filesystem::last_write_time(file, pe) && !pe) fresh = false;
+        }
     if (old && old->prefixes == prefixes && fresh && pieces_fresh) { archiveMap(dir, kind, *old); return old; }  // Kept too, so a save made on it can move onto another.
     auto m = buildMap(dir, prefixes, own, want == "pieces none" ? nullptr : &kind);
     if (m) { m->prefixes = prefixes; m->piece_stamp = want; }
@@ -1400,6 +1415,7 @@ namespace {
     std::string src;                                  // the color folder its textures come from, if not its own (Anji's koi: Color01's in every color)
     std::vector<UObject*> mids;                       // the game's materials wearing it
     size_t own_mids = 0;                              // how many of them are on its meshes (the rest: the fight pool's live copies)
+    std::set<UObject*> copies;
     std::vector<std::pair<UObject*, UObject*>> orig;  // Each material's own BaseMap and SssMap
     std::vector<UObject*> comps;                      // the meshes wearing it (their bones name the parts)
     bool kept_hidden = false;                         // a model the game only shows during a move (Sol's Dragon Install)
@@ -1408,6 +1424,10 @@ namespace {
     std::vector<std::pair<UObject*, UObject*>> orig_p;
     bool look_p = false;
     bool no_part = false;
+    bool fx_only = false;
+    UObject* fx_mic = nullptr;
+    std::vector<UObject*> alias_mids;
+    std::vector<const uint8_t*> alias_items;
   };
   const char* const kSkinParams[2] = {"GIO_Skin_Base", "GIO_Skin_Sss"};
   const TCHAR* const kSkinParamsW[2] = {STR("GIO_Skin_Base"), STR("GIO_Skin_Sss")};
@@ -1420,6 +1440,9 @@ namespace {
     int stuck = 0;                           // Frames a color has waited for its files
     int only = 0;                            // One color is read again (its textures changed), the others are kept
     std::map<std::string, std::string> ids;  // prefix -> its textures' ids, as read
+    std::set<std::string> stock;
+    int no_mat = 0;
+    std::string why;
   };
   struct Shown { UObject* base = nullptr; UObject* sss = nullptr; };
   // Where a region is on the model, from the mapping (kept on disk per character and kind).
@@ -1446,6 +1469,12 @@ namespace {
 
   bool g_open = false;
   std::vector<Target> g_targets;
+  UObject* ctxOf(const Target& t) {
+    if (t.fx_only)
+      for (const Target& o : g_targets)
+        if (o.pawn == t.pawn && !o.fx_only && !o.mids.empty()) return o.mids.front();
+    return t.mids.empty() ? nullptr : t.mids.front();
+  }
   int g_target = 0;
   std::map<std::string, std::shared_ptr<CharMap>> g_maps;  // By map key (character and kind)
   std::set<std::string> g_map_failed;                      // map keys whose colors couldn't be read
@@ -1541,6 +1570,49 @@ namespace {
   std::string partKey(const Target& t) { return t.chr + "/" + t.color + "/" + t.kind; }
   std::string kindOf(const Target& t) { return t.look_p ? t.kind + kPoweredTail : t.kind; }
   std::string keyOf(const Target& t) { return t.look_p ? partKey(t) + kPoweredTail : partKey(t); }
+  UObject* partMic(const Target& o) {
+    if (o.fx_only) return o.fx_mic;
+    std::string n, k;
+    return o.mids.empty() ? nullptr : colorSource(o.mids.front(), n, k);
+  }
+  std::string fxSource(const std::string& chr, const std::string& kind) {
+    auto x = g_extra_read.find(chr + "/" + kind);
+    if (x == g_extra_read.end() || x->second.empty() || x->second[0] != L'/') return {};
+    return narrow(x->second);
+  }
+  bool isMatInstance(UObject* m);
+  bool effDefault(UObject* m, const std::string& name, float out[4]);
+  bool isDynamic(UObject* m);
+  template <class F> void aliasEach(UObject* m, F f) {
+    struct Arr { uint8_t* data; int32_t num, max; };
+    UObject* src = isDynamic(m) ? parentOf(m) : nullptr;
+    std::set<std::string> seen;
+    for (int depth = 0; src && depth < 6 && isMatInstance(src); depth++, src = parentOf(src)) {
+      auto* a = src->GetValuePtrByPropertyNameInChain<Arr>(STR("TextureParameterValues"));
+      for (int i = 0; a && i < a->num && i < 32; i++) {
+        const FName n = *reinterpret_cast<const FName*>(a->data + i * 40);
+        UObject* tex = *reinterpret_cast<UObject* const*>(a->data + i * 40 + 16);
+        const std::string nn = narrow(n.ToString());
+        if (!seen.insert(nn).second || !tex || nn == "BaseMap" || nn == "SssMap" || nn == kSkinParams[0] || nn == kSkinParams[1]) continue;
+        f(n, tex);
+      }
+    }
+  }
+  bool hasAlias(UObject* m, UObject* base0, UObject* sss0) {
+    bool any = false;
+    aliasEach(m, [&](const FName&, UObject* tex) { any = any || (base0 && tex == base0) || (sss0 && tex == sss0); });
+    return any;
+  }
+  void aliasSwap(UObject* m, UObject* base0, UObject* sss0, UObject* nb, UObject* ns) {
+    static UFunction* st = fn(STR("/Script/Engine.MaterialInstanceDynamic:SetTextureParameterValue"));
+    if (!st || !m) return;
+    aliasEach(m, [&](const FName& n, UObject* tex) {
+      UObject* to = base0 && tex == base0 ? (nb ? nb : base0) : sss0 && tex == sss0 ? (ns ? ns : sss0) : nullptr;
+      if (!to) return;
+      struct { FName name; UObject* value; } p{n, to};
+      m->ProcessEvent(st, &p);
+    });
+  }
   bool poweredKind(const std::string& k) {
     return k.size() > kPoweredTail.size() && k.compare(k.size() - kPoweredTail.size(), kPoweredTail.size(), kPoweredTail) == 0;
   }
@@ -2031,6 +2103,9 @@ namespace {
       if (t.orig[i].second == t.orig.front().second)  // A material with an SssMap of its own is left alone
         setTexture(t.mids[i], STR("SssMap"), pv && ps ? (sp.sss ? sp.sss : t.orig_p[i].second) : sn.sss ? sn.sss : t.orig[i].second);
     }
+    if (!t.orig.empty())
+      for (size_t i = 0; i < t.alias_mids.size() && i < t.alias_items.size(); i++)
+        if (t.alias_items[i] && *reinterpret_cast<UObject* const*>(t.alias_items[i]) == t.alias_mids[i] && !(*reinterpret_cast<const int32_t*>(t.alias_items[i] + 8) & ((1 << 28) | (1 << 29)))) aliasSwap(t.alias_mids[i], t.orig.front().first, t.orig.front().second, sn.base, sn.sss);
   }
   bool anyEdit(const std::vector<Edit>& ed) {
     return std::any_of(ed.begin(), ed.end(), [](const Edit& e) { return e.has_lit || e.has_shadow; });
@@ -2882,6 +2957,60 @@ namespace {
     return n;
   }
   std::string meshNameOf(UObject* c);
+  struct Twin {
+    UObject* obj = nullptr;
+    const uint8_t* item = nullptr;
+    UObject* cls = nullptr;
+    UObject* parent = nullptr;
+    bool alive() const {
+      if (!item || *reinterpret_cast<UObject* const*>(item) != obj || (*reinterpret_cast<const int32_t*>(item + 8) & ((1 << 28) | (1 << 29)))) return false;
+      return obj->GetClassPrivate() == cls && parentOf(obj) == parent;
+    }
+  };
+  std::vector<Twin> g_twins;
+  std::vector<Twin> g_twin_pool;
+  Clock::time_point g_twin_pool_at;
+  const std::vector<Twin>* g_twin_only = nullptr;
+  void twinKeep(const Twin& tw) {
+    if (std::none_of(g_twins.begin(), g_twins.end(), [&](const Twin& x) { return x.obj == tw.obj; })) g_twins.push_back(tw);
+  }
+  std::vector<Twin> poolTwins(const Target& t, const std::vector<UObject*>& mats, bool mirror) {
+    std::vector<Twin> out;
+    if (mats.empty() || mirror || !t.src.empty() || !equipOf(t.kind).empty()) return out;
+    std::map<UObject*, int> parents;
+    std::set<UObject*> skip(mats.begin(), mats.end());
+    for (UObject* m : mats) {
+      UObject* p = parentOf(m);
+      if (!p) continue;
+      std::string c2, s2;
+      if (!slotOfPath(narrow(p->GetFullName()), c2, s2) || c2 != t.chr || s2 != t.color) continue;
+      int& outside = parents.emplace(p, 1).first->second;
+      if (!g_vec_outside.count(m)) outside = 0;
+    }
+    if (parents.empty()) return out;
+    for (UObject* c : fighterParts())
+      if (c) for (int i = 0, n = (std::min)(numMaterials(c), 64); i < n; i++) skip.insert(material(c, i));
+    if (!g_twin_only && (g_twin_pool_at == Clock::time_point{} || Clock::now() - g_twin_pool_at > std::chrono::seconds(1))) {
+      std::vector<UObject*> pool;
+      allOf(STR("REDMaterialInstanceDynamic"), pool);
+      g_twin_pool.clear();
+      for (UObject* m : pool)
+        if (m && m->GetObjectItem()) g_twin_pool.push_back({m, reinterpret_cast<const uint8_t*>(m->GetObjectItem()), m->GetClassPrivate(), parentOf(m)});
+      g_twin_pool_at = Clock::now();
+    }
+    for (const Twin& tw : g_twin_only ? *g_twin_only : g_twin_pool) {
+      auto par = parents.find(tw.parent);
+      if (par == parents.end() || skip.count(tw.obj) || !tw.alive()) continue;
+      if (tw.obj->GetOuterPrivate() != mats.front()->GetOuterPrivate()) continue;
+      skip.insert(tw.obj);
+      if (par->second) g_vec_outside.insert(tw.obj);
+      out.push_back(tw);
+    }
+    return out;
+  }
+  bool mirrorOf(const Target& t) {
+    return std::any_of(g_targets.begin(), g_targets.end(), [&](const Target& o) { return o.pawn != t.pawn && o.chr == t.chr && o.color == t.color; });
+  }
   void buildVecs(const Target& t) {
     g_vecs.clear();
     g_vecs_for = partKey(t);
@@ -2984,6 +3113,17 @@ namespace {
         if (outside_mesh) g_vec_outside.insert(m);
         mats.push_back(m);
       }
+    {
+      int twins = 0;
+      for (const Twin& tw : poolTwins(t, mats, mirrorOf(t))) {
+        const auto owner = g_vec_owner.emplace(tw.obj, partKey(t)).first;
+        if (owner->second != partKey(t)) continue;
+        twinKeep(tw);
+        mats.push_back(tw.obj);
+        twins++;
+      }
+      if (twins) COMBO_LOG("color editor: " + partKey(t) + " material colors also go to " + std::to_string(twins) + " copies of the same materials on no fighter mesh (a summon's own model)");
+    }
     for (VecGroup& row : partRows(mats)) {
       for (size_t i = 0; i < row.mids.size(); i++) {
         const std::string& prm = row.params[i];
@@ -3203,6 +3343,23 @@ namespace {
     auto it = table.find(codeOf(chr) + "\t" + key);
     return it == table.end() ? none : it->second;
   }
+  const std::pair<std::string, std::string>& partUse(const std::string& chr, const std::string& kind) {
+    static std::map<std::string, std::pair<std::string, std::string>> table;
+    static bool read = false;
+    if (!read) {
+      read = true;
+      std::ifstream f(g_dir / "part_uses.txt");
+      std::string line;
+      while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t a = line.find('\t'), b = a == std::string::npos ? a : line.find('\t', a + 1), c = b == std::string::npos ? b : line.find('\t', b + 1);
+        if (c != std::string::npos) table[line.substr(0, b)] = {line.substr(b + 1, c - b - 1), line.substr(c + 1)};
+      }
+    }
+    static const std::pair<std::string, std::string> none;
+    auto it = table.find(codeOf(chr) + "\t" + kind);
+    return it == table.end() ? none : it->second;
+  }
   uint8_t* fxDist(UObject* module, const TCHAR* prop = STR("ColorOverLife")) { return module ? module->GetValuePtrByPropertyNameInChain<uint8_t>(prop) : nullptr; }
   // The color modules of the loaded effects, and the property each keeps its RGB in.
   // ASW's own REDParticleModuleColorByName copies a palette color by name (ColorPatternName) into its ColorOverLife
@@ -3217,17 +3374,42 @@ namespace {
     auto* n = m->GetValuePtrByPropertyNameInChain<FName>(STR("ColorPatternName"));
     return n ? narrow(n->ToString()) : std::string();
   }
+  std::map<UObject*, Kept> g_fx_consts;
+  void fxConstsFind() {
+    std::vector<UObject*> all;
+    allOf(STR("DistributionVectorConstant"), all);
+    for (UObject* o : all)
+      if (o) g_fx_consts[o] = keep(o);
+  }
+  float* distConst(uint8_t* d) {
+    UObject* o = *reinterpret_cast<UObject**>(d + 64);
+    if (!o) return nullptr;
+    auto it = g_fx_consts.find(o);
+    if (it == g_fx_consts.end() || !it->second.alive()) return nullptr;
+    return o->GetValuePtrByPropertyNameInChain<float>(STR("Constant"));
+  }
+  int distCount(uint8_t* d) {
+    const FArr* v = reinterpret_cast<FArr*>(d + 8);
+    return v->num > 0 ? v->num : distConst(d) ? 3 : 0;
+  }
+  float* distVals(uint8_t* d) {
+    FArr* v = reinterpret_cast<FArr*>(d + 8);
+    return v->num > 0 ? v->data : distConst(d);
+  }
   void distWrite(uint8_t* d, const std::vector<float>& orig, const float* values) {  // values is laid out like orig (table, MinValueVec, MaxValueVec)
     if (!d) return;
-    FArr* v = reinterpret_cast<FArr*>(d + 8);
-    if (v->num + 6 != static_cast<int>(orig.size())) return;
-    std::memcpy(v->data, values, sizeof(float) * v->num);
-    std::memcpy(d + 40, values + v->num, sizeof(float) * 3);
-    std::memcpy(d + 52, values + v->num + 3, sizeof(float) * 3);
+    const int n = distCount(d);
+    float* to = distVals(d);
+    if (!to || n + 6 != static_cast<int>(orig.size())) return;
+    std::memcpy(to, values, sizeof(float) * n);
+    std::memcpy(d + 40, values + n, sizeof(float) * 3);
+    std::memcpy(d + 52, values + n + 3, sizeof(float) * 3);
   }
   std::vector<float> distRead(uint8_t* d) {
-    FArr* v = reinterpret_cast<FArr*>(d + 8);
-    std::vector<float> o(v->data, v->data + v->num);
+    const int n = distCount(d);
+    const float* from = distVals(d);
+    std::vector<float> o;
+    if (from && n > 0) o.assign(from, from + n);
     o.insert(o.end(), reinterpret_cast<float*>(d + 40), reinterpret_cast<float*>(d + 40) + 3);
     o.insert(o.end(), reinterpret_cast<float*>(d + 52), reinterpret_cast<float*>(d + 52) + 3);
     return o;
@@ -3241,6 +3423,16 @@ namespace {
     }
     return out;
   }
+  bool fxBlack(const std::vector<float>& orig) {
+    return std::all_of(orig.begin(), orig.end(), [](float x) { return x == 0.0f; });
+  }
+  std::vector<float> fxRatioed(const std::vector<float>& orig, const float rgb[3]) {
+    if (!fxBlack(orig)) return ratioed(orig, rgb);
+    std::vector<float> out = orig;
+    for (size_t i = 0; i + 8 < out.size(); i += 3)
+      for (int c = 0; c < 3; c++) out[i + c] = rgb[c];
+    return out;
+  }
   // The asset's color table, or null if it's not loaded (or the module's no longer in it).
   bool fxModuleListed(UObject* asset, UObject* module) {
     struct E { uint8_t name[8]; UObject* mod; };
@@ -3251,21 +3443,15 @@ namespace {
     return false;
   }
   void fxWrite(FxColor& f, const float* values) {  // values holds the table's, then MinValueVec and MaxValueVec (as in orig)
-    uint8_t* d = fxDist(f.module);
-    if (!d) return;
-    FArr* v = reinterpret_cast<FArr*>(d + 8);
-    if (v->num + 6 != static_cast<int>(f.orig.size())) return;
-    std::memcpy(v->data, values, sizeof(float) * v->num);
-    std::memcpy(d + 40, values + v->num, sizeof(float) * 3);
-    std::memcpy(d + 52, values + v->num + 3, sizeof(float) * 3);
+    distWrite(fxDist(f.module), f.orig, values);
   }
   void fxApply(FxColor& f) {  // the slot's module and every copy of it
-    const std::vector<float> out = ratioed(f.orig, f.rgb);
+    const std::vector<float> out = fxRatioed(f.orig, f.rgb);
     fxWrite(f, f.edited ? out.data() : f.orig.data());
     for (const FxCopy& c : f.copies) {
       if (!c.k.alive()) continue;  // Its effect has unloaded since
       const float* rgb = c.named ? (f.edited ? f.rgb : nullptr) : fxRgbFor(f, c.effect);
-      const std::vector<float> co = rgb ? ratioed(c.orig, rgb) : c.orig;
+      const std::vector<float> co = rgb ? fxRatioed(c.orig, rgb) : c.orig;
       distWrite(fxDist(c.module, c.prop), c.orig, co.data());
     }
   }
@@ -3292,6 +3478,7 @@ namespace {
     }
     g_fx_slots.clear();
     g_fx_checked.clear();
+    g_fx_consts.clear();
     g_fx_for.clear();
   }
   std::filesystem::path fxFile(const std::string& chr, const std::string& color) { return g_dir / "saved" / chr / (color + "_effects.txt"); }
@@ -3318,6 +3505,7 @@ namespace {
     g_fx_for = t.chr + "/" + t.color;
     if (g_fx_slots.count(g_fx_for)) return;  // Another part of the same slot, or back from the other fighter
     FxSlot& slot = g_fx_slots[g_fx_for];
+    fxConstsFind();
     slot.path = materialDir(t.chr, t.color) + L"/PTCColorAndMaterial.PTCColorAndMaterial";
     UObject* asset = UObjectGlobals::StaticFindObject<UObject*>(nullptr, nullptr, slot.path.c_str());
     if (asset && asset->GetObjectItem() &&  // Kept loaded while we may change it, unless the game already keeps it (RootSet, flags +8 bit 30)
@@ -3346,16 +3534,14 @@ namespace {
       UObject* mod = table->data[i].mod;
       uint8_t* d = fxDist(mod);
       if (!d) continue;
-      FArr* v = reinterpret_cast<FArr*>(d + 8);
-      if (v->num <= 0 || v->num > 4096 || v->num % 3) continue;  // Must be an RGB table
+      const int n = distCount(d);
+      if (n <= 0 || n > 4096 || n % 3) continue;
       FxColor f;
       f.label = narrow(table->data[i].name.ToString());
       f.uses = fxUses(t.chr, f.label);
       if (const std::string& mv = fxMoves(t.chr, f.label); !mv.empty()) f.uses += (f.uses.empty() ? "Moves: " : "\nMoves: ") + mv;
       f.module = mod;
-      f.orig.assign(v->data, v->data + v->num);
-      f.orig.insert(f.orig.end(), reinterpret_cast<float*>(d + 40), reinterpret_cast<float*>(d + 40) + 3);
-      f.orig.insert(f.orig.end(), reinterpret_cast<float*>(d + 52), reinterpret_cast<float*>(d + 52) + 3);
+      f.orig = distRead(d);
       const float m = (std::max)({f.orig[0], f.orig[1], f.orig[2], 1e-6f});  // Shows the first color's hue
       for (int c = 0; c < 3; c++) f.rgb[c] = f.orig[static_cast<size_t>(c)] / m;
       auto s = g_fx_saved[g_fx_for].find(f.label);
@@ -3403,6 +3589,7 @@ namespace {
           if (f == g_fx.end()) continue;
           uint8_t* d = fxDist(tb->data[i].mod);
           uint8_t* ad = fxDist(f->module);
+          if (d && distCount(d) == 0) continue;
           const std::vector<float> now = d ? distRead(d) : std::vector<float>();
           same = !now.empty() && (now == f->orig || (ad && now == distRead(ad)));  // The slot's colors, either as the game has them or as we changed them
           if (same) match.push_back({static_cast<size_t>(f - g_fx.begin()), tb->data[i].mod});
@@ -3442,6 +3629,7 @@ namespace {
           if (capHolds(m)) continue;  // A capture has it
           const std::string pattern = fxPattern(m);
           for (FxColor& f : g_fx) {
+            if (fxBlack(f.orig)) continue;
             if (m == f.module || static_cast<size_t>(v->num) + 6 != f.orig.size() ||
                 std::memcmp(v->data, f.orig.data(), sizeof(float) * v->num) != 0)
               continue;
@@ -3473,12 +3661,15 @@ namespace {
   // comes off when a component plays something else. ----------------------
   struct UArr { UObject** data; int32_t num, max; };
   void matDress(UObject* psc, UObject* tpl, std::ptrdiff_t em_off);  // For effect material colors. Defined below, with the captured effects.
+  void fxDiagScan();
+  bool fxDiagOn();
+  void directDress(UObject* psc, UObject* tpl, std::ptrdiff_t em_off);
   void matUndressAll();
   void matForgetComponent(UObject* psc);  // Destroyed, so forget it without reading it
   void matForgetGone();                   // Forgets what's no longer in the pool
   void matForget();
   std::map<UObject*, std::vector<std::pair<int, std::string>>> g_named;  // template -> (emitter, material name) asked for
-  struct Smeared { UObject* tpl = nullptr; std::vector<std::pair<int, Kept>> prev; };  // what each emitter had before ours
+  struct Smeared { UObject* tpl = nullptr; std::vector<std::pair<int, Kept>> prev; std::string slot; };  // what each emitter had before ours
   std::map<UObject*, Smeared> g_smeared;      // component -> what we changed
   // A kept object, checked through its slot in the global object array (which outlives the object). It's alive if
   // the slot still holds it and it isn't being destroyed. FUObjectItem has Object at +0 and Flags at +8, and 4.25's
@@ -3528,13 +3719,16 @@ namespace {
   std::atomic<UClass*> g_mid_class{nullptr};
   std::atomic<bool> g_mid_hooked{false};
   std::atomic<bool> g_mid_stale{true};
+  std::mutex g_pool_new_m;
+  std::vector<Kept> g_pool_new;
+  std::atomic<bool> g_pool_stale{false};
   bool g_smear_stale = true;                  // Targets or edits changed, so look the names up again
   const std::vector<std::pair<int, std::string>>& namedMaterials(UObject* tpl) {
     auto it = g_named.find(tpl);
     if (it != g_named.end()) return it->second;
     std::vector<std::pair<int, std::string>> out;
     auto* emitters = tpl->GetValuePtrByPropertyNameInChain<UArr>(STR("Emitters"));
-    for (int e = 0; emitters && e < emitters->num && e < 32; e++) {
+    for (int e = 0; emitters && e < emitters->num && e < 64; e++) {
       UObject* em = emitters->data[e];
       auto* lods = em ? em->GetValuePtrByPropertyNameInChain<UArr>(STR("LODLevels")) : nullptr;
       if (!lods || lods->num < 1 || !lods->data[0]) continue;
@@ -3576,7 +3770,6 @@ namespace {
     }
     auto h = g_hid.find(psc);
     if (want) { setVisible(psc, false); g_hid[psc] = tpl; }  // Every update, since the pool can show it again when it plays
-    // ponytail: shown again as visible, not as it was (the pool's components are visible while they play)
     else if (h != g_hid.end()) { setVisible(psc, true); g_hid.erase(h); }
   }
   void setEmitterMaterial(UObject* psc, int index, UObject* mat) {  // UParticleSystemComponent::SetMaterial: EmitterMaterials[index]
@@ -3617,7 +3810,9 @@ namespace {
     struct { UObject* mi; } prm{from};
     to->ProcessEvent(f, &prm);
   }
-  std::map<std::pair<UObject*, std::string>, EffCopy> g_eff_copies;  // by (the effect's material, the part's key)
+  std::map<std::pair<UObject*, std::string>, EffCopy> g_eff_copies;
+  std::map<std::pair<UObject*, std::string>, UObject*> g_fx_mids;
+  void aliasAll(UObject* m, const std::string& slot);  // by (the effect's material, the part's key)
   UObject* makeDynamic(UObject* world, UObject* parent) {  // KismetMaterialLibrary::CreateDynamicMaterialInstance (4.25: world, parent, name)
     static UObject* lib = cdo(STR("/Script/Engine.Default__KismetMaterialLibrary"));
     static UFunction* f = fn(STR("/Script/Engine.KismetMaterialLibrary:CreateDynamicMaterialInstance"));
@@ -3695,6 +3890,7 @@ namespace {
       if (c.base != nb || c.pbase != pb) {
         copyOverrides(c.mid, c.src);
         effOwnBack(c.mid, c.mic, c.own_sss, c.own_pb, c.own_ps);
+        aliasAll(c.mid, t.chr + "/" + t.color + "/");
         c.base = nb;
         c.pbase = pb;
         static std::set<UObject*> said;  // What the copy draws with, once
@@ -3710,11 +3906,14 @@ namespace {
       if (!Kept{c.src, c.src_item}.alive()) { c.src = nullptr; continue; }  // The part's material is gone, so leave it as it was
       copyOverrides(c.mid, c.src);
       effOwnBack(c.mid, c.mic, c.own_sss, c.own_pb, c.own_ps);
+      aliasAll(c.mid, k.second.substr(0, k.second.rfind('/') + 1));
     }
   }
   void effCopiesForget() {  // The fight is gone
     for (auto& [k, c] : g_eff_copies) unrootOne(c.mid);
     g_eff_copies.clear();
+    for (auto& [k, m] : g_fx_mids) unrootOne(m);
+    g_fx_mids.clear();
   }
   bool wearsOurs(const Target& o) {  // Edited, or wearing our textures now (a part with only paint)
     if (anyEdit(g_edits[keyOf(o)])) return true;
@@ -3729,16 +3928,31 @@ namespace {
   // The live copy for a material name of the shown slot. That's the name's color material in the slot's table,
   // worn by a target as one of our edited copies, or an effect's own copy of a part's material, given the part's
   // edited textures.
-  UObject* liveForName(const std::string& name) {
-    Target* t = target();
-    if (!t) return nullptr;
+  std::map<std::string, bool> g_table_has;
+  std::map<UObject*, std::pair<std::string, std::string>> g_tpl_slot;
+  bool tableHasName(const std::string& chr, const std::string& color, const std::string& name) {
+    const std::string key = chr + "/" + color + "/" + name;
+    const auto known = g_table_has.find(key);
+    if (known != g_table_has.end()) return known->second;
+    const std::wstring path = materialDir(chr, color) + L"/PTCColorAndMaterial.PTCColorAndMaterial";
+    UObject* asset = UObjectGlobals::StaticFindObject<UObject*>(nullptr, nullptr, path.c_str());
+    struct E { FName name; UArr mats; };
+    struct A { E* data; int32_t num, max; };
+    auto* table = asset ? asset->GetValuePtrByPropertyNameInChain<A>(STR("MaterialTable")) : nullptr;
+    bool has = false;
+    for (int i = 0; table && i < table->num && i < 64 && !has; i++) has = narrow(table->data[i].name.ToString()) == name;
+    return g_table_has[key] = has;
+  }
+  UObject* liveForName(const std::string& name, const std::string& chr, const std::string& color) {
+    const Target slot_of{nullptr, chr, color};
+    const Target* t = &slot_of;
     const std::wstring path = materialDir(t->chr, t->color) + L"/PTCColorAndMaterial.PTCColorAndMaterial";
     UObject* asset = UObjectGlobals::StaticFindObject<UObject*>(nullptr, nullptr, path.c_str());
     struct E { FName name; UArr mats; };
     struct A { E* data; int32_t num, max; };
     auto* table = asset ? asset->GetValuePtrByPropertyNameInChain<A>(STR("MaterialTable")) : nullptr;
     static std::set<std::string> said;
-    if (said.insert(name).second) {
+    if (said.insert(chr + "/" + color + "/" + name).second) {
       std::string rows;
       for (int i = 0; table && i < table->num && i < 64; i++)
         rows += " " + narrow(table->data[i].name.ToString()) + "=" + (table->data[i].mats.num > 0 && table->data[i].mats.data[0] ? narrow(table->data[i].mats.data[0]->GetFullName()) : std::string("-"));
@@ -3751,7 +3965,7 @@ namespace {
         if (o.chr == t->chr && o.color == t->color && wearsOurs(o))  // Unedited parts keep the game's own material
           for (UObject* mid : o.mids) {
             std::string n, k;
-            if (colorSource(mid, n, k) == mic && mid != mic) return mid;
+            if ((colorSource(mid, n, k) == mic || (o.fx_only && parentOf(mid) == mic)) && mid != mic) return mid;
           }
       if (!mic) continue;
       for (const Target& o : g_targets)  // Not a part's own. Is it an effect's copy drawn from a part's texture?
@@ -3771,9 +3985,7 @@ namespace {
   // Whose effect it is, meaning the fighter its component hangs from, if any. Only effects of the shown part's
   // fighter take ours, or of another fighter of the same character in the same color (the same edits). One that
   // can't be told takes ours unless the same character is on stage in another color (a mirror match).
-  bool ourSmear(UObject* psc, UObject* tpl) {
-    const Target* t = target();
-    if (!t) return false;
+  const Target* smearSlot(UObject* psc, UObject* tpl, const std::vector<std::pair<int, std::string>>& named) {
     static std::ptrdiff_t att = -1;
     if (att < 0) {
       auto* a = psc->GetValuePtrByPropertyNameInChain<UObject*>(STR("AttachParent"));
@@ -3792,11 +4004,27 @@ namespace {
     if (owner) {
       for (const Target& o : g_targets)
         for (UObject* comp : o.comps)
-          if (comp->GetOuterPrivate() == owner) return o.chr == t->chr && o.color == t->color;
-      return false;
+          if (comp->GetOuterPrivate() == owner) return &o;
+      return nullptr;
     }
-    const std::string me = codeOf(t->chr);
-    return std::none_of(g_targets.begin(), g_targets.end(), [&](const Target& o) { return codeOf(o.chr) == me && (o.chr != t->chr || o.color != t->color); });
+    auto known = g_tpl_slot.find(tpl);
+    if (known == g_tpl_slot.end()) {
+      const Target* found = nullptr;
+      bool two = false;
+      for (const Target& o : g_targets) {
+        if (found && found->chr == o.chr && found->color == o.color) continue;
+        bool has = false;
+        for (const auto& [e, n] : named) has = has || tableHasName(o.chr, o.color, n);
+        if (!has) continue;
+        if (found) { two = true; break; }
+        found = &o;
+      }
+      known = g_tpl_slot.emplace(tpl, found && !two ? std::make_pair(found->chr, found->color) : std::pair<std::string, std::string>()).first;
+    }
+    if (known->second.first.empty()) return nullptr;
+    for (const Target& o : g_targets)
+      if (o.chr == known->second.first && o.color == known->second.second) return &o;
+    return nullptr;
   }
   void undress(UObject* psc, const Smeared& d) {  // Puts back what it had. If that's gone since, the template's own, by setting no override.
     for (const auto& [e, prev] : d.prev) setEmitterMaterial(psc, e, prev.alive() ? prev.obj : nullptr);
@@ -3860,7 +4088,8 @@ namespace {
     }
     for (const Kept& k : takeNewEffects())
       if (std::none_of(g_smear_pool.begin(), g_smear_pool.end(), [&](const Kept& p) { return p.obj == k.obj; })) g_smear_pool.push_back(k);
-    if (g_smear_stale) { g_smear_live.clear(); g_smear_stale = false; }
+    fxDiagScan();
+    if (g_smear_stale) { g_smear_live.clear(); g_table_has.clear(); g_tpl_slot.clear(); g_smear_stale = false; }
     g_smear_pool.erase(std::remove_if(g_smear_pool.begin(), g_smear_pool.end(), [](const Kept& k) {
                          if (k.alive()) return false;
                          g_smeared.erase(k.obj);  // Destroyed, so forgotten without being read
@@ -3887,24 +4116,31 @@ namespace {
       }
       hideTick(psc, tpl);
       matDress(psc, tpl, em_off);
+      directDress(psc, tpl, em_off);
       if (!tpl) continue;
       const auto& named = namedMaterials(tpl);
       if (named.empty()) continue;
-      if (!ourSmear(psc, tpl)) {  // Another fighter's, so left as the game has it
+      const Target* slot = smearSlot(psc, tpl, named);
+      if (!slot) {
         auto d = g_smeared.find(psc);
         if (d != g_smeared.end()) { undress(psc, d->second); g_smeared.erase(d); }
         continue;
       }
+      const std::string slot_key = slot->chr + "/" + slot->color + "/";
+      if (auto other = g_smeared.find(psc); other != g_smeared.end() && other->second.slot != slot_key) {
+        undress(psc, other->second);
+        g_smeared.erase(other);
+      }
       UObject* m = nullptr;
       for (const auto& [e, n] : named) {
-        if (!g_smear_live.count(n)) {
-          g_smear_live[n] = keep(liveForName(n));  // Alive now, it was just looked up
+        const std::string lk = slot_key + n;
+        if (!g_smear_live.count(lk)) {
+          g_smear_live[lk] = keep(liveForName(n, slot->chr, slot->color));
           static std::set<std::string> said;
-          const std::string line = n + " -> " + (g_smear_live[n].obj ? narrow(g_smear_live[n].obj->GetName()) : std::string("nothing (no edited material for it)"));
+          const std::string line = lk + " -> " + (g_smear_live[lk].obj ? narrow(g_smear_live[lk].obj->GetName()) : std::string("nothing (no edited material for it)"));
           if (said.insert(line).second) COMBO_LOG("smear: " + line);
         }
-        m = g_smear_live[n].alive() ? g_smear_live[n].obj : nullptr;
-        if (!m) break;
+        if (g_smear_live[lk].alive()) m = g_smear_live[lk].obj;
       }
       auto cur = g_smeared.find(psc);
       if (!m) {  // Nothing edited now, so put back what it had
@@ -3915,11 +4151,13 @@ namespace {
       if (cur == g_smeared.end()) {
         Smeared d;
         d.tpl = tpl;
+        d.slot = slot_key;
         for (const auto& [e, n] : named) d.prev.push_back({e, keep(em && e < em->num ? em->data[e] : nullptr)});
         cur = g_smeared.emplace(psc, d).first;
       }
       for (const auto& [e, n] : named) {
-        UObject* want = g_smear_live[n].alive() ? g_smear_live[n].obj : nullptr;
+        const Kept& lv = g_smear_live[slot_key + n];
+        UObject* want = lv.alive() ? lv.obj : nullptr;
         if (want && (!em || em->num <= e || em->data[e] != want)) {
           setEmitterMaterial(psc, e, want);
           auto* after = psc->GetValuePtrByPropertyNameInChain<UArr>(STR("EmitterMaterials"));
@@ -3947,7 +4185,6 @@ namespace {
   // listed, editable like the slot's effect colors (each RGB keeps its total). Kept on disk per color slot by the
   // effect's path, and put on while that slot is the one shown. The game's values go back when the fight stops or
   // another slot is shown.
-  // ponytail: the effects themselves are one per character, so in a mirror the shown slot's colors are on both fighters ----
   struct CapColor {
     std::string effect, path, label;  // effect name, its object path (to find it again), "#3 color over life"
     int index = 0;                    // the module's place in the effect (emitter * 100 + module)
@@ -3973,6 +4210,8 @@ namespace {
   std::vector<std::pair<std::string, std::string>> g_cap_named;  // (effect, palette color it takes by name)
   Clock::time_point g_cap_until;
   std::string g_cap_slot;             // the slot ("SOL/Color08") whose saved captures were applied
+  std::vector<std::string> g_cap_queue;
+  std::string g_cap_queue_slot;
   bool g_cap_unsaved = false;         // g_cap_slot's captured colors changed. Other slots' unsaved ones are staged (g_cap_restore)
   std::map<std::string, std::array<float, 3>> g_cap_saved;  // "path\tindex" -> rgb, for g_cap_slot
   std::string chrOf(const std::string& slot) { return slot.substr(0, slot.find('/')); }
@@ -4039,9 +4278,16 @@ namespace {
       if (at == std::string::npos) continue;
       UObject* mic = UObjectGlobals::StaticFindObject<UObject*>(nullptr, nullptr, wide(k.substr(0, at)).c_str());
       float orig[4] = {};
-      if (!isMatInstance(mic) || !vecDefault(mic, k.substr(at + 2), orig)) continue;
+      if (!isMatInstance(mic) || !effDefault(mic, k.substr(at + 2), orig)) continue;
+      const std::string param = k.substr(at + 2);
+      if (param.rfind("tex:", 0) == 0) {
+        UObject* game = chainTexture(mic, param.c_str() + 4);
+        for (const Kept& m : madeFrom(mic))
+          if (game && m.alive()) setTexture(m.obj, wide(param.substr(4)).c_str(), game);
+        continue;
+      }
       for (const Kept& m : madeFrom(mic))
-        if (m.alive()) setVector(m.obj, wide(k.substr(at + 2)).c_str(), orig);
+        if (m.alive()) setVector(m.obj, wide(param).c_str(), orig);
     }
     g_cap.clear();
     g_cap_gen++;
@@ -4063,7 +4309,7 @@ namespace {
   int takeByName(UObject* ps) {
     int n = 0;
     auto* emitters = ps ? ps->GetValuePtrByPropertyNameInChain<UArr>(STR("Emitters")) : nullptr;
-    for (int e = 0; emitters && e < emitters->num && e < 32; e++) {
+    for (int e = 0; emitters && e < emitters->num && e < 64; e++) {
       UObject* em = emitters->data[e];
       auto* lods = em ? em->GetValuePtrByPropertyNameInChain<UArr>(STR("LODLevels")) : nullptr;
       if (!lods || lods->num < 1 || !lods->data[0]) continue;
@@ -4107,7 +4353,7 @@ namespace {
       f->copies.back().named = true;
       const FxCopy& c = f->copies.back();
       const float* rgb = f->edited ? f->rgb : nullptr;
-      const std::vector<float> co = rgb ? ratioed(c.orig, rgb) : c.orig;
+      const std::vector<float> co = rgb ? fxRatioed(c.orig, rgb) : c.orig;
       distWrite(d, c.orig, co.data());
       COMBO_LOG("color editor: " + narrow(ps->GetName()) + " emitter " + std::to_string(e + 1) + " takes " + pattern + " by name" + (rgb ? ": your color on it" : ""));
       n++;
@@ -4129,14 +4375,12 @@ namespace {
     return m && m->GetClassPrivate() && narrow(m->GetClassPrivate()->GetName()).find("MaterialInstance") != std::string::npos && !isDynamic(m);
   }
   std::map<UObject*, std::vector<std::pair<int, UObject*>>> g_tpl_mats;  // template -> (emitter, material)
-  // ponytail: cached by template address for the session (as g_named). A template unloaded and another loaded at
-  // the same address would reuse it.
   const std::vector<std::pair<int, UObject*>>& emitterMats(UObject* tpl) {
     auto it = g_tpl_mats.find(tpl);
     if (it != g_tpl_mats.end()) return it->second;
     std::vector<std::pair<int, UObject*>> out;
     auto* emitters = tpl->GetValuePtrByPropertyNameInChain<UArr>(STR("Emitters"));
-    for (int e = 0; emitters && e < emitters->num && e < 32; e++) {
+    for (int e = 0; emitters && e < emitters->num && e < 64; e++) {
       UObject* em = emitters->data[e];
       auto* lods = em ? em->GetValuePtrByPropertyNameInChain<UArr>(STR("LODLevels")) : nullptr;
       if (!lods || lods->num < 1 || !lods->data[0]) continue;
@@ -4164,16 +4408,244 @@ namespace {
     }
     return g_tpl_mats[tpl] = out;
   }
+  struct FxBaseColor { std::string param; std::array<float, 4> value; };
+  std::map<std::string, std::vector<FxBaseColor>> g_fxbase;
+  const std::vector<FxBaseColor>* fxBaseColors(UObject* m) {
+    static bool read = false;
+    if (!read) {
+      read = true;
+      std::ifstream f(g_dir / "atlas" / "fxmatcolors.txt");
+      std::string line;
+      while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t t1 = line.find('\t'), t2 = t1 == std::string::npos ? t1 : line.find('\t', t1 + 1);
+        if (t1 == std::string::npos || t2 == std::string::npos || t1 == 0 || t2 == t1 + 1) continue;
+        FxBaseColor c;
+        c.param = line.substr(t1 + 1, t2 - t1 - 1);
+        std::istringstream v(line.substr(t2 + 1));
+        if (!(v >> c.value[0] >> c.value[1] >> c.value[2] >> c.value[3])) continue;
+        std::string key = line.substr(0, t1);
+        for (auto& ch : key) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        g_fxbase[key].push_back(c);
+      }
+      COMBO_LOG("color editor: " + std::to_string(g_fxbase.size()) + " base materials in the table of effect color values (atlas/fxmatcolors.txt)");
+    }
+    if (g_fxbase.empty() || !m) return nullptr;
+    UObject* b = m;
+    for (int depth = 0; depth < 8 && b && (isDynamic(b) || isMatInstance(b)); depth++) b = parentOf(b);
+    if (!b) return nullptr;
+    std::string key = narrow(b->GetPathName());
+    const size_t dot = key.rfind('.');
+    if (dot != std::string::npos) key.resize(dot);
+    for (auto& ch : key) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    const auto it = g_fxbase.find(key);
+    return it == g_fxbase.end() ? nullptr : &it->second;
+  }
+  bool fxBaseDefault(UObject* m, const std::string& name, float out[4]) {
+    const std::vector<FxBaseColor>* l = fxBaseColors(m);
+    if (!l) return false;
+    for (const FxBaseColor& c : *l)
+      if (_stricmp(c.param.c_str(), name.c_str()) == 0) { std::memcpy(out, c.value.data(), sizeof(float) * 4); return true; }
+    return false;
+  }
+  struct FxPic { std::string param, tex; std::array<float, 3> color; };
+  std::map<std::string, std::vector<FxPic>> g_fxpics;
+  const std::string kFxPicParam = "tex:";
+  bool isFxPicParam(const std::string& p) { return p.rfind(kFxPicParam, 0) == 0; }
+  std::string fxPicLabel(const std::string& p) { return isFxPicParam(p) ? "picture " + p.substr(kFxPicParam.size()) : p; }
+  const std::vector<FxPic>* fxPicsOfPackage(std::string pkg) {
+    static bool read = false;
+    if (!read) {
+      read = true;
+      std::ifstream f(g_dir / "atlas" / "fxpictures.txt");
+      std::string line;
+      size_t rows = 0;
+      while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t t1 = line.find('\t'), t2 = t1 == std::string::npos ? t1 : line.find('\t', t1 + 1), t3 = t2 == std::string::npos ? t2 : line.find('\t', t2 + 1);
+        if (t3 == std::string::npos || t1 == 0 || t2 == t1 + 1 || t3 == t2 + 1) continue;
+        FxPic c;
+        c.param = line.substr(t1 + 1, t2 - t1 - 1);
+        c.tex = line.substr(t2 + 1, t3 - t2 - 1);
+        std::istringstream v(line.substr(t3 + 1));
+        if (!(v >> c.color[0] >> c.color[1] >> c.color[2])) continue;
+        std::string key = line.substr(0, t1);
+        for (auto& ch : key) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        g_fxpics[key].push_back(c);
+        rows++;
+      }
+      COMBO_LOG("color editor: " + std::to_string(rows) + " colored pictures on " + std::to_string(g_fxpics.size()) + " effect materials in the table of effect pictures (atlas/fxpictures.txt)");
+    }
+    for (auto& ch : pkg) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    const auto it = g_fxpics.find(pkg);
+    return it == g_fxpics.end() ? nullptr : &it->second;
+  }
+  const FxPic* fxPicOfPackage(const std::string& pkg, const std::string& raw) {
+    if (const std::vector<FxPic>* l = fxPicsOfPackage(pkg))
+      for (const FxPic& c : *l)
+        if (_stricmp(c.param.c_str(), raw.c_str()) == 0) return &c;
+    return nullptr;
+  }
+  std::string fxPicPackage(UObject* m) {
+    for (int depth = 0; depth < 8 && m && isDynamic(m); depth++) m = parentOf(m);
+    if (!m) return {};
+    std::string key = narrow(m->GetPathName());
+    const size_t dot = key.rfind('.');
+    if (dot != std::string::npos) key.resize(dot);
+    return key;
+  }
+  const std::vector<FxPic>* fxPics(UObject* m) {
+    const std::string pkg = fxPicPackage(m);
+    return pkg.empty() ? nullptr : fxPicsOfPackage(pkg);
+  }
+  const FxPic* fxPicOf(UObject* m, const std::string& raw) {
+    const std::string pkg = fxPicPackage(m);
+    return pkg.empty() ? nullptr : fxPicOfPackage(pkg, raw);
+  }
+  Image fxPicTinted(const Image& src, const float rgb[3]) {
+    Image o = src;
+    const float t[3] = {std::clamp(rgb[0], 0.0f, 1.0f), std::clamp(rgb[1], 0.0f, 1.0f), std::clamp(rgb[2], 0.0f, 1.0f)};
+    for (size_t q = 0; q + 3 < o.px.size(); q += 4) {
+      uint8_t* c = &o.px[q];
+      const int mx = (std::max)({c[0], c[1], c[2]}), mn = (std::min)({c[0], c[1], c[2]});
+      if (mx == 0 || mx == mn) continue;
+      const float s = static_cast<float>(mx - mn) / static_cast<float>(mx);
+      for (int i = 0; i < 3; i++) c[i] = static_cast<uint8_t>(std::clamp(std::lround(static_cast<float>(mx) * (1.0f + s * (t[i] - 1.0f))), 0L, 255L));
+    }
+    return o;
+  }
+  Image fxPicHalved(const Image& s) {
+    Image o;
+    o.w = (std::max)(1, s.w / 2);
+    o.h = (std::max)(1, s.h / 2);
+    o.px.resize(static_cast<size_t>(o.w) * o.h * 4);
+    for (int y = 0; y < o.h; y++)
+      for (int x = 0; x < o.w; x++)
+        for (int k = 0; k < 4; k++) {
+          int sum = 0;
+          for (int dy = 0; dy < 2; dy++)
+            for (int dx = 0; dx < 2; dx++) sum += s.px[(static_cast<size_t>((std::min)(s.h - 1, y * 2 + dy)) * s.w + (std::min)(s.w - 1, x * 2 + dx)) * 4 + k];
+          o.px[(static_cast<size_t>(y) * o.w + x) * 4 + k] = static_cast<uint8_t>((sum + 2) / 4);
+        }
+    return o;
+  }
+  std::wstring gameFile(const std::string& pkg, const char* ext);
+  bool texImage(bake::Texture& t, Image& out, std::string& why) {
+    if (t.mips.empty() && !t.parse(why)) return false;
+    if (t.mips.empty()) { why = "it has no mips"; return false; }
+    const bake::Mip& m = t.mips[0];
+    const int bw = (m.w + 3) / 4, bh = (m.h + 3) / 4, bb = bake::blockBytes(t.format);
+    const bake::Bytes& from = m.inline_ ? t.uexp : t.ubulk;
+    const uint8_t* data = t.mipData(0);
+    const size_t need = static_cast<size_t>(bw) * bh * bb;
+    if (from.empty() || data < from.data() || static_cast<size_t>(data - from.data()) + need > from.size()) { why = "its biggest mip isn't in its files"; return false; }
+    out.w = m.w;
+    out.h = m.h;
+    out.px.assign(static_cast<size_t>(m.w) * m.h * 4, 0);
+    for (int by = 0; by < bh; by++)
+      for (int bx = 0; bx < bw; bx++) {
+        uint8_t px[64];
+        if (!bake::decodeBlock(t.format, data + (static_cast<size_t>(by) * bw + bx) * bb, px)) { why = "it's stored in a block format the editor can't read"; return false; }
+        for (int y = 0; y < 4 && by * 4 + y < m.h; y++)
+          for (int x = 0; x < 4 && bx * 4 + x < m.w; x++) std::memcpy(&out.px[(static_cast<size_t>(by * 4 + y) * m.w + bx * 4 + x) * 4], px + (y * 4 + x) * 4, 4);
+      }
+    return true;
+  }
+  struct FxPicLive { std::string key, want; UObject* tex = nullptr; Clock::time_point want_since; };
+  struct FxPicSrc { std::shared_ptr<Image> img; bool failed = false; Clock::time_point failed_at; };
+  std::set<std::string> g_fxpic_retry;
+  Clock::time_point g_fxpic_built;
+  std::map<std::string, FxPicLive> g_fxpic_live;
+  std::map<std::string, FxPicSrc> g_fxpic_src;
+  void fxPicDrop(const std::string& owner) {
+    auto it = g_fxpic_live.find(owner);
+    if (it == g_fxpic_live.end()) return;
+    if (it->second.tex) unrootOne(it->second.tex);
+    g_fxpic_live.erase(it);
+  }
+  void fxPicDropAll() {
+    for (auto& [k, l] : g_fxpic_live)
+      if (l.tex) unrootOne(l.tex);
+    g_fxpic_live.clear();
+    g_fxpic_retry.clear();
+  }
+  UObject* fxPicTex(UObject* ctx, const FxPic& p, const float rgb[3], bool srgb, const std::string& owner, bool& retry) {
+    retry = false;
+    FxPicLive& l = g_fxpic_live[owner];
+    FxPicSrc& s = g_fxpic_src[p.tex];
+    char kb[40];
+    snprintf(kb, sizeof kb, "%ld %ld %ld %d", std::lround(std::clamp(rgb[0], 0.0f, 1.0f) * 255.0f), std::lround(std::clamp(rgb[1], 0.0f, 1.0f) * 255.0f),
+             std::lround(std::clamp(rgb[2], 0.0f, 1.0f) * 255.0f), srgb ? 1 : 0);
+    if (l.tex && l.key == kb) return l.tex;
+    const auto now = Clock::now();
+    if (s.failed) {
+      if (now - s.failed_at < std::chrono::seconds(5)) return nullptr;
+      s.failed = false;
+    }
+    if (l.want != kb) { l.want = kb; l.want_since = now; }
+    if ((l.tex && now - l.want_since < std::chrono::milliseconds(120)) || now - g_fxpic_built < std::chrono::milliseconds(30)) { retry = true; return nullptr; }
+    const std::string name = p.tex.substr(p.tex.rfind('/') + 1);
+    if (!s.img) {
+      bake::Texture t;
+      std::string why;
+      Image full;
+      if (!pak_mount::readFile(gameFile(p.tex, ".uasset"), t.uasset) || !pak_mount::readFile(gameFile(p.tex, ".uexp"), t.uexp)) why = "its file couldn't be read";
+      else {
+        pak_mount::readFile(gameFile(p.tex, ".ubulk"), t.ubulk);
+        texImage(t, full, why);
+      }
+      if (!why.empty() || !full.w) {
+        s.failed = true;
+        s.failed_at = now;
+        static std::set<std::string> said;
+        if (said.insert(p.tex).second) COMBO_LOG("color editor: effect picture " + name + " can't be recolored: " + (why.empty() ? std::string("it's empty") : why));
+        return nullptr;
+      }
+      const int w0 = full.w, h0 = full.h;
+      while (full.w > 1024 || full.h > 1024) full = fxPicHalved(full);
+      COMBO_LOG("color editor: effect picture " + name + " read, " + std::to_string(w0) + "x" + std::to_string(h0) + (full.w != w0 ? ", shown at " + std::to_string(full.w) + "x" + std::to_string(full.h) + " while editing" : std::string()));
+      s.img = std::make_shared<Image>(std::move(full));
+    }
+    const Image img = fxPicTinted(*s.img, rgb);
+    std::vector<uint8_t> png = encodePng(img, !srgb);
+    UObject* tex = importPng(ctx, png);
+    if (!tex) {
+      static std::set<std::string> said;
+      if (said.insert(p.tex).second) COMBO_LOG("color editor: effect picture " + name + ": the game made no texture from the recolored picture");
+      return nullptr;
+    }
+    root(tex);
+    if (l.tex) unrootOne(l.tex);
+    l.tex = tex;
+    l.key = kb;
+    g_fxpic_built = now;
+    return tex;
+  }
+  bool effDefault(UObject* m, const std::string& name, float out[4]) {
+    if (isFxPicParam(name)) {
+      const FxPic* p = fxPicOf(m, name.substr(kFxPicParam.size()));
+      if (!p) return false;
+      out[0] = p->color[0]; out[1] = p->color[1]; out[2] = p->color[2]; out[3] = 1.0f;
+      return true;
+    }
+    return vecDefault(m, name, out) || fxBaseDefault(m, name, out);
+  }
   // An instance's vector parameters (its own and its parents': every one).
   std::vector<std::string> matColorParams(UObject* m) {
     struct Arr { uint8_t* data; int num, max; };
     std::vector<std::string> out;
+    UObject* const first = m;
     for (int depth = 0; m && depth < 5 && !isDynamic(m); depth++, m = parentOf(m))
       if (auto* a = m->GetValuePtrByPropertyNameInChain<Arr>(STR("VectorParameterValues")))
         for (int i = 0; i < a->num && i < 64; i++) {
           const std::string n = narrow(reinterpret_cast<const FName*>(a->data + i * 48)->ToString());
           if (!n.empty() && n != "None" && std::find(out.begin(), out.end(), n) == out.end()) out.push_back(n);
         }
+    if (const std::vector<FxBaseColor>* base = fxBaseColors(first))
+      for (const FxBaseColor& c : *base)
+        if (std::none_of(out.begin(), out.end(), [&](const std::string& n) { return _stricmp(n.c_str(), c.param.c_str()) == 0; })) out.push_back(c.param);
+    if (const std::vector<FxPic>* pics = fxPics(first))
+      for (const FxPic& c : *pics) out.push_back(kFxPicParam + c.param);
     return out;
   }
   // Our copy of a material, with every edit of it on (made when the first edit comes; null if it can't be).
@@ -4302,6 +4774,22 @@ namespace {
   }
   void matSet(UObject* mic, const std::string& param, const float orig[4], const float* rgb) {  // Null rgb means the game's value
     UObject* mid = matCopy(mic);
+    if (isFxPicParam(param)) {
+      const std::string raw = param.substr(kFxPicParam.size());
+      const FxPic* p = fxPicOf(mic, raw);
+      if (!p) return;
+      UObject* game = chainTexture(mic, p->param.c_str());
+      const std::string owner = narrow(mic->GetPathName()) + "|" + p->param;
+      bool retry = false;
+      UObject* tex = rgb ? fxPicTex(mid ? mid : mic, *p, rgb, texSrgb(game), owner, retry) : game;
+      if (!tex) { if (retry) g_fxpic_retry.insert(narrow(mic->GetPathName()) + "\t@" + param); return; }
+      const std::wstring wp = wide(p->param);
+      if (mid && getTexture(mid, wp.c_str()) != tex) setTexture(mid, wp.c_str(), tex);
+      for (const Kept& k : madeFrom(mic))
+        if (k.alive() && getTexture(k.obj, wp.c_str()) != tex) setTexture(k.obj, wp.c_str(), tex);
+      if (!rgb) fxPicDrop(owner);
+      return;
+    }
     float v[4] = {orig[0], orig[1], orig[2], orig[3]};
     if (rgb) {
       const std::vector<float> o{orig[0], orig[1], orig[2]};
@@ -4330,6 +4818,13 @@ namespace {
         if (m != g_mat_mid.end() && m->second) want.push_back({e, m->second});
       }
     if (want.empty()) {
+      if (fxDiagOn() && !g_mat_mid.empty() && tpl) {
+        static std::set<UObject*> said;
+        bool edited = false;
+        for (const auto& [e, mic] : emitterMats(tpl)) edited |= g_mat_mid.count(mic) != 0;
+        if (edited && said.insert(tpl).second)
+          COMBO_LOG("fxdiag: " + narrow(tpl->GetName()) + " has an edited material but isn't dressed: slot [" + g_cap_slot + "], its path " + pathOf(tpl) + ", looked for " + own);
+      }
       if (cur != g_matdressed.end()) { undress(psc, cur->second); g_matdressed.erase(cur); }
       return;
     }
@@ -4340,10 +4835,102 @@ namespace {
       for (const auto& [e, m] : want) d.prev.push_back({e, keep(e < em()->num ? em()->data[e] : nullptr)});
       cur = g_matdressed.emplace(psc, d).first;
     }
+    for (const auto& [e, m] : want) {
+      const bool set = em()->num <= e || em()->data[e] != m;
+      UObject* before = e < em()->num ? em()->data[e] : nullptr;
+      if (set) setEmitterMaterial(psc, e, m);
+      if (fxDiagOn()) {
+        static std::set<std::pair<UObject*, int>> said;
+        if (said.insert({psc, e}).second) {
+          UObject* outer = psc->GetOuterPrivate();
+          UObject* after = e < em()->num ? em()->data[e] : nullptr;
+          COMBO_LOG("fxdiag: dressed " + narrow(tpl->GetName()) + " emitter " + std::to_string(e) + " on " + narrow(psc->GetName()) + " (in " + (outer ? narrow(outer->GetFullName()) : std::string("nothing")) +
+                    "): had " + (before ? narrow(before->GetName()) : std::string("nothing")) + ", has " + (after ? narrow(after->GetName()) : std::string("nothing")) + (after == m ? ", our copy is on" : ", OUR COPY DID NOT STAY") +
+                    ", " + std::to_string(em()->num) + " emitter materials");
+        }
+      }
+    }
+  }
+  bool fxDiagOn() {
+    static bool on = false;
+    static ULONGLONG looked = 0;
+    if (looked && GetTickCount64() - looked < 3000) return on;
+    looked = GetTickCount64();
+    std::error_code ec;
+    on = std::filesystem::exists(g_dir / "fxdiag_on.txt", ec);
+    return on;
+  }
+  void fxDiagScan() {
+    static ULONGLONG last = 0;
+    if (!fxDiagOn() || g_mat_mid.empty() || GetTickCount64() - last < 500) return;
+    last = GetTickCount64();
+    std::vector<UObject*> all;
+    allOf(STR("ParticleSystemComponent"), all);
+    static std::set<UObject*> said_in, said_out;
+    for (UObject* psc : all) {
+      if (!psc || !keep(psc).alive() || psc->HasAnyFlags(static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject))) continue;
+      auto** tp = psc->GetValuePtrByPropertyNameInChain<UObject*>(STR("Template"));
+      UObject* tpl = tp ? *tp : nullptr;
+      if (!tpl) continue;
+      std::string mats;
+      for (const auto& [e, mic] : emitterMats(tpl))
+        if (g_mat_mid.count(mic)) mats += (mats.empty() ? "" : ", ") + std::to_string(e) + "=" + narrow(mic->GetName());
+      if (mats.empty()) continue;
+      const bool pooled = std::any_of(g_smear_pool.begin(), g_smear_pool.end(), [&](const Kept& k) { return k.obj == psc; });
+      if (!(pooled ? said_in : said_out).insert(psc).second) continue;
+      UObject* outer = psc->GetOuterPrivate();
+      COMBO_LOG("fxdiag: " + narrow(tpl->GetName()) + " is on " + narrow(psc->GetName()) + " (in " + (outer ? narrow(outer->GetFullName()) : std::string("nothing")) + "), edited emitters " + mats +
+                (pooled ? ": in the pool" : ": NOT in the pool"));
+    }
+  }
+  struct DirectMat { int emitter; UObject* mic; std::string chr, color; };
+  std::map<UObject*, std::vector<DirectMat>> g_tpl_direct;
+  std::map<UObject*, Smeared> g_direct;
+  const std::vector<DirectMat>& directMats(UObject* tpl) {
+    auto it = g_tpl_direct.find(tpl);
+    if (it != g_tpl_direct.end()) return it->second;
+    std::vector<DirectMat> out;
+    for (const auto& [e, mic] : emitterMats(tpl)) {
+      const std::string n = narrow(mic->GetFullName());
+      DirectMat d{e, mic, {}, {}};
+      if (n.find("/SL_baked/") == std::string::npos && slotOfPath(n, d.chr, d.color)) out.push_back(d);
+    }
+    return g_tpl_direct[tpl] = out;
+  }
+  void directDress(UObject* psc, UObject* tpl, std::ptrdiff_t em_off) {
+    auto cur = g_direct.find(psc);
+    if (cur != g_direct.end() && cur->second.tpl != tpl) { undress(psc, cur->second); g_direct.erase(cur); cur = g_direct.end(); }
+    std::vector<std::pair<int, UObject*>> want;
+    if (tpl) {
+      for (const DirectMat& d : directMats(tpl)) {
+        if (g_mat_mid.count(d.mic)) continue;
+        for (const Target& o : g_targets) {
+          if (o.chr != d.chr || o.color != d.color || !o.src.empty() || !wearsOurs(o)) continue;
+          UObject* copy = effCopyFor(d.mic, o);
+          if (!copy) continue;
+          want.push_back({d.emitter, copy});
+          static std::set<std::pair<UObject*, int>> said;
+          if (said.insert({tpl, d.emitter}).second)
+            COMBO_LOG("smear: " + narrow(tpl->GetName()) + " emitter " + std::to_string(d.emitter) + " draws with " + narrow(d.mic->GetName()) + " itself (no name asked): it gets " + partKey(o) + "'s recolor");
+          break;
+        }
+      }
+    }
+    if (want.empty()) {
+      if (cur != g_direct.end()) { undress(psc, cur->second); g_direct.erase(cur); }
+      return;
+    }
+    auto em = [&]() { return reinterpret_cast<UArr*>(reinterpret_cast<uint8_t*>(psc) + em_off); };
+    if (cur == g_direct.end()) {
+      Smeared d;
+      d.tpl = tpl;
+      for (const auto& [e, m] : want) d.prev.push_back({e, keep(e < em()->num ? em()->data[e] : nullptr)});
+      cur = g_direct.emplace(psc, d).first;
+    }
     for (const auto& [e, m] : want)
       if (em()->num <= e || em()->data[e] != m) setEmitterMaterial(psc, e, m);
   }
-  void matForgetComponent(UObject* psc) { g_matdressed.erase(psc); }
+  void matForgetComponent(UObject* psc) { g_matdressed.erase(psc); g_direct.erase(psc); }
   void hideShowAll(bool forget_names) {
     for (const Kept& k : g_smear_pool)
       if (g_hid.count(k.obj) && k.alive()) setVisible(k.obj, true);
@@ -4353,6 +4940,8 @@ namespace {
   void matForgetGone() {
     for (auto it = g_matdressed.begin(); it != g_matdressed.end();)
       it = std::any_of(g_smear_pool.begin(), g_smear_pool.end(), [&](const Kept& k) { return k.obj == it->first; }) ? std::next(it) : g_matdressed.erase(it);
+    for (auto it = g_direct.begin(); it != g_direct.end();)
+      it = std::any_of(g_smear_pool.begin(), g_smear_pool.end(), [&](const Kept& k) { return k.obj == it->first; }) ? std::next(it) : g_direct.erase(it);
     for (auto it = g_hid.begin(); it != g_hid.end();)
       it = std::any_of(g_smear_pool.begin(), g_smear_pool.end(), [&](const Kept& k) { return k.obj == it->first; }) ? std::next(it) : g_hid.erase(it);
   }
@@ -4360,32 +4949,45 @@ namespace {
     for (const Kept& k : g_smear_pool) {
       auto it = g_matdressed.find(k.obj);
       if (it != g_matdressed.end() && k.alive()) undress(k.obj, it->second);
+      auto dt = g_direct.find(k.obj);
+      if (dt != g_direct.end() && k.alive()) undress(k.obj, dt->second);
     }
     g_matdressed.clear();
+    g_direct.clear();
   }
+  std::vector<std::string> g_mat_queue;
   void matPending() {  // Puts saved edits whose material is loaded now on a copy (every 20 updates)
-    for (const auto& [k, c] : g_cap_saved) {
+    if (!g_mat_queue.empty()) return;
+    for (const auto& [k, c] : g_cap_saved)
+      if (k.find("\t@") != std::string::npos) g_mat_queue.push_back(k);
+  }
+  void matPendingStep() {
+    const auto t0 = Clock::now();
+    while (!g_mat_queue.empty() && Clock::now() - t0 < std::chrono::milliseconds(4)) {
+      const std::string k = std::move(g_mat_queue.back());
+      g_mat_queue.pop_back();
+      const auto c = g_cap_saved.find(k);
+      if (c == g_cap_saved.end()) continue;
       const size_t at = k.find("\t@");
-      if (at == std::string::npos) continue;  // Every pass, so a mesh's material the game makes later gets it too. Setting the same value again is cheap.
       UObject* mic = UObjectGlobals::StaticFindObject<UObject*>(nullptr, nullptr, wide(k.substr(0, at)).c_str());
       if (!isMatInstance(mic)) continue;
       const std::string param = k.substr(at + 2);
       float orig[4] = {};
-      if (!vecDefault(mic, param, orig)) continue;
-      matSet(mic, param, orig, c.data());
+      if (!effDefault(mic, param, orig)) continue;
+      matSet(mic, param, orig, c->second.data());
     }
   }
   // Copies let go. They stay rooted while the effect pool they may be on is alive: an effect can still draw with one
   // after its slot is put back (an emitter keeps the material it was given, unseen by the garbage collector), and a
   // copy freed under it crashed the game (Reset whole color with captured material colors on). The pool outlives a
   // fight, and the copies are in the transient package, so they hold no world.
-  // ponytail: kept until the pool is gone, which may be the whole session (a few small materials per reset or slot change)
   void matForget() {  // The edits were read again, or another character. Copies come off as the effects are dressed next.
     g_matc.clear();
     for (const auto& [mic, mid] : g_mat_mid)
       if (mid) g_mat_retired.push_back(mid);  // (still rooted: let go once the effect pool is gone)
     g_mat_mid.clear();
     g_mat_done.clear();
+    fxPicDropAll();
   }
 
   // An effect's color modules into the list (once per module), with what's saved for them applied.
@@ -4398,11 +5000,11 @@ namespace {
         if (std::any_of(g_matc.begin(), g_matc.end(), [&](const MatColor& x) { return x.effect == effect && x.mic.obj == mic && x.param == param; })) continue;
         MatColor mc;
         mc.effect = effect;
-        mc.label = narrow(mic->GetName()) + "  " + param;
+        mc.label = narrow(mic->GetName()) + "  " + fxPicLabel(param);
         mc.path = narrow(mic->GetPathName());
         mc.param = param;
         mc.mic = keep(mic);
-        if (!vecDefault(mic, param, mc.orig)) continue;
+        if (!effDefault(mic, param, mc.orig)) continue;
         const float mx = (std::max)({mc.orig[0], mc.orig[1], mc.orig[2], 1e-6f});
         for (int k = 0; k < 3; k++) mc.rgb[k] = (std::max)(mc.orig[k], 0.0f) / mx;
         auto sv = g_cap_saved.find(mc.path + "\t@" + param);
@@ -4410,7 +5012,7 @@ namespace {
         g_matc.push_back(mc);
       }
     auto* emitters = tpl->GetValuePtrByPropertyNameInChain<UArr>(STR("Emitters"));
-    for (int e = 0; emitters && e < emitters->num && e < 32; e++) {
+    for (int e = 0; emitters && e < emitters->num && e < 64; e++) {
       UObject* em = emitters->data[e];
       auto* lods = em ? em->GetValuePtrByPropertyNameInChain<UArr>(STR("LODLevels")) : nullptr;
       if (!lods || lods->num < 1 || !lods->data[0]) continue;
@@ -4422,12 +5024,22 @@ namespace {
         if (cls == "REDParticleModuleColorByName") {  // Its color comes from the slot's palette by name. Listed, but set in Effect colors.
           const std::string pattern = fxPattern(mod);
           const std::pair<std::string, std::string> nb{effect, pattern};
-          if (!pattern.empty() && std::find(g_cap_named.begin(), g_cap_named.end(), nb) == g_cap_named.end()) g_cap_named.push_back(nb);
-          continue;
+          const auto pal = g_fx_slots.find(g_cap_slot);
+          const bool known = pal != g_fx_slots.end();
+          const bool has = known && std::any_of(pal->second.list.begin(), pal->second.list.end(), [&](const FxColor& f) { return _stricmp(f.label.c_str(), pattern.c_str()) == 0; });
+          const bool own_effect = path.find("/Chara/" + codeOf(chrOf(g_cap_slot)) + "/") != std::string::npos;
+          if (!known || has || !own_effect) {
+            if (!pattern.empty() && std::find(g_cap_named.begin(), g_cap_named.end(), nb) == g_cap_named.end()) g_cap_named.push_back(nb);
+            continue;
+          }
+          static std::set<std::string> said;
+          if (said.insert(g_cap_slot + "|" + effect + "|" + pattern).second)
+            COMBO_LOG("color editor: " + effect + " asks for the color \"" + pattern + "\" that " + g_cap_slot + "'s palette doesn't have: it keeps its own color, listed as a row");
         }
         const TCHAR* prop = nullptr;
         const char* kind = nullptr;
-        if (cls == "ParticleModuleColorOverLife") { prop = STR("ColorOverLife"); kind = "color over life"; }
+        if (cls == "REDParticleModuleColorByName") { prop = STR("ColorOverLife"); kind = "color over life"; }
+        else if (cls == "ParticleModuleColorOverLife") { prop = STR("ColorOverLife"); kind = "color over life"; }
         else if (cls == "ParticleModuleColor") { prop = STR("StartColor"); kind = "start color"; }
         else if (cls == "ParticleModuleColorScaleOverLife") { prop = STR("ColorScaleOverLife"); kind = "color scale"; }
         if (!prop || std::any_of(g_cap.begin(), g_cap.end(), [&](const CapColor& c) { return c.module.obj == mod; })) continue;
@@ -4462,7 +5074,66 @@ namespace {
       }
     }
   }
+  void censusDump() {
+    static int known = -1;
+    static bool on = false;
+    static ULONGLONG looked = 0;
+    static std::set<std::string> done;
+    if (GetTickCount64() - looked < 3000) return;
+    looked = GetTickCount64();
+    std::error_code ec;
+    on = std::filesystem::exists(g_dir / "census_on.txt", ec);
+    if (!on) return;
+    std::vector<UObject*> all;
+    allOf(STR("ParticleSystem"), all);
+    if (static_cast<int>(all.size()) == known) return;
+    known = static_cast<int>(all.size());
+    std::string who;
+    for (const Target& o : g_targets) if (who.find(o.chr) == std::string::npos) who += (who.empty() ? "" : "+") + o.chr;
+    std::ofstream f(g_dir / "census.tsv", std::ios::app);
+    int wrote = 0;
+    for (UObject* tpl : all) {
+      if (!tpl) continue;
+      const std::string path = narrow(tpl->GetPathName());
+      if (path.find("/Game/") != 0 || !done.insert(path).second) continue;
+      const auto& listed = emitterMats(tpl);
+      auto* emitters = tpl->GetValuePtrByPropertyNameInChain<UArr>(STR("Emitters"));
+      for (int e = 0; emitters && e < emitters->num && e < 64; e++) {
+        UObject* em = emitters->data[e];
+        auto* lods = em ? em->GetValuePtrByPropertyNameInChain<UArr>(STR("LODLevels")) : nullptr;
+        if (!lods || lods->num < 1 || !lods->data[0]) { f << who << "\t" << path << "\t" << e << "\tno-lod\n"; continue; }
+        std::string type, mesh_mats, req, by_name, color_by, color_mods;
+        if (auto** td = lods->data[0]->GetValuePtrByPropertyNameInChain<UObject*>(STR("TypeDataModule")); td && *td && (*td)->GetClassPrivate()) type = narrow((*td)->GetClassPrivate()->GetName());
+        if (auto** rq = lods->data[0]->GetValuePtrByPropertyNameInChain<UObject*>(STR("RequiredModule")); rq && *rq)
+          if (auto** m = (*rq)->GetValuePtrByPropertyNameInChain<UObject*>(STR("Material")); m && *m) req = narrow((*m)->GetFullName());
+        auto* mods = lods->data[0]->GetValuePtrByPropertyNameInChain<UArr>(STR("Modules"));
+        for (int m = 0; mods && m < mods->num && m < 64; m++) {
+          UObject* mod = mods->data[m];
+          if (!mod || !mod->GetClassPrivate()) continue;
+          const std::string cls = narrow(mod->GetClassPrivate()->GetName());
+          if (cls == "ParticleModuleMeshMaterial") {
+            if (auto* mm = mod->GetValuePtrByPropertyNameInChain<UArr>(STR("MeshMaterials")))
+              for (int i = 0; i < mm->num && i < 16; i++) mesh_mats += (mesh_mats.empty() ? "" : "|") + (mm->data[i] ? narrow(mm->data[i]->GetFullName()) : std::string("null"));
+          } else if (cls == "REDParticleModuleMaterialByName") {
+            if (auto* n = mod->GetValuePtrByPropertyNameInChain<FName>(STR("MaterialName"))) by_name += (by_name.empty() ? "" : "|") + narrow(n->ToString());
+          } else if (cls == "REDParticleModuleColorByName") {
+            color_by += (color_by.empty() ? "" : "|") + fxPattern(mod);
+          } else if (cls.find("Color") != std::string::npos) {
+            color_mods += (color_mods.empty() ? "" : "|") + cls;
+          }
+        }
+        std::string shown;
+        int params = 0;
+        for (const auto& [le, mic] : listed)
+          if (le == e) { shown = narrow(mic->GetName()); params = static_cast<int>(matColorParams(mic).size()); }
+        f << who << "\t" << path << "\t" << e << "\t" << type << "\t" << mesh_mats << "\t" << req << "\t" << by_name << "\t" << color_by << "\t" << color_mods << "\t" << shown << "\t" << params << "\n";
+      }
+      wrote++;
+    }
+    if (wrote) COMBO_LOG("color editor: census: " + std::to_string(wrote) + " more effects written (" + std::to_string(done.size()) + " in all, " + std::to_string(all.size()) + " loaded) with " + who);
+  }
   void capTick() {  // During a capture, the pool's effects as they play
+    censusDump();
     // Saved colors on effects that load later (Sol's Dragon Install moves load with the move): put on as they appear.
     static int every = 0;
     if (g_cap_until == Clock::time_point{} && ++every % 20 == 0) {
@@ -4473,11 +5144,25 @@ namespace {
         takeByName(*tp);
       }
     }
-    if (!g_cap_saved.empty() && (every % 300 == 0 || g_mat_owed)) {  // About every 5 s, so materials made later get the saved colors
+    if (!g_fxpic_retry.empty()) {
+      std::set<std::string> keys;
+      keys.swap(g_fxpic_retry);
+      for (const std::string& k : keys) {
+        const auto sv = g_cap_saved.find(k);
+        const size_t at = k.find("\t@");
+        if (sv == g_cap_saved.end() || at == std::string::npos) continue;
+        UObject* mic = UObjectGlobals::StaticFindObject<UObject*>(nullptr, nullptr, wide(k.substr(0, at)).c_str());
+        float orig[4] = {};
+        if (isMatInstance(mic) && effDefault(mic, k.substr(at + 2), orig)) matSet(mic, k.substr(at + 2), orig, sv->second.data());
+      }
+    }
+    if (!g_cap_saved.empty() && (every % 300 == 0 || g_mat_owed) && g_mat_queue.empty()) {  // About every 5 s, so materials made later get the saved colors
       g_mat_owed = false;
       matPending();
     }
-    if (g_cap_until == Clock::time_point{} && !g_cap_saved.empty() && every % 20 == 0) {
+    if (!g_mat_queue.empty()) matPendingStep();
+    if (g_cap_until == Clock::time_point{} && (!g_cap_saved.empty() || !g_cap_tpls.empty()) && !g_cap_slot.empty() && every % 20 == 0) {
+      const std::string own = "/Chara/" + codeOf(chrOf(g_cap_slot)) + "/";
       for (const Kept& k : g_smear_pool) {
         if (!k.alive()) continue;
         auto** tp = k.obj->GetValuePtrByPropertyNameInChain<UObject*>(STR("Template"));
@@ -4485,10 +5170,15 @@ namespace {
         const std::string path = narrow((*tp)->GetPathName());
         const std::string pre = path + "\t";  // Saved keys are "path<tab>index"
         const auto at = g_cap_saved.lower_bound(pre);
-        if (at != g_cap_saved.end() && at->first.rfind(pre, 0) == 0) {
-          const size_t before = g_cap.size();
+        const bool saved = at != g_cap_saved.end() && at->first.rfind(pre, 0) == 0;
+        if (saved || path.find(own) != std::string::npos) {
+          const size_t before = g_cap.size(), mats_before = g_matc.size();
           capAdd(*tp);
-          if (g_cap.size() != before) g_view_dirty = true;  // Its rows go in the list
+          if (g_cap.size() != before || g_matc.size() != mats_before) {
+            g_view_dirty = true;
+            if (!saved) COMBO_LOG("color editor: " + narrow((*tp)->GetName()) + " played after the capture, so its colors are listed too (" + std::to_string(g_cap.size() - before) + " colors, " +
+                                  std::to_string(g_matc.size() - mats_before) + " material rows)");
+          }
         }
       }
     }
@@ -4659,6 +5349,49 @@ namespace {
     had = by_old.size();
     return out;
   }
+  std::vector<int> voteOf(const std::vector<std::string>& lines, bool names, const CharMap& om, const CharMap& now, double& fit) {
+    fit = 0;
+    std::vector<int> tr(static_cast<size_t>(now.regions), -1);
+    if (om.owner.size() != now.owner.size()) return tr;
+    std::string old_minors, old_blobs;
+    for (const std::string& l : lines) if (l.rfind("minors ", 0) == 0) old_minors = l;
+    for (const std::string& l : lines) if (l.rfind("blobs ", 0) == 0) old_blobs = l;
+    const int old_limit = old_minors != minorsLine(om) ? om.major : old_blobs != blobsLine(om) ? om.pieces : om.regions;
+    std::vector<int> val(static_cast<size_t>(om.regions), -1), rep;
+    std::map<std::string, int> ids;
+    for (size_t i = 1; i < lines.size(); i++) {
+      const std::string& l = lines[i];
+      const size_t sep = l.find(names ? '\t' : ' ');
+      if (sep == std::string::npos || sep == 0 || !std::all_of(l.begin(), l.begin() + static_cast<std::ptrdiff_t>(sep), [](char c) { return std::isdigit(static_cast<unsigned char>(c)); })) continue;
+      const int r = std::atoi(l.substr(0, sep).c_str());
+      if (r < 0 || r >= old_limit || r >= om.regions) continue;
+      auto [it, fresh] = ids.emplace(l.substr(sep), static_cast<int>(rep.size()));
+      if (fresh) rep.push_back(r);
+      val[static_cast<size_t>(r)] = it->second;
+    }
+    std::vector<std::unordered_map<int, int>> votes(static_cast<size_t>(now.regions));
+    for (size_t q = 0; q < now.owner.size(); q++) {
+      const uint16_t r = now.owner[q], o = om.owner[q];
+      if (r == 0xFFFF || o == 0xFFFF || r >= now.regions || o >= om.regions) continue;
+      votes[r][val[o]]++;
+    }
+    std::vector<int> won(static_cast<size_t>(now.regions), -1);
+    for (size_t r = 0; r < votes.size(); r++) {
+      int best = -1, n = 0;
+      for (const auto& [v, c] : votes[r]) if (c > n || (c == n && v < best)) { n = c; best = v; }
+      won[r] = best;
+      if (best >= 0) tr[r] = rep[static_cast<size_t>(best)];
+    }
+    size_t edited = 0, kept = 0;
+    for (size_t q = 0; q < now.owner.size(); q++) {
+      const uint16_t r = now.owner[q], o = om.owner[q];
+      if (r == 0xFFFF || o == 0xFFFF || r >= now.regions || o >= om.regions || val[o] < 0) continue;
+      edited++;
+      kept += won[r] == val[o];
+    }
+    fit = edited ? static_cast<double>(kept) / static_cast<double>(edited) : 0.0;
+    return tr;
+  }
   // Old maps are kept in cache/<CHR>/maps_old as map_<KIND>_<hash>.bin (the stamp's hash) before a map is replaced
   // or read again. A save or palette made on one is moved onto the new map when read.
   std::string mapHash(const CharMap& m) { const std::string s = stampOf(m); return s.substr(s.rfind(' ') + 1); }
@@ -4709,6 +5442,14 @@ namespace {
     auto digits = [](const std::string& v) { return !v.empty() && v.size() <= 20 && std::all_of(v.begin(), v.end(), [](char c) { return std::isdigit(static_cast<unsigned char>(c)); }); };
     if (!digits(count) || count.size() > 4 || !digits(hash)) return false;
     const std::string key = chr + "/" + kind + " " + hash + " " + stamp;
+    static std::set<std::string> no_fit;
+    static std::map<std::string, std::vector<std::string>> voted;
+    std::error_code te;
+    const auto wrote = std::filesystem::last_write_time(path, te);
+    const std::string tried = narrow(path.wstring()) + " " + key + " " + (names ? "n " : "e ") + (te ? std::string("?") : std::to_string(wrote.time_since_epoch().count()));
+    if (no_fit.count(tried)) return false;
+    if (keep)
+      if (auto v = voted.find(tried); v != voted.end()) { *keep = v->second; return true; }
     auto fit = g_old_fits.find(key);
     if (fit == g_old_fits.end()) {
       OldFit f;
@@ -4726,13 +5467,34 @@ namespace {
     if (!fit->second.om) return false;
     size_t had = 0, homed = 0;
     int carried = 0;
-    const std::vector<std::string> out = linesOnto(lines, names, *fit->second.om, now, fit->second.tr, had, carried, &homed);
+    bool by_texels = false;
+    std::vector<std::string> out = linesOnto(lines, names, *fit->second.om, now, fit->second.tr, had, carried, &homed);
+    if (homed * 2 < had) {
+      std::error_code fe;
+      const std::filesystem::path kept = oldMapFile(g_dir / "cache" / chr, kind, hash);
+      auto full = std::filesystem::exists(kept, fe) ? readMapFile(kept, now.w, now.h, std::atoi(count.c_str())) : nullptr;
+      double share = 0;
+      std::vector<int> vt;
+      if (full && stampOf(*full) == lines[0]) vt = voteOf(lines, names, *full, now, share);
+      if (share >= 0.9) {
+        out = linesOnto(lines, names, *full, now, vt, had, carried);
+        homed = had;
+        by_texels = true;
+        COMBO_LOG("color editor: " + path.filename().string() + " moved by texels onto map " + mapHash(now) + " (" + std::to_string(static_cast<int>(share * 1000) / 10.0).substr(0, 4) +
+                  "% of its colored texels keep their color)");
+      }
+    }
     if (homed * 2 < had) {
       COMBO_LOG("color editor: " + path.filename().string() + " doesn't fit map " + mapHash(now) + " (" + std::to_string(homed) + " of " + std::to_string(had) +
                 " edited regions from map " + hash + " found a place): not moved");
+      if (!te) no_fit.insert(tried);
       return false;
     }
-    if (keep) { *keep = out; return true; }
+    if (keep) {
+      if (by_texels && !te) voted[tried] = out;
+      *keep = out;
+      return true;
+    }
     std::error_code ec;
     {
       std::lock_guard<std::mutex> lk(g_files_m);
@@ -4824,6 +5586,28 @@ namespace {
   // in own_<KIND>.txt and gets its own map. If most slots changed at once it's a game patch, not a pak, so the new
   // ones are pinned instead (one shared map again, with saves moved onto it by overlap). Worker.
   std::vector<uint8_t> readBytes(const std::filesystem::path& f);
+  std::filesystem::path stockFile(const std::filesystem::path& dir, const std::string& kind) { return dir / ("stock_" + kind + ".txt"); }
+  std::filesystem::path bakedDir();
+  std::vector<std::string> readLines(const std::filesystem::path& f);
+  std::filesystem::file_time_type bakedSince(const std::filesystem::path& dir, const std::string& prefix) {
+    const std::string cache = dir.filename().string(), color = prefix.substr(0, 7);
+    const size_t us = cache.find("_C");
+    const std::string costume = us == std::string::npos ? "01" : cache.substr(us + 2, 2);
+    const std::string folder = "/Game/Chara/" + cache.substr(0, us == std::string::npos ? cache.size() : us) + "/Costume" + costume + "/Material/" + color + "/";
+    auto first = std::filesystem::file_time_type::max();
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(bakedDir(), ec)) {
+      if (e.path().extension() != ".txt") continue;
+      for (const std::string& l : readLines(e.path()))
+        if (l.rfind("moved\t" + folder, 0) == 0) {
+          std::error_code te;
+          const auto t = std::filesystem::last_write_time(e.path(), te);
+          if (!te && t < first) first = t;
+          break;
+        }
+    }
+    return first;
+  }
   bool sameTexture(const std::filesystem::path& a, const std::filesystem::path& b) {
     std::error_code ec;
     if (std::filesystem::equivalent(a, b, ec)) return true;
@@ -4847,7 +5631,13 @@ namespace {
     const auto own = ownFile(dir, kind), colors = dir / ("colors_" + kind + ".txt");
     if (std::filesystem::exists(own, ec) && std::filesystem::last_write_time(own, ec) >= std::filesystem::last_write_time(colors, ec) && !ec) return;  // Nothing read since
     std::filesystem::create_directories(dir / "pinned", ec);
-    std::vector<std::string> differ;
+    std::vector<std::string> differ, repinned;
+    std::set<std::string> stock, checked;
+    std::vector<std::string> newly;
+    auto mark = [&](const std::string& c) { if (!checked.count(c) && std::find(newly.begin(), newly.end(), c) == newly.end()) newly.push_back(c); };
+    const auto checked_file = dir / ("repinned_" + kind + ".txt");
+    for (const std::string& l : readLines(stockFile(dir, kind))) if (colorName(l)) stock.insert(l);
+    for (const std::string& l : readLines(checked_file)) if (colorName(l)) checked.insert(l);
     for (const std::string& c : prefixes) {
       bool same = true;
       for (const char* m : {"_BaseMap.png", "_SssMap.png"}) {
@@ -4856,17 +5646,45 @@ namespace {
         if (!std::filesystem::exists(pin, ec)) { pinAs(cur, pin); continue; }  // First seen, so pin it as it is
         same = same && sameTexture(cur, pin);
       }
-      if (!same) differ.push_back(c);
-    }
-    if (!differ.empty() && differ.size() * 2 > prefixes.size()) {  // A game patch: pin the new textures and make the shared map again
-      for (const std::string& c : prefixes)
+      bool bake_pin = false;
+      if (!checked.count(c)) {
+        const auto since = bakedSince(dir, c);
+        std::error_code pe;
+        const auto pin = dir / "pinned" / (c + "_BaseMap.png");
+        if (since != std::filesystem::file_time_type::max() && std::filesystem::exists(pin, pe) && std::filesystem::last_write_time(pin, pe) > since && !pe) {
+          mark(c);
+          bake_pin = !same && !stock.count(c);
+        }
+      }
+      if (!same && (stock.count(c) || bake_pin)) {
         for (const char* m : {"_BaseMap.png", "_SssMap.png"})
           if (std::filesystem::exists(dir / (c + m), ec)) pinAs(dir / (c + m), dir / "pinned" / (c + m));
+        repinned.push_back(c);
+        mark(c);
+      } else if (!same) differ.push_back(c);
+    }
+    if (!repinned.empty()) {
+      archiveMapFile(dir, kind);
+      std::filesystem::remove(dir / ("map_" + kind + ".bin"), ec);
+      std::string l;
+      for (const std::string& c : repinned) l += " " + c;
+      COMBO_LOG("color editor: " + dir.filename().string() + "/" + kind + ": pinned again from the game's own textures (the old pins weren't the game's):" + l);
+    }
+    if (!differ.empty() && differ.size() * 2 > prefixes.size()) {  // A game patch: pin the new textures and make the shared map again
+      for (const std::string& c : prefixes) {
+        for (const char* m : {"_BaseMap.png", "_SssMap.png"})
+          if (std::filesystem::exists(dir / (c + m), ec)) pinAs(dir / (c + m), dir / "pinned" / (c + m));
+        mark(c);
+      }
       archiveMapFile(dir, kind);
       std::filesystem::remove(dir / ("map_" + kind + ".bin"), ec);
       COMBO_LOG("color editor: " + dir.filename().string() + "/" + kind + ": " + std::to_string(differ.size()) + " of " + std::to_string(prefixes.size()) +
                 " colors changed, the new ones pinned");
       differ.clear();
+    }
+    if (!newly.empty()) {
+      std::ofstream f(checked_file, std::ios::app);
+      for (const std::string& c : newly) f << c << "\n";
     }
     {
       std::ofstream f(withSuffix(own, ".new"), std::ios::trunc);
@@ -5507,7 +6325,7 @@ namespace {
     return importRecolorPath(t, recolorDir() / file, true);
   }
   std::set<std::string> g_hold;  // Slots ("chr/color") saved in a fight. Files are new, but the fight keeps the old look until it ends
-  struct LookIn { std::string kind, ids; std::shared_ptr<const std::vector<uint8_t>> data; std::string stamp; };  // a palette's kept look of one part (stamp: its edits' map)
+  struct LookIn { std::string kind, ids; std::shared_ptr<const std::vector<uint8_t>> data; std::string stamp; bool plain = false; };  // a palette's kept look of one part (stamp: its edits' map)
   std::vector<std::pair<std::string, LookIn>> g_look_wait;  // ("chr/color", look) pairs waiting for their part to be read again
   void dropLookWait(const std::string& slot) {  // The slot's recolor was replaced, so an older palette's looks don't go on over it
     g_look_wait.erase(std::remove_if(g_look_wait.begin(), g_look_wait.end(), [&](const auto& w) { return w.first == slot; }), g_look_wait.end());
@@ -6257,8 +7075,12 @@ namespace {
         if (slotOfPath(narrow(p->GetFullName()), c2, s2) && c2 == t.chr && s2 == t.color) mics.insert(p);
       }
     }
+    UObject* ref = t.mids.front();
+    if (t.fx_only && std::none_of(g_targets.begin(), g_targets.end(), [&](const Target& o) { return o.fx_only && o.pawn != t.pawn && o.fx_mic == t.fx_mic; }))
+      for (const Target& o : g_targets)
+        if (o.pawn == t.pawn && o.chr == t.chr && o.color == t.color && o.kind == "MAIN" && !o.fx_only && !o.mids.empty()) { ref = o.mids.front(); break; }
     for (UObject* m : pool) {
-      if (!mics.count(parentOf(m)) || m->GetOuterPrivate() != t.mids.front()->GetOuterPrivate()) continue;  // (this fight's pool only)
+      if (!mics.count(parentOf(m)) || m->GetOuterPrivate() != ref->GetOuterPrivate()) continue;  // (this fight's pool only)
       if (on_meshes.count(m) || taken(m)) continue;
       out.push_back(m);
     }
@@ -6266,7 +7088,7 @@ namespace {
   }
   // The materials a part's material color rows are made from, as the editor lists them: every material with a
   // color parameter on its meshes, less decals and what other(m) says is another part's.
-  template <class Other> std::vector<UObject*> vecMats(const Target& t, Other other, const std::vector<const Target*>& all) {
+  template <class Other> std::vector<UObject*> vecMats(const Target& t, Other other, const std::vector<const Target*>& all, bool mirror) {
     std::vector<UObject*> seen, mats;
     g_vec_outside.clear();
     for (UObject* comp : t.comps)
@@ -6299,6 +7121,8 @@ namespace {
         mats.push_back(m);
       }
     }
+    for (const Twin& tw : poolTwins(t, mats, mirror))
+      if (!other(tw.obj)) { twinKeep(tw); mats.push_back(tw.obj); }
     return mats;
   }
   // A part outside the editor (menus, matches, the opponent's): its rows, kept per key while its materials stay.
@@ -6316,7 +7140,7 @@ namespace {
               return std::any_of(parts.begin(), parts.end(), [&](const auto& kv) {
                 return kv.second.pawn == t.pawn && kv.second.kind != t.kind && std::find(kv.second.mids.begin(), kv.second.mids.end(), m) != kv.second.mids.end();
               });
-            }, all))};
+            }, all, true))};
     }
     return ro.second;
   }
@@ -6326,7 +7150,7 @@ namespace {
     if (!part->shown.base) {
       if (!part->job.valid() || part->job.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
       Pngs png = part->job.get();
-      if (png.base.empty() || !importPngs(t.mids.front(), png, part->shown)) { part->failed = true; COMBO_LOG("share: the opponent's " + key + " couldn't be made"); return; }
+      if (png.base.empty() || !importPngs(ctxOf(t), png, part->shown)) { part->failed = true; COMBO_LOG("share: the opponent's " + key + " couldn't be made"); return; }
       COMBO_LOG("share: the opponent's recolor on their " + key);
     }
     for (UObject* mid : t.mids) {
@@ -6547,7 +7371,7 @@ namespace {
         if (g.tex.valid()) {
           if (g.tex.wait_for(std::chrono::seconds(0)) != std::future_status::ready) continue;
           Pngs png = g.tex.get();
-          if (g.t.mids.empty() || !importPngs(g.t.mids.front(), png, g.shown)) g.failed = true;
+          if (g.t.mids.empty() || !importPngs(ctxOf(g.t), png, g.shown)) g.failed = true;
           else packed_now = std::async(std::launch::async, packPngs, std::make_shared<const Pngs>(std::move(png))).share();  // For sharing, on a worker
           g.worn.reset();  // Made. The slot's colors were only needed for that
           COMBO_LOG("color editor: saved recolor on the menu's " + key + (g.failed ? " failed" : ""));
@@ -6670,7 +7494,7 @@ namespace {
           << matpics::num(g.cur[3]) << (g.edited ? "" : "\t(unchanged)") << "\n";
     }
   }
-  // A part that isn't shown: its material color rows as buildVecs lists them, read only (nothing set or claimed).
+  // A part that isn't shown: its material color rows as buildVecs lists them.
   // Decal lines are left out since they're read when the part is shown.
   std::vector<VecGroup> vecsOf(const Target& t) {
     std::vector<const Target*> all_parts;
@@ -6680,7 +7504,7 @@ namespace {
       return std::any_of(g_targets.begin(), g_targets.end(), [&](const Target& o) {
         return o.pawn == t.pawn && o.kind != t.kind && std::find(o.mids.begin(), o.mids.end(), m) != o.mids.end();
       });
-    }, all_parts));
+    }, all_parts, mirrorOf(t)));
     const auto saved = g_vec_saved.find(partKey(t));
     for (VecGroup& g : rows) {
       getVector(g.mids.front(), wide(g.params.front()).c_str(), g.cur);
@@ -6693,6 +7517,7 @@ namespace {
     std::string file;                // its name in the folder ("DI wing")
     std::string kind, ids;           // For palette looks: the part, and its textures' ids now
     std::shared_ptr<const std::vector<uint8_t>> look;  // When a look is put on: the palette's packed textures
+    bool look_plain = false;
     std::shared_ptr<std::vector<uint8_t>> out;         // For palette looks: what the job made, the packed look or the paint
     std::shared_ptr<Pngs> pngs;                        // (3) the part's textures made
     std::shared_ptr<std::vector<Edit>> eds;            // (2) The region colors the look is put on as
@@ -6801,6 +7626,20 @@ namespace {
         pairs[r][(uint64_t(at(want[0].px, i)) << 32) | at(want[1].px, i)]++;
         counted[r]++;
       }
+      if (p.look_plain) {
+        uint64_t top = 0, all = 0;
+        for (int r = 0; r < R; r++) {
+          std::unordered_map<uint32_t, uint32_t> lit;
+          uint32_t n = 0;
+          for (const auto& [pr, k] : pairs[r]) n = std::max(n, lit[uint32_t(pr >> 32)] += k);
+          top += n;
+          all += counted[r];
+        }
+        if (!all || top * 10 < all * 8) {
+          COMBO_LOG("color editor: " + p.kind + "'s look in the palette doesn't line up with this model's textures (" + std::to_string(all ? top * 100 / all : 0) + "% of it does), so it isn't put on");
+          return false;
+        }
+      }
       bool changed = false;
       for (int r = 0; r < R; r++) {
         uint64_t best = 0;
@@ -6881,6 +7720,83 @@ namespace {
       }
     }
   }
+  void lateTwins(const std::vector<UObject*>& fresh) {
+    std::vector<Twin> cand;
+    for (UObject* m : fresh) {
+      UObject* p = m ? parentOf(m) : nullptr;
+      if (!p || !m->GetObjectItem() || std::any_of(g_twins.begin(), g_twins.end(), [&](const Twin& x) { return x.obj == m; })) continue;
+      std::string c, sl;
+      if (!slotOfPath(narrow(p->GetFullName()), c, sl)) continue;
+      if (std::none_of(g_targets.begin(), g_targets.end(), [&](const Target& t) { return t.chr == c && t.color == sl; })) continue;
+      if (std::any_of(g_targets.begin(), g_targets.end(), [&](const Target& t) { return std::find(t.mids.begin(), t.mids.end(), m) != t.mids.end(); })) continue;
+      if (std::any_of(g_fx_mids.begin(), g_fx_mids.end(), [&](const auto& kv) { return kv.second == m; })) continue;
+      cand.push_back({m, reinterpret_cast<const uint8_t*>(m->GetObjectItem()), m->GetClassPrivate(), p});
+    }
+    if (cand.empty()) return;
+    std::set<UObject*> on;
+    {
+      for (UObject* c : fighterParts())
+        if (c) for (int i = 0, n = (std::min)(numMaterials(c), 64); i < n; i++) on.insert(material(c, i));
+      cand.erase(std::remove_if(cand.begin(), cand.end(), [&](const Twin& tw) { return on.count(tw.obj) > 0; }), cand.end());
+    }
+    if (cand.empty()) return;
+    std::string keys;
+    for (const Target& t : g_targets) {
+      if (!t.src.empty() || !equipOf(t.kind).empty() || t.mids.empty() || mirrorOf(t)) continue;
+      std::vector<Twin> mine;
+      for (const Twin& tw : cand) {
+        std::string c, sl;
+        if (slotOfPath(narrow(tw.parent->GetFullName()), c, sl) && c == t.chr && sl == t.color && tw.obj->GetOuterPrivate() == t.mids.front()->GetOuterPrivate()) mine.push_back(tw);
+      }
+      if (mine.empty()) continue;
+      int put = 0;
+      if (g_open && g_vecs_for == partKey(t)) {
+        for (const Twin& tw : mine) {
+          UObject* sib = nullptr;
+          for (const VecGroup& g : g_vecs) {
+            if (g.label == kDecalLabel) continue;
+            for (UObject* x : g.mids) {
+              if (sib || x == tw.obj) continue;
+              if (!on.count(x) && std::none_of(g_twins.begin(), g_twins.end(), [&](const Twin& o) { return o.obj == x && o.alive(); })) continue;
+              if (parentOf(x) == tw.parent) sib = x;
+            }
+          }
+          if (!sib) continue;
+          const auto owner = g_vec_owner.emplace(tw.obj, partKey(t)).first;
+          if (owner->second != partKey(t)) continue;
+          for (VecGroup& g : g_vecs) {
+            if (g.label == kDecalLabel) continue;
+            const size_t n = g.mids.size();
+            for (size_t k = 0; k < n; k++) {
+              if (g.mids[k] != sib) continue;
+              const std::string prm = g.paramOf(k);
+              if (!g.params.empty() && g.params.size() < g.mids.size()) g.params.resize(g.mids.size(), g.param);
+              g.mids.push_back(tw.obj);
+              if (!g.params.empty()) g.params.push_back(prm);
+              if (!g_vec_orig.count({tw.obj, prm})) getVector(tw.obj, wide(prm).c_str(), g_vec_orig[{tw.obj, prm}].data());
+              if (g.edited) vecSet(tw.obj, prm, g.cur);
+            }
+          }
+          twinKeep(tw);
+          put++;
+        }
+      } else {
+        bool whole = t.items.size() == t.mids.size() + t.comps.size();
+        for (size_t k = 0; whole && k < t.comps.size(); k++) {
+          const uint8_t* it = t.items[t.mids.size() + k];
+          whole = it && *reinterpret_cast<UObject* const*>(it) == t.comps[k] && !(*reinterpret_cast<const int32_t*>(it + 8) & ((1 << 28) | (1 << 29)));
+        }
+        if (!whole) continue;
+        const size_t before = g_twins.size();
+        struct Only { ~Only() { g_twin_only = nullptr; } } only;
+        g_twin_only = &mine;
+        putSavedVecs(t);
+        put = static_cast<int>(g_twins.size() - before);
+      }
+      if (put) keys += " " + partKey(t) + " (" + std::to_string(put) + ")";
+    }
+    if (!keys.empty()) COMBO_LOG("color editor: new material copies of a summon or effect were made, material colors go on them too:" + keys);
+  }
   bool gatherPart(const Target& o, ExportPart& p);
   void exportStart(const Target& t) {  // Game thread. Reads what each part needs now, and exportTick makes the pictures
     if (g_export) { g_status = "An export is still running."; return; }
@@ -6939,8 +7855,6 @@ namespace {
                                          std::filesystem::last_write_time(mf, mec) >= std::filesystem::last_write_time(cache / (own + "_SssMap.png"), mec) && !mec);
       auto m = prefixes.empty() || !fresh ? nullptr : readMapFile(mf);
       if (m && m->regions > 0 && m->prefixes == prefixes) {
-        // ponytail: runs on the game thread. A save that needs moving rebuilds its old map here (a hitch, only after a
-        // map change).
         if (own.empty()) try { migrateSaves(o.chr, o.kind, *m); } catch (...) {}  // Saves made on an older map are moved onto it, as the editor's own map job does
         {
           const std::string fk = mapKey(o);
@@ -7014,6 +7928,7 @@ namespace {
         continue;
       }
       p.look = l.data;
+      p.look_plain = l.plain;
       p.out = std::make_shared<std::vector<uint8_t>>();
       p.eds = std::make_shared<std::vector<Edit>>();
       ex->results.push_back({o->kind, p.out});
@@ -7039,13 +7954,12 @@ namespace {
       for (size_t i = 2; i < lines.size(); i++) all += lines[i];
       auto data = std::make_shared<std::vector<uint8_t>>(unbase64(all));
       if (data->size() < 16) continue;
-      // Only a part the palette recolored (region colors or paint). The rest keep the slot's own textures, a skin mod's too
       const auto ed = blocks.find(kind + ".txt"), pt = blocks.find(kind + "_paint.slpn");
       const bool regions = ed != blocks.end() && std::any_of(ed->second.begin(), ed->second.end(), [](const std::string& l) {
                              return !l.empty() && std::isdigit(static_cast<unsigned char>(l[0]));
                            });
-      if (!regions && (pt == blocks.end() || pt->second.empty())) continue;
-      out.push_back({kind, lines[1].substr(4), data, ed != blocks.end() && !ed->second.empty() ? ed->second[0] : std::string()});
+      const bool plain = !regions && (pt == blocks.end() || pt->second.empty());
+      out.push_back({kind, lines[1].substr(4), data, ed != blocks.end() && !ed->second.empty() ? ed->second[0] : std::string(), plain});
     }
     return out;
   }
@@ -7159,7 +8073,7 @@ namespace {
       if (alive) on.push_back(&o);
     }
     Shown fresh;
-    if (on.empty() || !importPngs(on.front()->mids.front(), *pngs, fresh)) return;
+    if (on.empty() || !importPngs(ctxOf(*on.front()), *pngs, fresh)) return;
     for (Target* o : on) { show(*o, fresh); putSavedVecs(*o); }
     unroot(edited(*on.front()));  // The one before, once the new one is on everywhere
     edited(*on.front()) = fresh;
@@ -7278,6 +8192,7 @@ namespace {
   struct BakeMic { std::string path; bake::Bytes uasset, uexp; bool equip = false; std::string shared, in_all; };
   struct BakeVec { std::string mic, param, label; float rgba[4]; std::string tex = {}; };
   struct BakePic { size_t vec = 0; std::string src, param, hash; bake::Texture t; Image img; };
+  struct BakeFxPic { size_t vec = 0; std::string src, param; float rgb[3] = {}; bake::Texture t; };
   struct BakeFx { std::string label; float rgb[3]; };
   struct BakeDecal { std::string label, kind, tex, dir, shared, holder; bool equip = false; bake::Texture t; Image img; float smax = 0; float rgb[3] = {}; };
   struct BakeMod { std::string ps, label; int emitter = 0, module = 0; float rgb[3] = {}; };
@@ -7304,11 +8219,13 @@ namespace {
     std::vector<BakeMod> mods;
     std::vector<BakeFxOwn> fx_own;
     std::vector<BakePic> pics;
+    std::vector<BakeFxPic> fxpics;
     std::vector<std::string> pic_log;
     BakeMic ptc01;
     std::set<std::string> palette;
     std::map<std::string, BakeShared> shared;
     BakeMic ptc;             // its palette, as the game ships it
+    std::vector<std::pair<std::string, std::string>> ptc_moves;
     std::vector<std::string> notes;  // what isn't baked, and why (for the status and the manifest)
     bool follow = true;
     std::filesystem::path pak;
@@ -7733,6 +8650,51 @@ namespace {
       v.tex = copy + "." + copy.substr(copy.rfind('/') + 1);
       bp.img = Image{};
     }
+    std::map<std::string, bool> fx_copies;
+    for (BakeFxPic& bp : j->fxpics) {
+      if (bp.vec >= j->vecs.size()) continue;
+      BakeVec& v = j->vecs[bp.vec];
+      const std::string tname = bp.src.substr(bp.src.rfind('/') + 1);
+      const std::string what = v.label + " on " + v.mic.substr(v.mic.rfind('/') + 1) + " (" + tname + ")";
+      std::string why;
+      char hex[8];
+      snprintf(hex, sizeof hex, "%02x%02x%02x", static_cast<int>(std::lround(std::clamp(bp.rgb[0], 0.0f, 1.0f) * 255.0f)), static_cast<int>(std::lround(std::clamp(bp.rgb[1], 0.0f, 1.0f) * 255.0f)),
+               static_cast<int>(std::lround(std::clamp(bp.rgb[2], 0.0f, 1.0f) * 255.0f)));
+      std::string from;
+      {
+        const size_t s1 = bp.src.rfind('/'), s2 = s1 == std::string::npos || s1 == 0 ? std::string::npos : bp.src.rfind('/', s1 - 1),
+                     s3 = s2 == std::string::npos || s2 == 0 ? std::string::npos : bp.src.rfind('/', s2 - 1);
+        from = s3 == std::string::npos ? std::string("x") : bp.src.substr(s3 + 1, s1 - s3 - 1);
+        for (char& c : from)
+          if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) c = '_';
+      }
+      const std::string copy = v.mic.substr(0, v.mic.rfind('/')) + "/SL_baked/fx_" + hex + "_" + from + "/" + tname;
+      if (auto made = fx_copies.find(copy); made != fx_copies.end()) {
+        if (made->second) v.tex = copy + "." + tname;
+        else j->notes.push_back(what + ": its recolored picture couldn't be made (see the note above for the same picture)");
+        continue;
+      }
+      fx_copies[copy] = false;
+      Image was;
+      if (!texImage(bp.t, was, why)) { j->notes.push_back(what + ": " + why); continue; }
+      const Image img = fxPicTinted(was, bp.rgb);
+      const size_t enc = bake::writeImage(bp.t, img.px, was.px, why);
+      if (!why.empty()) { j->notes.push_back(what + ": " + why); continue; }
+      if (enc == 0) { j->notes.push_back(what + ": the picture has no color to change, so it stays the game's"); continue; }
+      bake::Package pk;
+      bake::Bytes a, e;
+      if (!pk.parse(bp.t.uasset, bp.t.uexp, why) || !bake::renameTexture(pk, copy, a, e, why) || !bake::verifyPackage(a, e, why)) { j->notes.push_back(what + ": " + why); continue; }
+      fx_copies[copy] = true;
+      const BakeMic* bm = bakeMicOf(*j, v.mic);
+      const std::string dest = bm ? destOf(bm->equip, bm->shared) : std::string();
+      auto& fl = out[dest];
+      fl.push_back({pakName(copy, ".uasset"), std::move(a)});
+      fl.push_back({pakName(copy, ".uexp"), std::move(e)});
+      if (!bp.t.ubulk.empty()) fl.push_back({pakName(copy, ".ubulk"), bp.t.ubulk});
+      (dest.empty() ? j->moved : dest == kEquipDest ? j->moved2 : j->shared[dest].moved).push_back({bp.src, copy});
+      doneOf(dest).push_back(what + ": recolored picture, " + std::to_string(img.w) + "x" + std::to_string(img.h) + " (" + std::to_string(enc) + " blocks)");
+      v.tex = copy + "." + copy.substr(copy.rfind('/') + 1);
+    }
     std::map<std::string, std::vector<float>> pal_slot, pal_01;
     auto paletteValues = [](const BakeMic& src, std::map<std::string, std::vector<float>>& to) {
       bake::Package pp;
@@ -7861,9 +8823,10 @@ namespace {
         if (!modules()) { j->notes.push_back(what + ": " + why); continue; }
         int hits = 0;
         for (const bake::ColorModule& c : std::vector<bake::ColorModule>(cms)) {
-          if (c.fed || c.values.size() != ps->second.size()) continue;
-          if (c.values != ps->second && (p1 == pal_01.end() || c.values != p1->second)) continue;
-          if (!setValues(c, bake::ratioed(ps->second, fo.rgb))) { j->notes.push_back(what + ": " + why); continue; }
+          if (c.fed || c.values.size() != ps->second.size() || c.values.size() < 9) continue;
+          const auto holds = [&](const std::vector<float>& pal) { return pal.size() == c.values.size() && std::equal(pal.begin(), pal.end() - 6, c.values.begin()); };
+          if (!holds(ps->second) && (p1 == pal_01.end() || !holds(p1->second))) continue;
+          if (!setValues(c, bake::ratioed(holds(ps->second) ? c.values : ps->second, fo.rgb))) { j->notes.push_back(what + ": " + why); continue; }
           hits++;
         }
         cms_read = false;
@@ -7883,10 +8846,21 @@ namespace {
       out[dest].push_back({pakName(m.path, ".uasset"), std::move(a)});
       out[dest].push_back({pakName(m.path, ".uexp"), std::move(e)});
     }
-    if (!j->fx.empty()) {  // The effect colors, into the slot's palette
+    if (!j->fx.empty() || !j->ptc_moves.empty()) {  // The effect colors, into the slot's palette
       bake::Bytes a = j->ptc.uasset, e = j->ptc.uexp;
       std::string why;
       bool any = false;
+      for (const auto& [from, to] : j->ptc_moves) {
+        if (std::find(j->changed.begin(), j->changed.end(), to) == j->changed.end()) continue;
+        bake::Package pk;
+        bake::Bytes a2, e2;
+        if (!pk.parse(a, e, why)) { j->error = "the effect palette: " + why; return false; }
+        if (!bake::importsPackage(pk, from)) { j->notes.push_back(from.substr(from.rfind('/') + 1) + ": the slot's effect table doesn't use it"); continue; }
+        if (!bake::repoint(pk, from, to, a2, e2, why)) { j->notes.push_back(from.substr(from.rfind('/') + 1) + ": " + why); continue; }
+        a.swap(a2); e.swap(e2);
+        any = true;
+        j->done.push_back(from.substr(from.rfind('/') + 1) + " (this color's own copy)");
+      }
       for (const BakeFx& f : j->fx) {
         bake::Package pk;
         bake::Bytes a2, e2;
@@ -8153,18 +9127,44 @@ namespace {
       }
       const std::string param = l.substr(t1 + 2, t2 - t1 - 2);
       const bool own = pkg == j.slot_dir + "/" + name;
+      if (isFxPicParam(param)) {
+        const std::string raw = param.substr(kFxPicParam.size()), what = "Effect picture " + raw + " on " + name;
+        const FxPic* fp = fxPicOfPackage(pkg, raw);
+        if (!fp) { j.notes.push_back(what + ": not in the table of effect pictures (atlas/fxpictures.txt)"); continue; }
+        if (!own) {
+          if (!bakeShare(j, pkg, why)) { j.notes.push_back(what + ": " + why); continue; }
+          j.shared[shareScope(pkg)].labels.push_back(what);
+        }
+        BakeFxPic b;
+        b.src = fp->tex;
+        b.param = raw;
+        std::memcpy(b.rgb, rgb, sizeof b.rgb);
+        if (!pak_mount::readFile(gameFile(b.src, ".uasset"), b.t.uasset) || !pak_mount::readFile(gameFile(b.src, ".uexp"), b.t.uexp)) {
+          j.notes.push_back(what + ": its picture (" + b.src + ") couldn't be read");
+          continue;
+        }
+        pak_mount::readFile(gameFile(b.src, ".ubulk"), b.t.ubulk);
+        BakeVec bv{pkg, "$" + raw, "Effect picture " + raw, {}};
+        auto at = std::find_if(j.vecs.begin(), j.vecs.end(), [&](const BakeVec& x) { return x.mic == bv.mic && x.param == bv.param; });
+        if (at != j.vecs.end()) continue;
+        j.vecs.push_back(bv);
+        b.vec = j.vecs.size() - 1;
+        j.fxpics.push_back(std::move(b));
+        continue;
+      }
       float orig[4] = {};
       if (bakeFileVector(j, pkg, param, orig)) {
       } else if (own) {
         UObject* mic = UObjectGlobals::StaticFindObject<UObject*>(nullptr, nullptr, wide(path).c_str());
         const bool baked = g_baked_slots.count(slot) != 0;
         if (baked && matDefaultOf(j.chr, j.color, name, param, orig)) {
-        } else if (isMatInstance(mic) && vecDefault(mic, param, orig)) {
+        } else if (isMatInstance(mic) && effDefault(mic, param, orig)) {
           if (!baked) recordMatDefault(j.chr, j.color, name, param, orig);
         } else if (!matDefaultOf(j.chr, j.color, name, param, orig)) {
           j.notes.push_back(name + " " + param + ": the game's own value isn't known yet (bake this color once with the character on stage)");
           continue;
         }
+      } else if (UObject* live = UObjectGlobals::StaticFindObject<UObject*>(nullptr, nullptr, wide(path).c_str()); live && isMatInstance(live) && effDefault(live, param, orig)) {
       } else {
         j.notes.push_back(name + " " + param + ": the game's own value isn't in its file or its parents' (only its base material has it)");
         continue;
@@ -8261,6 +9261,32 @@ namespace {
       else if (!gameOriginal(s01, j.ptc01.path, ".uasset", j.ptc01.uasset) || !gameOriginal(s01, j.ptc01.path, ".uexp", j.ptc01.uexp)) j.ptc01 = BakeMic{};
     }
   }
+  bool bakeOutsideMic(BakeJob& j, const std::string& mic, const std::string& label) {
+    if (mic.empty() || mic.rfind(j.slot_dir + "/", 0) == 0 || mic.find("/Material/Color") != std::string::npos) return true;
+    for (const auto& [from, to] : j.ptc_moves) if (from == mic) return true;
+    const std::string slot = j.chr + "/" + j.color;
+    if (j.ptc.uasset.empty()) {
+      j.ptc.path = j.slot_dir + "/PTCColorAndMaterial";
+      if (!gameOriginal(slot, j.ptc.path, ".uasset", j.ptc.uasset) || !gameOriginal(slot, j.ptc.path, ".uexp", j.ptc.uexp)) {
+        j.ptc = BakeMic{};
+        j.notes.push_back(label + ": the game's own effect table isn't known");
+        return false;
+      }
+    }
+    BakeMic m;
+    bake::Package pk;
+    std::string why;
+    m.path = copyPath(j.slot_dir, mic);
+    bake::Bytes a, e;
+    if (!pak_mount::readFile(gameFile(mic, ".uasset"), a) || !pak_mount::readFile(gameFile(mic, ".uexp"), e) || !pk.parse(a, e, why) ||
+        !bake::renameTexture(pk, m.path, m.uasset, m.uexp, why) || !bake::verifyPackage(m.uasset, m.uexp, why)) {
+      j.notes.push_back(label + ": its material " + mic.substr(mic.rfind('/') + 1) + " couldn't be copied for this color" + (why.empty() ? std::string() : " (" + why + ")"));
+      return false;
+    }
+    j.mics.push_back(std::move(m));
+    j.ptc_moves.push_back({mic, copyPath(j.slot_dir, mic)});
+    return true;
+  }
   bool unbaked(const std::filesystem::path& manifest);
   std::filesystem::path latestPak(const std::string& stem) {
     std::vector<std::string> stems;
@@ -8277,6 +9303,8 @@ namespace {
     for (size_t i = 0; i < j.vecs.size(); i++) if (!gone(j.vecs[i])) to[i] = n++;
     j.pics.erase(std::remove_if(j.pics.begin(), j.pics.end(), [&](const BakePic& p) { return p.vec >= to.size() || to[p.vec] == none; }), j.pics.end());
     for (BakePic& p : j.pics) p.vec = to[p.vec];
+    j.fxpics.erase(std::remove_if(j.fxpics.begin(), j.fxpics.end(), [&](const BakeFxPic& p) { return p.vec >= to.size() || to[p.vec] == none; }), j.fxpics.end());
+    for (BakeFxPic& p : j.fxpics) p.vec = to[p.vec];
     j.vecs.erase(std::remove_if(j.vecs.begin(), j.vecs.end(), gone), j.vecs.end());
   }
   void bakeDropScope(BakeJob& j, const std::string& scope, const std::string& why) {
@@ -8450,7 +9478,7 @@ namespace {
       }
       if (bp.equip && !setupEquip()) continue;
       std::string n, k;
-      UObject* mic = o.mids.empty() ? nullptr : colorSource(o.mids.front(), n, k);
+      UObject* mic = partMic(o);
       if (!mic) { j->notes.push_back(partLabel(o.chr, o.kind) + ": its color material wasn't found"); continue; }
       bool ok = true, said = false;
       for (const char* param : {"BaseMap", "SssMap"}) {
@@ -8475,6 +9503,7 @@ namespace {
         bp.texs.push_back(std::move(bt));
       }
       if (!ok) { if (!said) j->notes.push_back(partLabel(o.chr, o.kind) + ": its textures couldn't be read"); continue; }
+      if (o.fx_only && !bakeOutsideMic(*j, fxSource(o.chr, o.kind), partLabel(o.chr, o.kind))) continue;
       addVecs();
       j->parts.push_back(std::move(bp));
     }
@@ -8512,8 +9541,7 @@ namespace {
     size_t decals = 0;
     for (const auto& [dk, d] : g_decals) if (dk.second == partKey(o) && d.tex) decals++;
     if (auto was = g_bake_mapped.find(o.chr + "/" + o.kind); was != g_bake_mapped.end() && was->second >= decals) return;
-    std::string n, k;
-    UObject* mic = colorSource(o.mids.front(), n, k);
+    UObject* mic = partMic(o);
     if (!mic) return;
     const bool equip = !equipOf(o.kind).empty();
     const std::string dir = narrow(materialDir(o.chr, o.color)) + "/";
@@ -8521,7 +9549,8 @@ namespace {
     auto in = [](const std::string& path, const std::string& d) { return path.rfind(d, 0) == 0 && path.find('/', d.size()) == std::string::npos; };
     auto rel = [&](const std::string& path) { return in(path, own) ? path.substr(own.size()) : equip && in(path, dir) ? "^" + path.substr(dir.size()) : path; };
     std::vector<std::string> lines;
-    lines.push_back("part\t" + o.kind + "\t" + rel(packageOf(mic)) + "\t" + o.src);
+    const std::string fsrc = o.fx_only ? fxSource(o.chr, o.kind) : std::string();
+    lines.push_back("part\t" + o.kind + "\t" + (fsrc.empty() ? rel(packageOf(mic)) : fsrc) + "\t" + o.src);
     const std::vector<VecGroup> rows = g_vecs_for == partKey(o) ? g_vecs : vecsOf(o);
     for (const VecGroup& g : rows) {
       if (g.label == kDecalLabel) continue;
@@ -8785,6 +9814,7 @@ namespace {
           bp.texs.push_back(std::move(bt));
         }
         if (!ok) { j->notes.push_back(partLabel(chr, kind) + ": its textures couldn't be read"); continue; }
+        if (mname[0] == '/' && !bakeOutsideMic(*j, mname, partLabel(chr, kind))) continue;
       }
       if (edited) j->parts.push_back(std::move(bp));
     }
@@ -8964,8 +9994,7 @@ namespace {
     for (const Target& o : g_targets) {
       if (o.mids.empty()) continue;
       try { recordBakeMap(o); } catch (...) {}
-      std::string n, k;
-      UObject* mic = colorSource(o.mids.front(), n, k);
+      UObject* mic = partMic(o);
       if (!mic) continue;
       for (const char* param : {"BaseMap", "SssMap"}) {
         const std::string path = packageOf(micTexture(mic, param));
@@ -9352,13 +10381,177 @@ namespace {
   void discoverNow();
   void discover() {  // (timed: it walks every mesh and material, so it's logged when it's slow)
     const auto t0 = Clock::now();
+    {
+      std::lock_guard<std::mutex> lp(g_pool_new_m);
+      g_pool_new.clear();
+      g_pool_stale = false;
+    }
     discoverNow();
     const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
     if (ms >= 30) COMBO_LOG("color editor: finding the fighters took " + std::to_string(ms) + " ms");
   }
+  void addFxParts(std::vector<Target>& found) {
+    struct E { FName name; UArr mats; };
+    struct A { E* data; int32_t num, max; };
+    std::set<std::string> done;
+    std::vector<Target> add;
+    std::vector<UObject*> pool;
+    bool pooled = false;
+    for (size_t ti = 0; ti < found.size(); ti++) {
+      const Target t = found[ti];
+      if (!t.src.empty() || t.mids.empty() || !done.insert(t.chr + "/" + t.color).second) continue;
+      const std::wstring path = materialDir(t.chr, t.color) + L"/PTCColorAndMaterial.PTCColorAndMaterial";
+      UObject* asset = UObjectGlobals::StaticFindObject<UObject*>(nullptr, nullptr, path.c_str());
+      auto* table = asset ? asset->GetValuePtrByPropertyNameInChain<A>(STR("MaterialTable")) : nullptr;
+      if (!table) continue;
+      std::set<UObject*> used;
+      for (const Target& o : found)
+        if (o.chr == t.chr && o.color == t.color)
+          for (UObject* mid : o.mids) {
+            std::string n, k;
+            if (UObject* m = colorSource(mid, n, k)) used.insert(micTexture(m, "BaseMap"));
+          }
+      for (const Target& old : g_targets)
+        if (old.chr == t.chr && old.color == t.color && !old.fx_only)
+          for (const auto& [b, s] : old.orig) used.insert(b);
+      used.erase(nullptr);
+      for (int i = 0; i < table->num && i < 64; i++) {
+        if (table->data[i].mats.num < 1) continue;
+        UObject* mic = table->data[i].mats.data[0];
+        if (!isMatInstance(mic)) continue;
+        const std::string n = narrow(mic->GetFullName());
+        std::string chr = t.chr, color = t.color, kind;
+        std::string c2, s2;
+        const bool in_slot = slotOfPath(n, c2, s2) && n.find("/SL_baked/") == std::string::npos;
+        if ((in_slot && (c2 != t.chr || s2 != t.color)) || !kindOfName(n, kind)) continue;
+        const std::string shared_src = in_slot ? std::string() : n.find("/SL_baked/") != std::string::npos ? fxSource(chr, kind) : packageOf(mic);
+        if (!in_slot && (shared_src.empty() || shared_src.find("/Chara/" + codeOf(chr) + "/") == std::string::npos)) continue;
+        UObject* base = micTexture(mic, "BaseMap");
+        UObject* sss = micTexture(mic, "SssMap");
+        if (!base || !sss || used.count(base)) continue;
+        auto same = [&](const Target& o) { return o.chr == chr && o.color == color && o.kind == kind; };
+        if (std::any_of(found.begin(), found.end(), same) || std::any_of(add.begin(), add.end(), same)) continue;
+        std::string key = in_slot ? extraKey(n) : chr + "/" + shared_src;
+        for (auto& ch : key) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        const std::string nm = in_slot ? narrow(mic->GetName()) : shared_src;
+        if (key.empty()) continue;
+        if (!in_slot) g_extra_read[chr + "/" + kind] = std::wstring(nm.begin(), nm.end());
+        if (in_slot) {
+          const std::string pk = packageOf(mic), leaf = pk.substr(pk.rfind('/') == std::string::npos ? 0 : pk.rfind('/') + 1);
+          if (!leaf.empty()) g_extra_pkg[chr + "/" + kind] = std::wstring(leaf.begin(), leaf.end());
+        }
+        if (g_extra_mi.emplace(key, kind).second) {
+          g_extra_read[chr + "/" + kind] = std::wstring(nm.begin(), nm.end());
+          std::error_code ec;
+          std::filesystem::create_directories(g_dir / "cache" / chr, ec);
+          std::ofstream f(g_dir / "cache" / chr / "extra_parts.txt", std::ios::app);
+          f << nm << '\t' << kind << '\n';
+          COMBO_LOG("color editor: " + chr + " " + kind + " is a part of its own (" + nm + ", drawn by effects only)");
+        }
+        if (!pooled) { allOf(STR("REDMaterialInstanceDynamic"), pool); pooled = true; }
+        Target x;
+        x.pawn = t.pawn;
+        x.chr = chr;
+        x.color = color;
+        x.kind = kind;
+        x.fx_only = true;
+        x.fx_mic = mic;
+        if (in_slot)
+          for (UObject* m : pool)
+            if (parentOf(m) == mic) x.mids.push_back(m);
+        UObject*& own = g_fx_mids[{mic, chr + "/" + color}];
+        if (!own) {
+          own = makeDynamic(t.mids.front(), mic);
+          if (own) root(own);
+          else COMBO_LOG("color editor: couldn't make a copy of " + nm);
+        }
+        if (own) x.mids.push_back(own);
+        if (x.mids.empty()) continue;
+        std::string ols;
+        for (int k = 0; k < table->num && k < 64; k++) {
+          if (table->data[k].mats.num < 1) continue;
+          UObject* ol = table->data[k].mats.data[0];
+          std::string c2, s2;
+          if (!isMatInstance(ol) || ol == mic || !slotOfPath(narrow(ol->GetFullName()), c2, s2) || c2 != chr || s2 != color) continue;
+          if (!in_slot || chainTexture(ol, "BaseMap") || micTexture(ol, "SssMap") != sss) continue;
+          ols += " " + narrow(ol->GetName());
+          for (UObject* m : pool)
+            if (parentOf(m) == ol && std::find(x.mids.begin(), x.mids.end(), m) == x.mids.end()) x.mids.push_back(m);
+          UObject*& own_ol = g_fx_mids[{ol, chr + "/" + color}];
+          if (!own_ol) {
+            own_ol = makeDynamic(t.mids.front(), ol);
+            if (own_ol) root(own_ol);
+          }
+          if (own_ol && std::find(x.mids.begin(), x.mids.end(), own_ol) == x.mids.end()) x.mids.push_back(own_ol);
+        }
+        static std::set<std::string> said;
+        if (said.insert(partKey(x)).second)
+          COMBO_LOG("color editor: " + partKey(x) + " from " + nm + " (" + narrow(base->GetName()) + ", " + narrow(sss->GetName()) + "), " + std::to_string(x.mids.size()) +
+                    " materials" + (ols.empty() ? std::string() : ", its outline" + ols));
+        add.push_back(std::move(x));
+      }
+    }
+    for (Target& x : add) found.push_back(std::move(x));
+  }
+  void pruneFxMids() {
+    bool pruned = false;
+    for (Target& t : g_targets) {
+      if (!t.fx_only || t.items.size() != t.mids.size() + t.comps.size() || t.orig.size() != t.mids.size()) continue;
+      const bool with_p = t.orig_p.size() == t.mids.size();
+      for (size_t i = t.mids.size(); i-- > 0;) {
+        UObject* m = t.mids[i];
+        if (std::any_of(g_fx_mids.begin(), g_fx_mids.end(), [&](const auto& kv) { return kv.second == m; })) continue;
+        if (Kept{m, t.items[i]}.alive()) continue;
+        t.copies.erase(m);
+        t.mids.erase(t.mids.begin() + static_cast<std::ptrdiff_t>(i));
+        t.items.erase(t.items.begin() + static_cast<std::ptrdiff_t>(i));
+        t.orig.erase(t.orig.begin() + static_cast<std::ptrdiff_t>(i));
+        if (with_p) t.orig_p.erase(t.orig_p.begin() + static_cast<std::ptrdiff_t>(i));
+        if (i < t.own_mids) t.own_mids--;
+        pruned = true;
+      }
+    }
+    if (pruned) {
+      g_smear_stale = true;
+      g_targets_gen++;
+    }
+  }
+  void fxPartsSync() {
+    pruneFxMids();
+    for (const Target& t : g_targets) {
+      if (!t.fx_only) continue;
+      const Target* body = nullptr;
+      for (const Target& o : g_targets)
+        if (o.pawn == t.pawn && o.chr == t.chr && o.color == t.color && o.kind == "MAIN" && !o.mids.empty() && !o.items.empty()) body = &o;
+      if (!body || !Kept{body->mids.front(), body->items.front()}.alive()) continue;
+      auto sh = g_shown.find(keyOf(t));
+      for (size_t i = 0; i < t.mids.size() && i < t.orig.size(); i++) {
+        UObject* m = t.mids[i];
+        UObject* mic = parentOf(m);
+        auto f = g_fx_mids.find({mic, t.chr + "/" + t.color});
+        if (f == g_fx_mids.end() || f->second != m) continue;
+        const bool based = mic == t.fx_mic;
+        if (based) {
+          copyOverrides(m, body->mids.front());
+          effOwnBack(m, mic, nullptr);
+          setTexture(m, STR("BaseMap"), sh != g_shown.end() && sh->second.base ? sh->second.base : t.orig[i].first);
+        }
+        UObject* own_sss = t.orig[i].second ? t.orig[i].second : micTexture(mic, "SssMap");
+        if (UObject* sss = sh != g_shown.end() && sh->second.sss ? sh->second.sss : own_sss) setTexture(m, STR("SssMap"), sss);
+      }
+    }
+  }
+  void aliasAll(UObject* m, const std::string& slot) {
+    for (const Target& o : g_targets) {
+      if (o.orig.empty() || partKey(o).rfind(slot, 0) != 0) continue;
+      auto sh = g_shown.find(keyOf(o));
+      aliasSwap(m, o.orig.front().first, o.orig.front().second, sh != g_shown.end() ? sh->second.base : nullptr, sh != g_shown.end() ? sh->second.sss : nullptr);
+    }
+  }
   void discoverNow() {
     std::vector<Seen> seen;
     std::vector<Seen> extra;  // color materials of other names (their texture checked below)
+    std::set<UObject*> one_tex;
     for (UObject* comp : fighterParts()) {
       const int n = numMaterials(comp);
       for (int i = 0; i < n; i++) {
@@ -9366,8 +10559,14 @@ namespace {
         std::string name, kind, chr, color;
         UObject* mic = m ? colorSource(m, name, kind) : nullptr;
         if (!mic) {
-          UObject* xm = m && getTexture(m, STR("BaseMap")) && getTexture(m, STR("SssMap")) ? extraSource(m, name, kind) : nullptr;
-          if (xm && slotOfPath(name, chr, color)) extra.push_back({comp, m, xm, comp->GetOuterPrivate(), chr, color, kind});
+          UObject* b = m ? getTexture(m, STR("BaseMap")) : nullptr;
+          const bool pair = b && getTexture(m, STR("SssMap"));
+          const bool one = b && !pair && packageOf(b).find("/Material/Color") != std::string::npos;
+          UObject* xm = pair || one ? extraSource(m, name, kind) : nullptr;
+          if (xm && slotOfPath(name, chr, color)) {
+            extra.push_back({comp, m, xm, comp->GetOuterPrivate(), chr, color, kind});
+            if (one) one_tex.insert(m);
+          }
           continue;
         }
         if (!getTexture(m, STR("BaseMap"))) continue;  // Some have no color texture, so there's nothing to edit
@@ -9396,7 +10595,7 @@ namespace {
         for (const Target& old : g_targets)
           for (size_t k = 0; k < old.mids.size(); k++)
             if (old.mids[k] == x.m) tex = old.orig[k].first;
-        if (tex && used.count(tex))
+        if (tex && used.count(tex) && !one_tex.count(x.m))
           for (Target& t : found) {
             if (t.pawn != x.owner || t.chr != x.chr || t.color != x.color) continue;
             if (std::find(t.mids.begin(), t.mids.end(), x.m) != t.mids.end()) break;
@@ -9421,6 +10620,8 @@ namespace {
       if (!own.empty()) {
         for (const Seen& x : own) {
           const std::string key = extraKey(narrow(x.mic->GetFullName())), nm = narrow(x.mic->GetName());
+          if (const std::string pk = packageOf(x.mic), leaf = pk.substr(pk.rfind('/') == std::string::npos ? 0 : pk.rfind('/') + 1); !key.empty() && !leaf.empty())
+            g_extra_pkg[x.chr + "/" + x.kind] = std::wstring(leaf.begin(), leaf.end());
           if (key.empty() || !g_extra_mi.emplace(key, x.kind).second) continue;
           g_extra_read[x.chr + "/" + x.kind] = std::wstring(nm.begin(), nm.end());
           std::error_code ec;
@@ -9432,6 +10633,7 @@ namespace {
         for (Target& t : groupParts(own)) found.push_back(std::move(t));
       }
     }
+    addFxParts(found);
     std::set<UObject*> on_meshes;  // (every color material on a fighter's mesh, part or not)
     for (const Seen& x : seen) on_meshes.insert(x.m);
     // Other materials on the same meshes drawn from the same color texture (Sol's Dragon Install skin
@@ -9474,11 +10676,13 @@ namespace {
       int added = 0;
       for (Target& t : found) t.own_mids = t.mids.size();  // (what follows are the pool's copies)
       for (Target& t : found) {
+        if (t.fx_only) continue;
         std::map<std::string, int> by;  // (what the copies are of, for the log)
         for (UObject* m : poolCopies(t, pool, on_meshes, [&](UObject* x) {
                return std::any_of(found.begin(), found.end(), [&](const Target& o) { return std::find(o.mids.begin(), o.mids.end(), x) != o.mids.end(); });
              })) {
           t.mids.push_back(m);
+          t.copies.insert(m);
           by[narrow(parentOf(m)->GetName())]++;
           added++;
         }
@@ -9495,7 +10699,7 @@ namespace {
     // A model kept hidden is decided when first found (a preview of ours shows it later, and the body or weapon
     // may just be hidden for a moment).
     for (Target& t : found) {
-      t.kept_hidden = t.kind != "MAIN" && unequipped(t.kind) != "WEP" && std::none_of(t.comps.begin(), t.comps.end(), isVisible);
+      t.kept_hidden = !t.fx_only && t.kind != "MAIN" && unequipped(t.kind) != "WEP" && std::none_of(t.comps.begin(), t.comps.end(), isVisible);
       for (const Target& old : g_targets)
         if (keyOf(old) == keyOf(t) && old.pawn == t.pawn) t.kept_hidden = old.kept_hidden;
     }
@@ -9520,6 +10724,23 @@ namespace {
         if (outlineOnly(mid)) o = {nullptr, gameSss(mid)};  // An outline has no color texture. Its shadow one comes from its instance
         t.orig.push_back(o);
       }
+    for (Target& t : found) {
+      if (t.orig.empty() || (!t.orig.front().first && !t.orig.front().second)) continue;
+      for (UObject* c : fighterParts()) {
+        if (!c || c->GetOuterPrivate() != t.pawn) continue;
+        for (int i = 0, n = (std::min)(numMaterials(c), 64); i < n; i++) {
+          UObject* m = material(c, i);
+          if (!m || !isDynamic(m) || std::find(t.alias_mids.begin(), t.alias_mids.end(), m) != t.alias_mids.end()) continue;
+          if (std::any_of(found.begin(), found.end(), [&](const Target& o) { return std::find(o.mids.begin(), o.mids.end(), m) != o.mids.end(); })) continue;
+          if (!hasAlias(m, t.orig.front().first, t.orig.front().second)) continue;
+          t.alias_mids.push_back(m);
+          t.alias_items.push_back(reinterpret_cast<const uint8_t*>(m->GetObjectItem()));
+          static std::set<std::string> said;
+          if (said.insert(keyOf(t) + narrow(m->GetName())).second)
+            COMBO_LOG("color editor: " + keyOf(t) + ": " + narrow(m->GetName()) + " on " + narrow(c->GetName()) + " reads its texture under another name, so it follows the edits");
+        }
+      }
+    }
     for (Target& t : found) {
       std::string pn, pk;
       UObject* pmic = t.mids.empty() ? nullptr : colorSource(t.mids.front(), pn, pk);
@@ -9605,7 +10826,7 @@ namespace {
     // The one edited before, else the player's character's body.
     static const char* kCodes[] = {"SOL", "KYK", "MAY", "AXL", "CHP", "POT", "FAU", "MLL", "ZAT", "RAM", "LEO", "NAG", "GIO", "ANJ", "INO", "GLD",
                                    "JKO", "COS", "BKN", "TST", "BGT", "SIN", "BED", "ASK", "JHN", "ELP", "ABA", "SLY", "DZY", "VEN", "UNI", "LUC",
-                                   "USG", "ABS"};  // (Jam's and Robo-Ky's models are under USG and ABS)
+                                   "USG", "ABS", "KAO"};  // (Jam's and Robo-Ky's models are under USG and ABS)
     const int me = combo_trials::playerChara();
     int mine = -1, same = -1;
     for (int i = 0; i < static_cast<int>(g_targets.size()); i++) {
@@ -9738,7 +10959,7 @@ namespace {
     const int bits = bitsFor(groups);
     g_scan_tex.assign(static_cast<size_t>(bits + 3), Shown{});
     for (size_t f = 0; f < g_scan_tex.size(); f++)
-      if (!makeScanFrame(t.mids.front(), group, static_cast<int>(f), g_scan_tex[f], cap, bits)) {
+      if (!makeScanFrame(ctxOf(t), group, static_cast<int>(f), g_scan_tex[f], cap, bits)) {
         for (Shown& s : g_scan_tex) unroot(s);
         g_scan_tex.clear();
         return false;
@@ -9862,6 +11083,11 @@ namespace {
     auto** m = c ? c->GetValuePtrByPropertyNameInChain<UObject*>(STR("SkeletalMesh")) : nullptr;
     return m ? *m : nullptr;
   }
+  bool sameSkeleton(UObject* a, UObject* b) {
+    auto** sa = a ? a->GetValuePtrByPropertyNameInChain<UObject*>(STR("Skeleton")) : nullptr;
+    auto** sb = b ? b->GetValuePtrByPropertyNameInChain<UObject*>(STR("Skeleton")) : nullptr;
+    return !sa || !sb || !*sa || !*sb || *sa == *sb;
+  }
   void setVisible(UObject* c, bool on) {
     static UFunction* f = fn(STR("/Script/Engine.SceneComponent:SetVisibility"));
     if (!f) return;
@@ -9956,6 +11182,34 @@ namespace {
               COMBO_LOG("drawn:   emitter " + std::to_string(i) + " " + narrow(m->GetClassPrivate() ? m->GetClassPrivate()->GetName() : StringType()) + " " +
                         narrow(m->GetName()) + paramsOf(m));
         if (++n >= 60) return;  // The rest on the next update
+      }
+    }
+  }
+  void meshDiag() {
+    if (!fxDiagOn()) return;
+    static std::map<std::string, int> said;
+    static int pass = 0;
+    if (++pass % 180 == 1) {
+      std::vector<UObject*> pool;
+      allOf(STR("REDMaterialInstanceDynamic"), pool);
+      for (UObject* m : pool) {
+        UObject* p = m ? parentOf(m) : nullptr;
+        if (!p) continue;
+        const std::string pn = narrow(p->GetName());
+        if (pn.find("EDY") == std::string::npos) continue;
+        const int seen = ++said["pool/" + narrow(m->GetName())];
+        if (seen == 1 || seen == 6) COMBO_LOG("mesh diag: pool " + narrow(m->GetName()) + (seen == 1 ? " first" : " later") + paramsOf(m));
+      }
+    }
+    for (UObject* c : fighterParts()) {
+      if (!c || !meshOf(c) || !isVisible(c)) continue;
+      const std::string mesh = narrow(meshOf(c)->GetName());
+      for (int i = 0, n = (std::min)(numMaterials(c), 16); i < n; i++) {
+        UObject* m = material(c, i);
+        if (!m) continue;
+        const int seen = ++said[mesh + "/" + std::to_string(i) + "/" + narrow(m->GetName())];
+        if (seen == 1 || seen == 120)
+          COMBO_LOG("mesh diag: " + mesh + " slot " + std::to_string(i) + (seen == 1 ? " first" : " later") + (drawnLately(c) ? " drawn" : " not drawn") + paramsOf(m));
       }
     }
   }
@@ -10133,9 +11387,8 @@ namespace {
     }
   }
   void probeEnd(const std::string& status);
+  std::string g_preview_refused;
   void startPreview(const Target& t) {
-    if (g_probe.on) { COMBO_LOG("color editor: what draws this: a hidden part was shown in place during it, every slot put back"); probeEnd("What draws this was stopped: a hidden part is shown in place."); }
-    g_probe_wanted = false;
     g_preview = Preview{};
     g_preview.pawn = t.pawn;
     std::vector<UObject*> shown;  // The normal model's meshes on screen that the move hides, once that's known
@@ -10184,9 +11437,9 @@ namespace {
         UObject* pick = nullptr;  // Same part by name ("body"), else a variant ("head_low"), but not Ky's "body_cloth" if "body" is there
         const auto free = [&](UObject* c) { return !std::any_of(g_preview.dressed.begin(), g_preview.dressed.end(), [&](const Dressed& d) { return d.comp == c; }); };
         for (UObject* c : shown)
-          if (!pick && meshPart(meshOf(c)) == part && free(c)) pick = c;
+          if (!pick && meshPart(meshOf(c)) == part && free(c) && sameSkeleton(meshOf(c), meshOf(h))) pick = c;
         for (UObject* c : shown)
-          if (!pick && samePart(meshPart(meshOf(c)), part) && free(c)) pick = c;
+          if (!pick && samePart(meshPart(meshOf(c)), part) && free(c) && sameSkeleton(meshOf(c), meshOf(h))) pick = c;
         if (part.empty() || !pick) {
           unmatched++;
           std::string names;  // What's on screen to pair it with
@@ -10198,12 +11451,9 @@ namespace {
         d.comp = pick;
         d.mesh = meshOf(pick);
         for (int i = 0, n = numMaterials(pick); i < n; i++) d.mats.push_back(material(pick, i));
-        hold(d.mesh);
-        for (UObject* m : d.mats) hold(m);
         d.hidden = h;
         g_preview.dressed.push_back(d);
-        dress(d);
-        COMBO_LOG("color editor: " + narrow(d.mesh->GetName()) + " wears " + narrow(meshOf(h)->GetName()));
+        COMBO_LOG("color editor: " + narrow(d.mesh->GetName()) + " can wear " + narrow(meshOf(h)->GetName()));
         for (int i = 0, n = numMaterials(h); i < n; i++) {  // What each slot of the hidden model is
           UObject* m = material(h, i);
           std::string src, kind;
@@ -10214,6 +11464,28 @@ namespace {
                     (getTexture(m, STR("BaseMap")) ? " BaseMap " + narrow(getTexture(m, STR("BaseMap"))->GetName()) : std::string()));
         }
       }
+    }
+    if (!g_preview.dressed.empty() && !t.comps.empty() &&
+        std::none_of(g_preview.dressed.begin(), g_preview.dressed.end(), [&](const Dressed& d) { return std::find(t.comps.begin(), t.comps.end(), d.hidden) != t.comps.end(); })) {
+      COMBO_LOG("color editor: preview, none of " + keyOf(t) + "'s own meshes fit the model on screen, so nothing is swapped: it shows on its own meshes when the game shows them");
+      g_preview = Preview{};
+      g_preview_refused = keyOf(t);
+      return;
+    }
+    {
+      bool shows = !g_preview.dressed.empty() || (hides && !shown.empty());
+      if (!shows && unmatched)
+        for (const Target& o : g_targets)
+          if (o.pawn == t.pawn && o.kept_hidden)
+            for (UObject* h : o.comps) shows |= !isVisible(h) && hiddenInGame(h) == 1;
+      if (g_probe.on && shows) { COMBO_LOG("color editor: what draws this: a hidden part was shown in place during it, every slot put back"); probeEnd("What draws this was stopped: a hidden part is shown in place."); }
+      if (shows) g_probe_wanted = false;
+    }
+    for (const Dressed& d : g_preview.dressed) {
+      hold(d.mesh);
+      for (UObject* m : d.mats) hold(m);
+      dress(d);
+      COMBO_LOG("color editor: " + narrow(d.mesh->GetName()) + " wears " + narrow(meshOf(d.hidden)->GetName()));
     }
     bool in_place = false;
     if (unmatched && g_preview.dressed.empty()) {
@@ -10455,6 +11727,7 @@ namespace {
   std::filesystem::path g_drawn_job_slots;
   std::filesystem::path g_drawn_job_variety;  // The part's variety_<KIND>.txt
   std::string g_drawn_job_only;               // The hidden model's part name, or "" for none
+  int g_drawn_job_serial = 0;
   const std::vector<uint32_t>* drawnOf(const Target& t) {  // Null unless known for the map in use
     auto mp = g_maps.find(mapKey(t));
     auto dr = g_drawn.find(mapKey(t));
@@ -10492,6 +11765,7 @@ namespace {
     if (g_drawn_job.valid()) {
       if (g_drawn_job.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
       Drawn d = g_drawn_job.get();
+      if (g_drawn_job_serial != g_mesh_files_serial) { g_drawn_tried.erase(g_drawn_job_key); g_drawn_seen.erase(g_drawn_job_key); return; }
       if (!d.slots.empty()) {  // The learned slot names are kept, so props seen once count from then on
         std::error_code ec;
         std::filesystem::create_directories(g_drawn_job_slots.parent_path(), ec);
@@ -10527,7 +11801,7 @@ namespace {
     auto& counted = g_drawn_seen[key];
     const bool fresh = std::any_of(seen_keys.begin(), seen_keys.end(), [&](const std::string& s) { return !counted.count(s); });
     std::error_code ec;
-    const std::filesystem::path file = g_dir / "cache" / t.chr / "uv.bin";
+    const std::filesystem::path file = meshFile(t.chr, kMeshUv);
     const bool have_file = std::filesystem::exists(file, ec);  // Looked for again after a while (it may be added later)
     auto had = g_drawn.find(key);
     const bool have = had != g_drawn.end() && had->second.map == mp->second.get();  // This map's parents, and maybe its counts
@@ -10560,7 +11834,7 @@ namespace {
     std::vector<std::string> hidden = hiddenPrefixes(t, &g_drawn_job_only);
     std::set<std::string> pairs;
     {
-      std::ifstream f(g_dir / "atlas" / (t.chr + "_slots.txt"));
+      std::ifstream f(meshFile(t.chr, kMeshSlots));
       std::string line;
       while (std::getline(f, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -10569,6 +11843,7 @@ namespace {
         pairs.insert(line.substr(a + 1, b - a - 1) + "#" + line.substr(b + 1));
       }
     }
+    g_drawn_job_serial = g_mesh_files_serial;
     g_drawn_job = std::async(std::launch::async, countDrawn, file, std::move(slots), std::move(seen), mp->second, std::move(pngs), g_drawn_job_variety, std::move(hidden),
                              std::move(pairs));
   }
@@ -10720,6 +11995,144 @@ namespace {
     return out;
   }
 
+  std::map<std::string, std::string> g_pak_of;
+  int g_pak_of_count = -1;
+  std::string pakOf(const std::string& pkg) {
+    const int n = pak_mount::pakCount();
+    if (n != g_pak_of_count) { g_pak_of.clear(); g_pak_of_count = n; }
+    if (auto it = g_pak_of.find(pkg); it != g_pak_of.end()) return it->second;
+    std::string out;
+    std::string path;
+    bool mod = false;
+    if (pkg.rfind("/Game/", 0) != 0) out = "not one of the game's files";
+    else if (!pak_mount::winningPak(gameFile(pkg, ".uasset"), path, mod)) out = "which pak holds it isn't known";
+    else {
+      std::string low = path;
+      for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      const std::string file = path.substr(path.rfind('/') == std::string::npos ? 0 : path.rfind('/') + 1);
+      if (low.find("/~mods/") != std::string::npos) out = "~mods pak " + file;
+      else if (low.find("strivelabs") != std::string::npos) out = "StriveLabs bake " + file;
+      else if (mod) out = path;
+      else if (low.find("pakchunk") == std::string::npos) out = "pak " + file + " (in the game's Paks folder, not one of the game's own)";
+      else out = "the game's pak " + file;
+    }
+    g_pak_of[pkg] = out;
+    COMBO_LOG("color editor: " + pkg + " is read from " + out);
+    return out;
+  }
+  std::string fileLine(const std::string& pkg, const std::string& what) {
+    return pkg + (what.empty() ? std::string() : "  (" + what + ")") + "\n    read from: " + pakOf(pkg);
+  }
+  std::string scopeNote(const std::string& pkg, const std::string& slot_dir, const std::string& equip_dir = std::string()) {
+    if (inFolder(pkg, slot_dir) || inFolder(pkg, equip_dir)) return {};
+    const std::string scope = shareScope(pkg);
+    return scope == "Shared" ? "    shared by every character: a bake changes it for all of them" : "    shared by every color of " + scope + ": a bake changes it for all of them";
+  }
+  std::map<std::string, std::string> g_effect_file;
+  std::string effectFileCached(const std::string& chr, const std::string& effect) {
+    const std::string key = chr + "|" + effect;
+    if (auto it = g_effect_file.find(key); it != g_effect_file.end()) return it->second;
+    static std::map<std::string, Clock::time_point> missed;
+    if (auto ms = missed.find(key); ms != missed.end() && Clock::now() - ms->second < std::chrono::seconds(5)) return {};
+    std::string pkg = effectPackage(chr, effect);
+    if (pkg.empty()) missed[key] = Clock::now();
+    else g_effect_file[key] = pkg;
+    return pkg;
+  }
+  std::map<std::string, std::string> g_part_files;
+  std::string partFiles(const Target& t) {
+    if (t.mids.empty()) return {};
+    std::string n, k;
+    UObject* mic = colorSource(t.mids.front(), n, k);
+    if (!mic) return "Changes: its color material wasn't found";
+    std::string tex[2];
+    for (int m = 0; m < 2; m++) tex[m] = packageOf(micTexture(mic, lookParam(t, m)));
+    const std::string key = keyOf(t) + "|" + packageOf(mic) + "|" + tex[0] + "|" + tex[1] + "|" + std::to_string(pak_mount::pakCount()) + "|" + std::to_string(g_targets.size());
+    if (auto it = g_part_files.find(key); it != g_part_files.end()) return it->second;
+    const bool equip = !equipOf(t.kind).empty() && !t.look_p;
+    const std::string echr = equip ? codeOf(t.chr) + "_E" + equipOf(t.kind) : t.chr;
+    const std::string dir = narrow(materialDir(echr, equip ? "Color01" : t.color));
+    std::map<std::string, std::string> copies;
+    bool copies_read = false;
+    std::string out = "Changes the pixels of:";
+    for (int m = 0; m < 2; m++) {
+      std::string p = tex[m];
+      if (p.empty()) continue;
+      if (p.find("/SL_baked/") != std::string::npos) {
+        if (!copies_read) { copies = bakedCopies(echr, equip ? "Color01" : t.color); copies_read = true; }
+        auto c = copies.find(p);
+        if (c == copies.end()) { out += "\n" + p + "\n    a baked copy StriveLabs has no record of"; continue; }
+        p = c->second;
+      }
+      out += "\n" + fileLine(p, m ? "shadow texture" : "lit texture");
+      bool before = true;
+      for (const Target& o : g_targets) {
+        if (o.chr != t.chr || o.color != t.color || o.look_p) continue;
+        if (o.kind == t.kind) { before = false; continue; }
+        if (o.mids.empty()) continue;
+        std::string on, ok;
+        UObject* omic = colorSource(o.mids.front(), on, ok);
+        if (!omic) continue;
+        if (packageOf(micTexture(omic, "BaseMap")) == tex[m] || packageOf(micTexture(omic, "SssMap")) == tex[m]) {
+          const std::string other = partLabel(o.chr, o.kind);
+          out += "\n    also " + other + "'s texture: with both edited, a bake takes " + (before ? other + "'s colors and drops this part's" : "this part's colors and drops " + other + "'s");
+          break;
+        }
+      }
+      out += "\n    a bake writes a copy at " + copyPath(dir, p) + "; the game's file stays as it is";
+    }
+    out += "\nColor material: " + packageOf(mic);
+    g_part_files[key] = out;
+    return out;
+  }
+  std::string vecFiles(const VecGroup& g, const std::string& slot_dir, const std::string& equip_dir) {
+    std::set<std::string> seen;
+    std::string out;
+    for (size_t i = 0; i < g.mids.size(); i++) {
+      UObject* m = g.mids[i];
+      UObject* src = isDynamic(m) ? parentOf(m) : m;
+      std::string pkg = packageOf(src), what = g.paramOf(i);
+      if (g.label == kDecalLabel) {
+        auto d = g_decal_of.find(m);
+        const std::string worn = d == g_decal_of.end() || !d->second.first ? std::string() : packageOf(d->second.first);
+        static std::map<std::string, std::string> game_tex;
+        std::string tex = worn;
+        if (!worn.empty()) {
+          if (auto gt = game_tex.find(worn); gt != game_tex.end()) tex = gt->second;
+          else if (!(tex = gameTexture(worn)).empty()) game_tex[worn] = tex;
+        }
+        if (!worn.empty() && tex.empty()) {
+          out += (out.empty() ? "" : "\n") + worn + "\n    a baked copy StriveLabs has no record of";
+          continue;
+        }
+        if (!seen.insert(tex + "|" + pkg).second) continue;
+        out += (out.empty() ? "" : "\n");
+        if (tex.empty()) out += "decal of " + pkg + "\n    its decal texture isn't known yet (show the part once)";
+        else out += fileLine(tex, "decal texture, a bake writes a tinted copy") + "\n    tint set in " + pkg + " or the parent material that sets it";
+        continue;
+      }
+      if (isPicture(what)) {
+        auto s = g_pic_live.find({m, what.substr(1)});
+        if (s != g_pic_live.end() && !s->second.mic_pkg.empty()) pkg = s->second.mic_pkg;
+        what = "picture " + what.substr(1);
+      }
+      if (pkg.empty()) continue;
+      if (!seen.insert(pkg + "|" + what).second) continue;
+      out += (out.empty() ? "" : "\n") + fileLine(pkg, what);
+      if (what.rfind("picture ", 0) == 0) out += "\n    a picture from a PNG is baked as a texture copy under " + slot_dir + "/SL_baked/";
+      if (const std::string note = scopeNote(pkg, slot_dir, equip_dir); !note.empty()) out += "\n" + note;
+    }
+    return out.empty() ? std::string() : "Changes:\n" + out;
+  }
+  std::string objectFile(const std::string& object_path, const std::string& what, const std::string& slot_dir) {
+    const size_t dot = object_path.rfind('.'), slash = object_path.rfind('/');
+    const std::string pkg = dot != std::string::npos && slash != std::string::npos && dot > slash ? object_path.substr(0, dot) : object_path;
+    if (pkg.empty()) return "Changes: which file it is isn't known until the effect has played once";
+    std::string out = "Changes:\n" + fileLine(pkg, what);
+    if (const std::string note = scopeNote(pkg, slot_dir); !note.empty()) out += "\n" + note;
+    return out;
+  }
+
   void publish() {
     View v;
     v.open = g_open;
@@ -10742,7 +12155,10 @@ namespace {
     }
     if (Target* t = target()) {
       v.title = t->chr + "  " + slotLabel(t->color);
-      v.pick_file = pickFile(t->chr);
+      v.pick_file = meshFile(t->chr, kMeshPick);
+      v.part_files = partFiles(*t);
+      const std::string slot_dir = narrow(materialDir(t->chr, t->color));
+      const std::string equip_dir = equipOf(t->kind).empty() ? std::string() : narrow(materialDir(codeOf(t->chr) + "_E" + equipOf(t->kind), "Color01"));
       for (int i : partsOf(*t)) {
         if (i == g_target) v.part = static_cast<int>(v.parts.size());
         v.parts.push_back(g_targets[static_cast<size_t>(i)].kind);
@@ -10773,8 +12189,7 @@ namespace {
         const std::vector<std::string> hidden_pre = places && !t->kept_hidden ? hiddenPrefixes(*t, &hidden_part) : std::vector<std::string>{};
         auto hiddens = [&](const std::string& mesh) { return std::any_of(hidden_pre.begin(), hidden_pre.end(), [&](const std::string& pre) { return mesh.rfind(pre, 0) == 0; }); };
         // The meshes seen drawn this session, by character and part. Not the hidden model's (its preview and its move put
-        // its mesh on these components), and not during a preview. ponytail: the close-up head is learned too if a super
-        // plays with the editor open, and then its regions lose the tag until the game restarts
+        // its mesh on these components), and not during a preview.
         static std::map<std::string, std::set<std::string>> seen_drawn;
         std::set<std::string>& drawn_now = seen_drawn[t->chr + "/" + t->kind];
         if (places && !g_preview.pawn)
@@ -10885,6 +12300,7 @@ namespace {
           cc.label = c.label;
           std::memcpy(cc.rgb, c.rgb, sizeof(cc.rgb));
           cc.edited = c.edited;
+          cc.files = objectFile(c.path, "emitter " + std::to_string(c.index / 100 + 1) + ", module " + std::to_string(c.index % 100 + 1), std::string());
           v.captured.push_back(cc);
         }
         for (const MatColor& m : g_matc) {
@@ -10893,6 +12309,7 @@ namespace {
           cc.label = m.label;
           std::memcpy(cc.rgb, m.rgb, sizeof(cc.rgb));
           cc.edited = m.edited;
+          cc.files = objectFile(m.path, "parameter " + m.param, slot_dir);
           v.captured_mats.push_back(cc);
         }
         v.captured_named = g_cap_named;
@@ -10903,6 +12320,7 @@ namespace {
             e.uses = f.uses;
             std::memcpy(e.rgb, f.rgb, sizeof(e.rgb));
             e.edited = f.edited;
+            e.files = "Changes:\n" + fileLine(slot_dir + "/PTCColorAndMaterial", "palette color " + f.label);
             {  // The effects that take it by name, while they're loaded
               std::set<std::string> by;
               for (const FxCopy& c : f.copies) if (!c.effect.empty() && c.k.alive()) by.insert(c.effect);
@@ -10919,6 +12337,7 @@ namespace {
                 const float* rgb = fxRgbFor(f, n);
                 std::memcpy(u.rgb, rgb ? rgb : f.rgb, sizeof(u.rgb));
                 u.edited = f.per.count(n) > 0;
+                u.files = objectFile(effectFileCached(t->chr, n), "its own copy of " + f.label, std::string());
                 e.per.push_back(u);
               }
               std::stable_sort(e.per.begin(), e.per.end(), [](const EffectUse& a, const EffectUse& b) { return !a.says.empty() && b.says.empty(); });
@@ -10935,6 +12354,7 @@ namespace {
               for (int c = 0; c < 3; c++) mc.rgba[c] /= om;
             }
             mc.edited = g.edited;
+            mc.files = vecFiles(g, slot_dir, equip_dir);
             mc.number = isNumber(g.param);
             if (const float* og = g.mids.empty() ? nullptr : vecOrig(g.mids.front(), g.param)) mc.base = og[0];
             if (isPicture(g.param)) {
@@ -11015,14 +12435,16 @@ std::string lookName(const std::string& chr) { return chr == "GIO" ? "Powered up
 std::string lookWhen(const std::string& chr) {
   static const std::pair<const char*, const char*> kWhen[] = {
       {"GIO", "a change that follows her tension, and her match win"},
-      {"BKN", "a super's cut-in, and the start of a round"},
-      {"ABA", "her color-change states, and one of her knockdowns"}};
+      {"BKN", "the moment Faust's cinematic super hits her"},
+      {"ABA", "scripted scenes only, never during a fight and not Jealous Rage"}};
   for (const auto& [c, w] : kWhen) if (chr == c) return w;
   return {};
 }
 std::string partLabel(const std::string& chr, const std::string& kind) {
+  if (const std::string& n = partUse(chr, kind).first; !n.empty()) return n;
   return chr == "GIO" && kind == "WEP" ? std::string("Rei") : chr == "SOL" && kind == "WEP_E01" ? std::string("Iron Slab") : partName(kind);
 }
+std::string partWhen(const std::string& chr, const std::string& kind) { return partUse(chr, kind).second; }
 std::string partName(const std::string& k) {
   if (const std::string e = equipOf(k); !e.empty()) return partName(unequipped(k)) + " skin " + std::to_string(std::atoi(e.c_str()));
   if (k == "MAIN") return "Body";
@@ -11388,6 +12810,7 @@ void battleGone() {
   g_hold.clear();
   g_smeared.clear();  // The effect pool goes with the fight, so these are let go without being touched
   g_matdressed.clear();
+  g_direct.clear();
   g_hid.clear();
   g_hidden.clear();
   g_on_screen.clear();
@@ -11397,12 +12820,13 @@ void battleGone() {
   g_smear_live.clear();
   g_named.clear();
   g_tpl_mats.clear();
+  g_tpl_direct.clear();
 }
 // ---- recolor sharing ----
 namespace {
   const char* const kShareCodes[] = {"SOL", "KYK", "MAY", "AXL", "CHP", "POT", "FAU", "MLL", "ZAT", "RAM", "LEO", "NAG", "GIO", "ANJ", "INO", "GLD",
                                      "JKO", "COS", "BKN", "TST", "BGT", "SIN", "BED", "ASK", "JHN", "ELP", "ABA", "SLY", "DZY", "VEN", "UNI", "LUC",
-                                     "USG", "ABS"};  // The game's character numbers. Jam's and Robo-Ky's models are under USG and ABS
+                                     "USG", "ABS", "KAO"};  // The game's character numbers. Jam's and Robo-Ky's models are under USG and ABS
   std::string codeOfChara(int c) { return c >= 0 && c < static_cast<int>(std::size(kShareCodes)) ? kShareCodes[c] : std::string(); }
   bool plainName(const std::string& v, size_t lo, size_t hi) {
     if (v.size() < lo || v.size() > hi) return false;
@@ -12612,7 +14036,7 @@ namespace {
     auto it = g_atlas.find(chr);
     if (it != g_atlas.end()) return it->second;
     std::map<std::string, AtlasMesh>& out = g_atlas[chr];
-    const std::vector<uint8_t> b = readBytes(g_dir / "atlas" / (chr + ".bin"));
+    const std::vector<uint8_t> b = readBytes(meshFile(chr, kMeshAtlas));
     if (b.empty()) return out;
     size_t o = 0;
     auto take = [&](void* d, size_t n) { if (n > b.size() - o) return false; std::memcpy(d, b.data() + o, n); o += n; return true; };
@@ -12691,11 +14115,10 @@ namespace {
                                 !(outlineOnly(material(c, i)) && !colorSource(material(c, i), n0, k0)))
           out.push_back({c, mesh, i});
     }
-    static std::map<std::string, std::set<std::string>> tables;
-    auto tb = tables.find(t.chr);
-    if (tb == tables.end()) {
-      tb = tables.emplace(t.chr, std::set<std::string>()).first;
-      std::ifstream f(g_dir / "atlas" / (t.chr + "_slots.txt"));
+    auto tb = g_slot_tables.find(t.chr);
+    if (tb == g_slot_tables.end()) {
+      tb = g_slot_tables.emplace(t.chr, std::set<std::string>()).first;
+      std::ifstream f(meshFile(t.chr, kMeshSlots));
       std::string line;
       while (std::getline(f, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -12736,8 +14159,16 @@ namespace {
     f.replace_extension(".remapped");
     return f;
   }
+  bool wearsModdedMesh(const Target& t);
   bool byHand(const Target& t) {
     const std::string key = mapKey(t);
+    if (wearsModdedMesh(t)) {
+      static std::set<std::string> told;
+      std::error_code ec;
+      if (told.insert(key).second && std::filesystem::exists(byHandFile(key, t.chr, kindOf(t)), ec))
+        COMBO_LOG("color editor: " + key + " wears a modded mesh, so the atlas made from it is used, not its Remap mapping (kept)");
+      return false;
+    }
     auto it = g_by_hand.find(key);
     if (it == g_by_hand.end()) {
       std::error_code ec;
@@ -13134,7 +14565,7 @@ bool atlasCovers(const Target& t) { return coveredBy(t, wearing(t), nullptr); }
     auto it = g_pick_data.find(t.chr);
     if (it == g_pick_data.end()) {
       it = g_pick_data.emplace(t.chr, std::map<std::string, PickMesh>()).first;
-      const std::vector<uint8_t> b = readBytes(g_dir / "atlas" / (t.chr + "_pick.bin"));
+      const std::vector<uint8_t> b = readBytes(meshFile(t.chr, kMeshPick));
       if (!b.empty() && !readPick(b, it->second)) it->second.clear();
       COMBO_LOG("color editor: pick data for " + t.chr + ": " + (b.empty() ? std::string("no file") : std::to_string(it->second.size()) + " meshes"));
     }
@@ -13872,7 +15303,7 @@ static void afterBattleUpdateBody(bool camera_only) {
       probeEnd(g_open ? std::string("Couldn't look there.") : std::string());
     }
     if (g_preview.pawn && asw_engine::get() == g_fight && !g_probe.on) keepPreview();
-    if (!g_targets.empty() && asw_engine::get() == g_fight) { dressSmears(); if (!g_scan_on) effCopiesSync(); }
+    if (!g_targets.empty() && asw_engine::get() == g_fight) { dressSmears(); if (!g_scan_on) { effCopiesSync(); fxPartsSync(); } }
   }
   if (g_cam_solo && open) { g_cam_solo = false; g_cam_solo_pub = false; }
   if (g_cam_solo && !open && asw_engine::get() != g_solo_fight) soloCameraOff();
@@ -14330,6 +15761,357 @@ namespace {
     if (!left) std::filesystem::remove(from, ec);  // (only removes it if it's empty; a skipped non-ASCII name keeps it)
     return left;
   }
+
+  // ---- Mesh mods. The four files above are made from the game's own meshes. When a fighter wears a mesh from a mod
+  // pak, the files are made again from the mod's mesh (only its entries change) into cache/<CHR>/mods/<hash>/, and read
+  // from there. The parts a modded mesh's slots wear come from the materials the game put on them, so a mod's own
+  // slot names work; the shipped table's names only fill in a slot whose material wears no part.
+  struct MeshModSlot { int index = 0; std::string material; std::vector<std::string> kinds; };
+  struct MeshModPkg {
+    std::string pkg, file, pak, skin;
+    std::vector<uint8_t> ua, ue;
+    std::vector<MeshModSlot> slots;
+  };
+  struct MeshModBuilt {
+    std::filesystem::path uv, atlas, pick, slots;
+    std::set<std::string> decoded;
+    std::vector<std::string> log;
+    long long ms = 0;
+    bool reused = false;
+  };
+  struct MeshModState {
+    std::map<std::string, bool> modded;
+    std::map<std::string, std::shared_ptr<MeshModPkg>> pkgs;
+    std::set<std::string> decoded;
+    std::string sig, job_sig;
+    std::future<MeshModBuilt> job;
+    std::filesystem::path uv, atlas, pick, slots;
+    Clock::time_point checked;
+    size_t told = 0;
+  };
+  std::map<std::string, MeshModState> g_mesh_mods;
+
+  std::filesystem::path meshFile(const std::string& chr, MeshFile which) {
+    auto it = g_mesh_mods.find(chr);
+    if (it != g_mesh_mods.end()) {
+      const MeshModState& s = it->second;
+      const std::filesystem::path& p = which == kMeshUv ? s.uv : which == kMeshAtlas ? s.atlas : which == kMeshPick ? s.pick : s.slots;
+      if (!p.empty()) return p;
+    }
+    switch (which) {
+      case kMeshUv: return g_dir / "cache" / chr / "uv.bin";
+      case kMeshAtlas: return g_dir / "atlas" / (chr + ".bin");
+      case kMeshPick: return pickFile(chr);
+      default: return g_dir / "atlas" / (chr + "_slots.txt");
+    }
+  }
+  bool wearsModdedMesh(const Target& t) {
+    auto it = g_mesh_mods.find(t.chr);
+    if (it == g_mesh_mods.end() || it->second.atlas.empty() || it->second.decoded.empty()) return false;
+    for (UObject* c : liveComps(t))
+      if (UObject* m = meshOf(shownComp(c)); m && it->second.decoded.count(packageOf(m))) return true;
+    return false;
+  }
+  uint64_t fnv(uint64_t h, const void* d, size_t n) {
+    const uint8_t* p = static_cast<const uint8_t*>(d);
+    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+  }
+  uint64_t fnv(uint64_t h, const std::string& s) { const uint64_t n = s.size(); h = fnv(h, &n, 8); return fnv(h, s.data(), s.size()); }
+  std::string hex16(uint64_t h) { char b[17]; std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(h)); return b; }
+  bool writeWhole(const std::filesystem::path& f, const std::string& data) {
+    std::error_code ec;
+    std::filesystem::create_directories(f.parent_path(), ec);
+    std::filesystem::path tmp = f;
+    tmp += ".tmp";
+    {
+      std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
+      o.write(data.data(), static_cast<std::streamsize>(data.size()));
+      o.flush();
+      o.close();
+      if (o.fail()) { std::filesystem::remove(tmp, ec); return false; }
+    }
+    std::filesystem::rename(tmp, f, ec);
+    return !ec;
+  }
+  std::string fileText(const std::filesystem::path& f) {
+    const std::vector<uint8_t> b = readBytes(f);
+    return std::string(b.begin(), b.end());
+  }
+  MeshModBuilt buildMeshMod(std::string chr, std::filesystem::path dir_root, std::array<std::filesystem::path, 4> shipped, std::vector<std::shared_ptr<MeshModPkg>> pkgs) {
+    const auto t0 = Clock::now();
+    MeshModBuilt out;
+    std::array<std::string, 4> ship;
+    for (int i = 0; i < 4; i++) ship[static_cast<size_t>(i)] = fileText(shipped[static_cast<size_t>(i)]);
+    uint64_t hm = 1469598103934665603ull, hk = hm;
+    hm = fnv(hm, std::string("mesh mods 1"));
+    for (const std::string& s : ship) hm = fnv(hm, s);
+    for (const auto& p : pkgs) {
+      hm = fnv(hm, p->pkg);
+      hm = fnv(hm, p->ua.data(), p->ua.size());
+      hm = fnv(hm, p->ue.data(), p->ue.size());
+      hk = fnv(hk, p->pkg);
+      for (const MeshModSlot& s : p->slots) {
+        hk = fnv(hk, std::to_string(s.index));
+        for (const std::string& k : s.kinds) hk = fnv(hk, k);
+      }
+    }
+    const std::filesystem::path dir = dir_root / hex16(hm);
+    out.uv = dir / "uv.bin";
+    out.atlas = dir / "atlas.bin";
+    out.pick = dir / ("pick_" + hex16(hk) + ".bin");
+    out.slots = dir / ("slots_" + hex16(hk) + ".txt");
+    const std::filesystem::path decoded_file = dir / "decoded.txt";
+    std::error_code ec;
+    if (std::filesystem::exists(out.uv, ec) && std::filesystem::exists(out.atlas, ec) && std::filesystem::exists(out.pick, ec) && std::filesystem::exists(out.slots, ec) &&
+        std::filesystem::exists(decoded_file, ec)) {
+      std::istringstream in(fileText(decoded_file));
+      std::string line;
+      while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        for (const auto& p : pkgs) if (p->pkg == line) out.decoded.insert(line);
+      }
+      out.reused = true;
+      out.ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+      return out;
+    }
+    std::vector<mesh_data::Entry> ship_uv, ship_atlas, ship_pick;
+    mesh_data::entries(mesh_data::Kind::Uv, ship[0], ship_uv);
+    mesh_data::entries(mesh_data::Kind::Atlas, ship[1], ship_atlas);
+    mesh_data::entries(mesh_data::Kind::Pick, ship[2], ship_pick);
+    std::vector<std::string> ship_rows;
+    {
+      std::istringstream in(ship[3]);
+      std::string line;
+      while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty()) ship_rows.push_back(line);
+      }
+    }
+    std::vector<mesh_data::Entry> own_uv, own_atlas, own_pick;
+    std::vector<std::string> drop_uv, drop_atlas, drop_pick, drop_rows, rows;
+    for (const auto& p : pkgs) {
+      mesh_read::Mesh m;
+      std::string err;
+      if (!mesh_read::read(p->ua.data(), p->ua.size(), p->ue.data(), p->ue.size(), m, err)) {
+        out.log.push_back(p->pkg + " (" + p->pak + ") can't be read: " + err + "; the game's own files are used for it");
+        continue;
+      }
+      out.decoded.insert(p->pkg);
+      const std::string file_l = lowered(p->file), mesh_l = lowered(m.name);
+      std::string uv_name = m.name;
+      for (const auto& e : ship_uv) if (lowered(e.name) == mesh_l) uv_name = e.name;
+      if (file_l != mesh_l) {
+        if (p->skin.empty()) { drop_uv.push_back(file_l); drop_atlas.push_back(file_l); drop_rows.push_back(file_l); }
+        drop_pick.push_back(file_l + p->skin);
+      }
+      const std::string pick_name = lowered(m.name) + p->skin;
+      std::vector<std::pair<std::string, std::string>> ship_kinds;
+      for (const auto& e : ship_pick) if (e.name == pick_name) ship_kinds = mesh_data::pickSlotKinds(e.bytes);
+      std::map<std::string, std::vector<std::string>> kinds;
+      int by_material = 0, by_name = 0, none = 0;
+      for (size_t i = 0; i < m.slots.size(); i++) {
+        const std::string& sn = m.slots[i].slot;
+        const std::string& mn = m.slots[i].material;
+        auto named = [&](const std::string& x) { return x == sn || x == mn; };
+        std::vector<std::string> ks;
+        std::string from = "none";
+        for (const MeshModSlot& s : p->slots)
+          if (s.index == static_cast<int>(i))
+            for (const std::string& k : s.kinds) if (std::find(ks.begin(), ks.end(), k) == ks.end()) ks.push_back(k);
+        if (!ks.empty()) { from = "its material"; by_material++; }
+        else {
+          for (const auto& [s, k] : ship_kinds) if (named(s) && std::find(ks.begin(), ks.end(), k) == ks.end()) ks.push_back(k);
+          if (p->skin.empty())
+            for (const std::string& r : ship_rows) {
+              const size_t a = r.find('\t'), b = a == std::string::npos ? a : r.find('\t', a + 1);
+              if (b == std::string::npos || r.compare(a + 1, b - a - 1, mesh_l) != 0 || !named(r.substr(b + 1))) continue;
+              const std::string k = r.substr(0, a);
+              if (std::find(ks.begin(), ks.end(), k) == ks.end()) ks.push_back(k);
+            }
+          if (!ks.empty()) { from = "the shipped table's slot name"; by_name++; } else none++;
+        }
+        std::string mat;
+        for (const MeshModSlot& s : p->slots) if (s.index == static_cast<int>(i)) { mat = s.material; break; }
+        std::string kl;
+        for (const std::string& k : ks) kl += (kl.empty() ? "" : ", ") + k;
+        out.log.push_back(p->pkg + " slot " + std::to_string(i) + " " + sn + ": material " + (mat.empty() ? std::string("not seen") : mat) + ", part " +
+                          (kl.empty() ? std::string("none") : kl + " (from " + from + ")"));
+        auto& dst = kinds[mn];
+        for (const std::string& k : ks) if (std::find(dst.begin(), dst.end(), k) == dst.end()) dst.push_back(k);
+        if (p->skin.empty())
+          for (const std::string& k : ks) {
+            rows.push_back(k + "\t" + mesh_l + "\t" + mn);
+            if (sn != mn) rows.push_back(k + "\t" + mesh_l + "\t" + sn);
+          }
+      }
+      if (p->skin.empty()) {
+        own_uv.push_back({uv_name, mesh_data::uvMesh(m, uv_name)});
+        own_atlas.push_back({m.name, mesh_data::atlasMesh(m)});
+        drop_rows.push_back(mesh_l);
+      }
+      std::string pe, perr;
+      if (mesh_data::pickMesh(m, pick_name, [&](const std::string& sn) { auto f = kinds.find(sn); return f == kinds.end() ? std::vector<std::string>() : f->second; }, pe, perr))
+        own_pick.push_back({pick_name, pe});
+      else
+        drop_pick.push_back(pick_name);
+      if (!perr.empty()) out.log.push_back(p->pkg + ": no pick data (" + perr + ")");
+      out.log.push_back(p->pkg + " (" + p->pak + "): " + std::to_string(m.verts()) + " vertices, " + std::to_string(m.idx.size() / 3) + " triangles, " +
+                        std::to_string(m.bones.size()) + " bones, " + std::to_string(m.slots.size()) + " slots: " + std::to_string(by_material) + " by material, " +
+                        std::to_string(by_name) + " by name, " + std::to_string(none) + " with no part");
+    }
+    std::string table;
+    for (const std::string& r : ship_rows) {
+      const size_t a = r.find('\t'), b = a == std::string::npos ? a : r.find('\t', a + 1);
+      if (b != std::string::npos && std::find(drop_rows.begin(), drop_rows.end(), r.substr(a + 1, b - a - 1)) != drop_rows.end()) continue;
+      table += r + "\n";
+    }
+    for (const std::string& r : rows) table += r + "\n";
+    std::string decoded_list;
+    for (const std::string& d : out.decoded) decoded_list += d + "\n";
+    std::filesystem::remove(decoded_file, ec);
+    const bool ok = writeWhole(out.uv, mesh_data::merged(mesh_data::Kind::Uv, ship_uv, own_uv, drop_uv)) &&
+                    writeWhole(out.atlas, mesh_data::merged(mesh_data::Kind::Atlas, ship_atlas, own_atlas, drop_atlas)) &&
+                    writeWhole(out.pick, mesh_data::merged(mesh_data::Kind::Pick, ship_pick, own_pick, drop_pick)) && writeWhole(out.slots, table) &&
+                    writeWhole(decoded_file, decoded_list);
+    if (!ok) {
+      out.log.push_back("couldn't write the files in " + narrow(dir.wstring()) + "; the game's own files are used");
+      out.uv.clear(); out.atlas.clear(); out.pick.clear(); out.slots.clear();
+      out.decoded.clear();
+    }
+    out.ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+    return out;
+  }
+  MeshModBuilt buildMeshModSafe(std::string chr, std::filesystem::path dir_root, std::array<std::filesystem::path, 4> shipped, std::vector<std::shared_ptr<MeshModPkg>> pkgs) {
+    try {
+      return buildMeshMod(std::move(chr), std::move(dir_root), std::move(shipped), std::move(pkgs));
+    } catch (const std::exception& e) {
+      MeshModBuilt out;
+      out.log.push_back(std::string("the files couldn't be made (") + e.what() + "); the game's own files are used");
+      return out;
+    } catch (...) {
+      MeshModBuilt out;
+      out.log.push_back("the files couldn't be made; the game's own files are used");
+      return out;
+    }
+  }
+  void meshFilesChanged(const std::string& chr) {
+    g_mesh_files_serial++;
+    g_atlas.erase(chr);
+    g_pick_data.erase(chr);
+    g_slot_tables.erase(chr);
+    g_places.clear();
+    auto mine = [&](const std::string& key) {
+      const std::string c = key.substr(0, key.find('/'));
+      return c == chr || codeOf(c) == codeOf(chr);
+    };
+    for (auto* m : {&g_drawn_tried}) for (auto it = m->begin(); it != m->end();) it = mine(it->first) ? m->erase(it) : std::next(it);
+    for (auto it = g_drawn.begin(); it != g_drawn.end();) it = mine(it->first) ? g_drawn.erase(it) : std::next(it);
+    for (auto it = g_drawn_seen.begin(); it != g_drawn_seen.end();) it = mine(it->first) ? g_drawn_seen.erase(it) : std::next(it);
+    g_view_dirty = true;
+  }
+  void meshModsTick() {
+    std::map<std::string, std::vector<UObject*>> pawns;
+    for (const Target& o : g_targets)
+      if (o.pawn && std::find(pawns[o.chr].begin(), pawns[o.chr].end(), o.pawn) == pawns[o.chr].end()) pawns[o.chr].push_back(o.pawn);
+    if (pawns.empty()) return;
+    std::vector<UObject*> parts;
+    bool parts_read = false;
+    for (const auto& [chr, ps] : pawns) {
+      MeshModState& st = g_mesh_mods[chr];
+      if (st.job.valid()) {
+        if (st.job.wait_for(std::chrono::seconds(0)) != std::future_status::ready) continue;
+        MeshModBuilt b = st.job.get();
+        for (const std::string& l : b.log) COMBO_LOG("color editor: mesh mod: " + l);
+        st.sig = st.job_sig;
+        if (!b.uv.empty()) {
+          st.uv = b.uv; st.atlas = b.atlas; st.pick = b.pick; st.slots = b.slots;
+          st.decoded = b.decoded;
+          COMBO_LOG("color editor: mesh mod: " + chr + ": files " + (b.reused ? "reused" : "built") + " in " + std::to_string(b.ms) + " ms (" + narrow(b.uv.parent_path().wstring()) + ")");
+        }
+        meshFilesChanged(chr);
+        continue;
+      }
+      if (Clock::now() - st.checked < std::chrono::milliseconds(500)) continue;
+      st.checked = Clock::now();
+      if (!parts_read) { parts = fighterParts(); parts_read = true; }
+      std::map<std::string, std::vector<UObject*>> comps;
+      for (UObject* c : parts) {
+        if (!c || std::find(ps.begin(), ps.end(), c->GetOuterPrivate()) == ps.end()) continue;
+        UObject* mesh = meshOf(c);
+        const std::string pkg = mesh ? packageOf(mesh) : std::string();
+        if (pkg.rfind("/Game/", 0) != 0) continue;
+        comps[pkg].push_back(c);
+      }
+      for (const auto& [pkg, cs] : comps) {
+        if (st.modded.count(pkg)) continue;
+        std::string pak;
+        bool mod = false;
+        if (!pak_mount::winningPak(gameFile(pkg, ".uexp"), pak, mod)) continue;
+        if (mod) {
+          auto p = std::make_shared<MeshModPkg>();
+          p->pkg = pkg;
+          p->pak = pak;
+          p->file = pkg.substr(pkg.rfind('/') + 1);
+          if (const size_t e = pkg.find("/Common/Equip/Equip"); e != std::string::npos) p->skin = "_skin" + std::to_string(std::atoi(pkg.c_str() + e + 19));
+          if (!pak_mount::readFile(gameFile(pkg, ".uasset"), p->ua) || !pak_mount::readFile(gameFile(pkg, ".uexp"), p->ue) || p->ua.empty() || p->ue.empty()) {
+            COMBO_LOG("color editor: mesh mod: " + pkg + " is from " + pak + " but couldn't be read; the game's own files are used for it");
+            mod = false;
+          } else {
+            st.pkgs[pkg] = p;
+            COMBO_LOG("color editor: mesh mod: " + chr + " wears " + pkg + " from " + pak);
+          }
+        }
+        st.modded[pkg] = mod;
+      }
+      if (st.pkgs.empty()) {
+        if (st.modded.size() != st.told) {
+          st.told = st.modded.size();
+          COMBO_LOG("color editor: mesh mod: " + chr + ": all " + std::to_string(st.told) + " meshes are the game's own, shipped files used");
+        }
+        continue;
+      }
+      std::string sig;
+      for (auto& [pkg, p] : st.pkgs) {
+        auto ci = comps.find(pkg);
+        if (ci != comps.end()) {
+          p->slots.clear();
+          for (UObject* c : ci->second) {
+            UObject* pawn = c->GetOuterPrivate();
+            for (int i = 0, n = numMaterials(c); i < n && i < 64; i++) {
+              UObject* m = material(c, i);
+              MeshModSlot s;
+              s.index = i;
+              s.material = m ? narrow(m->GetName()) : std::string();
+              std::string n0, k0;
+              if (m && !(outlineOnly(m) && !colorSource(m, n0, k0)))
+                for (const Target& o : g_targets)
+                  if (o.pawn == pawn && !o.look_p && !o.no_part && std::find(o.mids.begin(), o.mids.end(), m) != o.mids.end() &&
+                      std::find(s.kinds.begin(), s.kinds.end(), o.kind) == s.kinds.end())
+                    s.kinds.push_back(o.kind);
+              auto same = std::find_if(p->slots.begin(), p->slots.end(), [&](const MeshModSlot& x) { return x.index == i; });
+              if (same == p->slots.end()) p->slots.push_back(std::move(s));
+              else for (const std::string& k : s.kinds) if (std::find(same->kinds.begin(), same->kinds.end(), k) == same->kinds.end()) same->kinds.push_back(k);
+            }
+          }
+        }
+        std::sort(p->slots.begin(), p->slots.end(), [](const MeshModSlot& a, const MeshModSlot& b) { return a.index < b.index; });
+        sig += pkg + ":" + std::to_string(p->ue.size());
+        for (const MeshModSlot& s : p->slots) {
+          sig += "|" + std::to_string(s.index);
+          for (const std::string& k : s.kinds) sig += "," + k;
+        }
+        sig += ";";
+      }
+      if (sig == st.sig) continue;
+      std::vector<std::shared_ptr<MeshModPkg>> list;
+      for (const auto& [pkg, p] : st.pkgs) list.push_back(p);
+      st.job_sig = sig;
+      st.job = std::async(std::launch::async, buildMeshModSafe, chr, g_dir / "cache" / chr / "mods",
+                          std::array<std::filesystem::path, 4>{g_dir / "cache" / chr / "uv.bin", g_dir / "atlas" / (chr + ".bin"), pickFile(chr), g_dir / "atlas" / (chr + "_slots.txt")},
+                          std::move(list));
+    }
+  }
 }  // namespace
 
 void init(const std::filesystem::path& ue4ss_dir) {
@@ -14396,6 +16178,7 @@ void hookEffects() {
           params.Outer->GetClassPrivate()->GetName().find(STR("PSCManager")) != StringType::npos &&
           params.Outer->GetName().rfind(STR("Default__"), 0) != 0) {  // Not the pool's template, since that would change every later one
         const Kept k = keep(obj);
+        shot_tools::noteEffect(obj);
         std::lock_guard<std::mutex> lk(g_smear_new_m);
         if (g_smear_new.size() < 4096) g_smear_new.push_back(k);
       }
@@ -14405,6 +16188,9 @@ void hookEffects() {
         std::lock_guard<std::mutex> lk(g_mid_new_m);
         if (g_mid_new.size() < 8192) g_mid_new.push_back(k);
         else g_mid_stale = true;
+        std::lock_guard<std::mutex> lp(g_pool_new_m);
+        if (g_pool_new.size() < 8192) g_pool_new.push_back(k);
+        else g_pool_stale = true;
       }
       return obj;
     });
@@ -14471,8 +16257,64 @@ void update(bool round_started) {
   try { updateBody(round_started); }
   catch (...) { static int said = 0; if (said++ < 3) COMBO_LOG("color editor: an error in the update was caught"); }
 }
+static void pruneTwins() {
+  int gone = 0;
+  for (size_t i = g_twins.size(); i-- > 0;) {
+    if (g_twins[i].alive()) continue;
+    UObject* m = g_twins[i].obj;
+    g_vec_owner.erase(m);
+    g_vec_outside.erase(m);
+    for (auto it = g_vec_orig.begin(); it != g_vec_orig.end();) it = it->first.first == m ? g_vec_orig.erase(it) : std::next(it);
+    for (auto it = g_pic_live.begin(); it != g_pic_live.end();) it = it->first.first == m ? g_pic_live.erase(it) : std::next(it);
+    for (VecGroup& g : g_vecs)
+      for (size_t k = g.mids.size(); k-- > 0;) {
+        if (g.mids[k] != m) continue;
+        g.mids.erase(g.mids.begin() + static_cast<std::ptrdiff_t>(k));
+        if (k < g.params.size()) g.params.erase(g.params.begin() + static_cast<std::ptrdiff_t>(k));
+      }
+    g_twins.erase(g_twins.begin() + static_cast<std::ptrdiff_t>(i));
+    gone++;
+  }
+  if (gone) {
+    const bool emptied = std::any_of(g_vecs.begin(), g_vecs.end(), [](const VecGroup& g) { return g.mids.empty(); });
+    COMBO_LOG("color editor: " + std::to_string(gone) + " material copies of a summon or effect are gone and left the material color rows (" + std::to_string(g_twins.size()) + " left)" +
+              (emptied ? ", a row lost every material so the rows are built again" : ""));
+    if (emptied) {
+      g_vecs.clear();
+      g_vecs_for.clear();
+    }
+    g_menu_rows.clear();
+    g_twin_pool_at = Clock::time_point{};
+    g_view_dirty = true;
+  }
+}
+static void prunePoolCopies() {
+  bool pruned = false;
+  for (Target& t : g_targets) {
+    if (t.copies.empty() || t.items.size() != t.mids.size() + t.comps.size() || t.orig.size() != t.mids.size() || t.own_mids > t.mids.size()) continue;
+    const bool with_p = t.orig_p.size() == t.mids.size();
+    for (size_t i = t.mids.size(); i-- > t.own_mids;) {
+      if (!t.copies.count(t.mids[i])) continue;
+      const uint8_t* it = t.items[i];
+      if (!it || (*reinterpret_cast<UObject* const*>(it) == t.mids[i] && !(*reinterpret_cast<const int32_t*>(it + 8) & ((1 << 28) | (1 << 29))))) continue;
+      t.copies.erase(t.mids[i]);
+      t.mids.erase(t.mids.begin() + static_cast<std::ptrdiff_t>(i));
+      t.items.erase(t.items.begin() + static_cast<std::ptrdiff_t>(i));
+      t.orig.erase(t.orig.begin() + static_cast<std::ptrdiff_t>(i));
+      if (with_p) t.orig_p.erase(t.orig_p.begin() + static_cast<std::ptrdiff_t>(i));
+      pruned = true;
+    }
+  }
+  if (pruned) {
+    g_smear_stale = true;
+    g_targets_gen++;
+  }
+}
 static void updateBody(bool round_started) {
   tex_upload::setActive(true);
+  if (g_mid_hooked && !g_targets.empty() && asw_engine::get() == g_fight) prunePoolCopies();
+  if (!g_targets.empty()) pruneFxMids();
+  if (!g_twins.empty()) pruneTwins();
   if (g_outside.exchange(false) && g_open) { std::lock_guard<std::mutex> lock(g_m); g_reqs.push_back({kToggle, -1, 0}); }
   hookEffects();  // Once, in the first fight. Each fight's own pool scan finds what was made before it
   Timed timed{g_time.update};
@@ -14483,7 +16325,6 @@ static void updateBody(bool round_started) {
   // Another fight (or none). The materials found belong to the old one and may be gone, so they're dropped
   // without being touched. Ours are let go, and edits go on the new ones. A new fight can sit where the old
   // one was, so a gap in the updates (a loading screen, the pause menu) counts as one too.
-  // ponytail: after a gap, the fighters' addresses stand in for a fight id (a new fight reusing both is missed).
   static Clock::time_point last_update = Clock::now();
   bool gap = Clock::now() - last_update > std::chrono::seconds(2);
   last_update = Clock::now();
@@ -14537,17 +16378,22 @@ static void updateBody(bool round_started) {
     if (asw_engine::get() == g_fight) undressSmears();
     g_smeared.clear();
     g_matdressed.clear();
+    g_direct.clear();
     g_worn_failed.clear();
     g_smear_pool.clear();
     g_smear_live.clear();
     g_named.clear();
     g_tpl_mats.clear();
+    g_tpl_direct.clear();
     effCopiesForget();
     { std::lock_guard<std::mutex> lk(g_smear_new_m); g_smear_new.clear(); }
     g_smear_scanned = false;
     g_vec_orig.clear();
     g_menu_rows.clear();
     g_vec_owner.clear();
+    g_twins.clear();
+    g_twin_pool.clear();
+    g_twin_pool_at = Clock::time_point{};
     g_vec_outside.clear();
     g_vec_base.clear();
     picForget();
@@ -14920,7 +16766,7 @@ static void updateBody(bool round_started) {
       case kProbeAt:
         if (!g_open || !t) break;
         if (!g_cam.on) { g_status = "What draws this needs the free camera on. Turn it on, then click the spot again."; g_view_dirty = true; break; }
-        if (g_preview.pawn) { g_status = "What draws this can't run while a hidden part is shown in place. Turn that off first."; g_view_dirty = true; break; }
+        if (g_preview.pawn && !g_preview.dressed.empty()) { g_status = "What draws this can't run while a hidden part is shown in place. Turn that off first."; g_view_dirty = true; break; }
         g_probe_wanted = true;
         {
           std::lock_guard<std::mutex> lk(g_probe_m);
@@ -15206,11 +17052,11 @@ static void updateBody(bool round_started) {
                 if (std::any_of(g_matc.begin(), g_matc.end(), [&](const MatColor& x) { return x.effect == group && x.mic.obj == mic && x.param == param; })) continue;
                 MatColor mc;
                 mc.effect = group;
-                mc.label = narrow(mic->GetName()) + "  " + param;
+                mc.label = narrow(mic->GetName()) + "  " + fxPicLabel(param);
                 mc.path = path;
                 mc.param = param;
                 mc.mic = keep(mic);
-                if (!vecDefault(mic, param, mc.orig)) continue;
+                if (!effDefault(mic, param, mc.orig)) continue;
                 const float mx = (std::max)({mc.orig[0], mc.orig[1], mc.orig[2], 1e-6f});
                 for (int k = 0; k < 3; k++) mc.rgb[k] = (std::max)(mc.orig[k], 0.0f) / mx;
                 auto sv = g_cap_saved.find(mc.path + "\t@" + param);
@@ -15228,7 +17074,7 @@ static void updateBody(bool round_started) {
           for (UObject* ps : all) {  // Diagnostic. The HMC effects' colors and materials as the game holds them now
             if (!ps || !keep(ps).alive() || narrow(ps->GetPathName()).find(own) == std::string::npos || narrow(ps->GetName()).find("502") == std::string::npos) continue;
             auto* emitters = ps->GetValuePtrByPropertyNameInChain<UArr>(STR("Emitters"));
-            for (int e = 0; emitters && e < emitters->num && e < 32; e++) {
+            for (int e = 0; emitters && e < emitters->num && e < 64; e++) {
               UObject* em = emitters->data[e];
               auto* lods = em ? em->GetValuePtrByPropertyNameInChain<UArr>(STR("LODLevels")) : nullptr;
               if (!lods || lods->num < 1 || !lods->data[0]) continue;
@@ -15544,7 +17390,8 @@ static void updateBody(bool round_started) {
     auto sp = t.powered ? g_shown.find(partKey(t) + kPoweredTail) : g_shown.end();
     return sp != g_shown.end() && sp->second.base;
   });
-  const bool targets_there = all_alive && (Clock::now() - last_find < std::chrono::seconds(5) || !recolor_on);
+  const bool hook_finds = g_mid_hooked && !g_pool_stale;
+  const bool targets_there = all_alive && (hook_finds || Clock::now() - last_find < std::chrono::seconds(5) || !recolor_on);
   const bool find_on_open = g_find_due && Clock::now() - last_find >= std::chrono::seconds(5);  // (the editor just opened)
   g_find_due = false;
   const bool find_again = (round_started && !g_targets.empty() && !(targets_there && asw_engine::get() == g_fight)) || (find_on_open && !g_targets.empty());
@@ -15553,6 +17400,7 @@ static void updateBody(bool round_started) {
   if (find_again) {
     last_find = Clock::now();
     stopPreview(asw_engine::get() == g_fight);  // Started again below if still wanted
+    g_preview_refused.clear();
     if (asw_engine::get() == g_fight) undressSmears();  // Only the live ones. They're dressed again next update
     g_smear_pool.clear();
     g_smeared.clear();
@@ -15580,11 +17428,77 @@ static void updateBody(bool round_started) {
       g_last_change = Clock::now() - std::chrono::seconds(1);
     }
   }
+  if (!find_again && g_mid_hooked && !g_targets.empty() && asw_engine::get() == g_fight) {
+    static std::vector<std::pair<Kept, int>> unparented;
+    if (recolor_on) {
+      std::vector<Kept> fresh;
+      { std::lock_guard<std::mutex> lp(g_pool_new_m); fresh.swap(g_pool_new); }
+      std::vector<UObject*> pool;
+      std::vector<std::pair<Kept, int>> still;
+      auto ourCopy = [](UObject* m) { return std::any_of(g_eff_copies.begin(), g_eff_copies.end(), [&](const auto& kv) { return kv.second.mid == m; }); };
+      auto look = [&](const Kept& k, int age) {
+        if (!k.alive() || !k.obj->GetClassPrivate() || k.obj->GetClassPrivate()->GetName() != STR("REDMaterialInstanceDynamic")) return;
+        if (k.obj->HasAnyFlags(static_cast<EObjectFlags>(RF_ClassDefaultObject | RF_ArchetypeObject)) || matIsOurs(k.obj) || ourCopy(k.obj)) return;
+        if (std::any_of(g_fx_mids.begin(), g_fx_mids.end(), [&](const auto& kv) { return kv.second == k.obj; })) return;
+        if (parentOf(k.obj)) pool.push_back(k.obj);
+        else if (age < 60) still.push_back({k, age + 1});
+      };
+      for (const auto& [k, age] : unparented) look(k, age);
+      for (const Kept& k : fresh) look(k, 0);
+      unparented.swap(still);
+      std::sort(pool.begin(), pool.end());
+      pool.erase(std::unique(pool.begin(), pool.end()), pool.end());
+      if (!pool.empty()) {
+        lateTwins(pool);
+        int added = 0;
+        for (Target& t : g_targets) {
+          if (t.orig.size() != t.mids.size() || t.own_mids == 0 || t.own_mids > t.mids.size()) continue;
+          Target own = t;
+          own.mids.resize(t.own_mids);
+          const std::vector<UObject*> copies = poolCopies(own, pool, std::set<UObject*>{}, [&](UObject* x) {
+            return std::any_of(g_targets.begin(), g_targets.end(), [&](const Target& o) { return std::find(o.mids.begin(), o.mids.end(), x) != o.mids.end(); });
+          });
+          const bool with_p = t.powered && t.orig_p.size() == t.mids.size();
+          for (UObject* m : copies) {
+            if (t.items.size() == t.mids.size() + t.comps.size())
+              t.items.insert(t.items.begin() + static_cast<std::ptrdiff_t>(t.mids.size()), reinterpret_cast<const uint8_t*>(m->GetObjectItem()));
+            UObject* parent = parentOf(m);
+            const bool outline = outlineOnly(m);
+            auto ours = [](UObject* x) {
+              if (!x) return true;
+              for (const auto& [key, s] : g_shown) if (s.base == x || s.sss == x) return true;
+              for (const Shown& sh : scanTextures()) if (sh.base == x || sh.sss == x) return true;
+              for (const Target& o : g_targets)
+                for (const auto& [pb, ps] : o.orig_p) if (pb == x || ps == x) return true;
+              return g_hl.base == x || g_hl.sss == x || g_hl_off.base == x || g_hl_off.sss == x;
+            };
+            auto texOf = [&](const TCHAR* wide, const char* narrow_name) { UObject* x = getTexture(m, wide); return ours(x) ? chainTexture(parent, narrow_name) : x; };
+            t.orig.push_back(outline ? std::pair<UObject*, UObject*>{nullptr, gameSss(m)} : std::pair<UObject*, UObject*>{texOf(STR("BaseMap"), "BaseMap"), texOf(STR("SssMap"), "SssMap")});
+            if (with_p) t.orig_p.push_back({outline ? nullptr : texOf(kSkinParamsW[0], kSkinParams[0]), texOf(kSkinParamsW[1], kSkinParams[1])});
+            t.mids.push_back(m);
+            t.copies.insert(m);
+            added++;
+          }
+        }
+        if (added) {
+          g_smear_stale = true;
+          g_targets_gen++;
+          COMBO_LOG("color editor: " + std::to_string(added) + " new live copies of the color materials (effects), from the creation hook");
+        }
+      }
+    }
+  }
+  laps.mark("find");
   if (!g_targets.empty() && asw_engine::get() == g_fight) {
     learnMove();
+    meshDiag();
+    laps.mark("learn move");
     swapWatch();
+    laps.mark("swap watch");
     dressSmears();
+    laps.mark("smears");
     capTick();
+    laps.mark("captures");
   } else {
     takeNewEffects();  // Not kept, since they'd be stale by the time they're used
   }
@@ -15602,9 +17516,11 @@ static void updateBody(bool round_started) {
     Target* cur = target();
     const bool want = g_open && cur && asw_engine::get() == g_fight && hiddenPart(*cur);
     if (g_preview.pawn && (!want || g_preview.pawn != cur->pawn)) { stopPreview(true); g_view_dirty = true; }
-    if (want && !g_preview.pawn) { startPreview(*cur); g_view_dirty = true; }
+    if (!want) g_preview_refused.clear();
+    if (want && !g_preview.pawn && g_preview_refused != keyOf(*cur)) { startPreview(*cur); g_view_dirty = true; }
     keepPreview();
   }
+  laps.mark("preview");
   static const void* skipped_fight = nullptr;
   if (skipped_fight && !g_open && g_auto_done && g_targets.empty() && asw_engine::get() && asw_engine::get() != skipped_fight) {
     skipped_fight = nullptr;
@@ -15695,14 +17611,16 @@ static void updateBody(bool round_started) {
     if (!g_unsaved.empty() || !g_unsaved_slots.empty() || g_cap_unsaved || !g_cap_restore.empty()) writeRecovery();
   }
   if (!g_decals.empty() && asw_engine::get() == g_fight)  // Finished decal tints go on, editor open or not
-    if (Target* dt = target(); dt && !dt->mids.empty()) decalTick(dt->mids.front());
+    if (Target* dt = target(); dt && !dt->mids.empty()) decalTick(ctxOf(*dt));
+  laps.mark("saved recolors");
   if (!g_open && !g_dirty && !g_tex_job.valid()) { if (g_view_dirty) { publish(); g_view_dirty = false; } return; }  // A job in progress carries on so it can be put on
   if (g_open && g_targets.empty()) discover();
   Target* t = target();
   if (!t) { g_status = "No fighter wearing a color found."; publish(); return; }
-  UObject* world = t->mids.empty() ? nullptr : t->mids.front();
-
   laps.mark("fight");
+  meshModsTick();
+  UObject* world = ctxOf(*t);
+  laps.mark("mesh mods");
   // 1. Read the character's colors (of the body or the weapon), one per frame, then build the map on a worker.
   std::string mkey = mapKey(*t);
   const auto cached = cachedPrefixesNow(t->chr, kindOf(*t));
@@ -15805,8 +17723,12 @@ static void updateBody(bool round_started) {
       const std::wstring mi = xr != g_extra_read.end() ? xr->second : L"MI_" + std::wstring(bkind.begin(), bkind.end()) + L"_BASE";
       char name[16];
       snprintf(name, sizeof(name), "Color%02d", nn);
-      UObject* mic = loadAsset((equip.empty() ? materialDir(rd.chr, name) : equipDir(rd.chr, equip, name)) + L"/" + mi + L"." + mi);
-      if (!mic) continue;
+      const auto xp = g_extra_pkg.find(rd.chr + "/" + mkind);
+      const std::wstring mpath = !mi.empty() && mi[0] == L'/' ? mi + L"." + mi.substr(mi.rfind(L'/') + 1)
+                                                              : (equip.empty() ? materialDir(rd.chr, name) : equipDir(rd.chr, equip, name)) + L"/" + (xp != g_extra_pkg.end() ? xp->second : mi) + L"." + mi;
+      UObject* mic = loadAsset(mpath);
+      if (!mic) mic = UObjectGlobals::StaticFindObject<UObject*>(nullptr, nullptr, mpath.c_str());
+      if (!mic) { rd.no_mat++; continue; }
       const std::string prefix = prefixOf(name, rd.kind);
       // What was there is pinned first, if nothing is yet, and never written through a pinned link. The pins are
       // held until it's drawn, so a worker comparing them or making a map from them waits.
@@ -15831,16 +17753,35 @@ static void updateBody(bool round_started) {
         break;
       }
       rd.stuck = 0;
-      bool ok = true;
+      bool ok = true, game_own = true;
       std::string ids;
       for (int m = 0; m < 2; m++) {
         const char* param = m ? "SssMap" : "BaseMap";
         UObject* tex = micTexture(mic, rd.p ? kSkinParams[m] : param);
+        if (!tex && m == 1 && !rd.p && xr != g_extra_read.end()) tex = micTexture(mic, "BaseMap");
+        if (const std::string tp = tex ? packageOf(tex) : std::string(); tp.find("/SL_baked/") != std::string::npos) {
+          const std::string game = gameTexture(tp);
+          tex = game.empty() ? nullptr : loadAsset(wide(game + "." + game.substr(game.rfind('/') + 1)));
+          COMBO_LOG("color editor: " + prefix + " wears a bake (" + tp + "), so its regions come from " + (tex ? game : std::string("nothing (the game's texture wasn't found)")));
+        }
+        {
+          std::string pak;
+          bool mod = true;
+          if (!tex || !pak_mount::winningPak(gameFile(packageOf(tex), ".uexp"), pak, mod) || mod) game_own = false;
+          else if (std::string low = pak; true) {
+            for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (low.substr(low.rfind('/') == std::string::npos ? 0 : low.rfind('/') + 1).find("pakchunk") == std::string::npos) game_own = false;
+          }
+        }
         const int w = tex ? sizeOf(tex, STR("Blueprint_GetSizeX")) : 0, h = tex ? sizeOf(tex, STR("Blueprint_GetSizeY")) : 0;
-        ok = ok && w > 0 && h > 0 && w <= 8192 && h <= 8192 && drawToFile(world, tex, w, h, dir / (prefix + "_" + param + ".png"));
+        const bool sized = w > 0 && h > 0 && w <= 8192 && h <= 8192;
+        const bool drawn = ok && sized && drawToFile(world, tex, w, h, dir / (prefix + "_" + param + ".png"));
+        if (ok && !drawn) rd.why += " " + prefix + " " + param + (!tex ? " has no texture" : !sized ? " is " + std::to_string(w) + "x" + std::to_string(h) : " (" + packageOf(tex) + ") wasn't drawn") + ";";
+        ok = drawn;
         ids += (ids.empty() ? "" : " ") + texId(tex);
       }
       if (ok) rd.ids[prefix] = ids;
+      if (ok && game_own) rd.stock.insert(prefix);
       if (!ok)  // Not drawn, so restore the textures it had from the pins
         for (const char* param : {"BaseMap", "SssMap"}) {
           const auto cur = dir / (prefix + "_" + param + ".png"), pin = dir / "pinned" / (prefix + "_" + param + ".png");
@@ -15857,6 +17798,8 @@ static void updateBody(bool round_started) {
     g_view_dirty = true;
     if (rd.next > 99) {
       COMBO_LOG("color editor: " + rd.chr + "/" + rd.kind + " colors read: " + std::to_string(rd.found.size()) + (rd.only ? " (one color)" : ""));
+      if (rd.found.empty() || !rd.why.empty())
+        COMBO_LOG("color editor: " + rd.chr + "/" + rd.kind + " reading: " + std::to_string(rd.no_mat) + " colors had no material" + (rd.why.empty() ? std::string() : "," + rd.why.substr(0, 600)));
       g_map_job_key = rd.chr + "/" + rd.kind + "/P";  // The shared map first, since it finds which slots changed
       std::vector<std::string> list = rd.found;
       if (rd.only) {  // One color read again. The list is written again as it was, so the pins are compared
@@ -15877,6 +17820,17 @@ static void updateBody(bool round_started) {
         const bool good = f.good();
         f.close();
         if (good) std::filesystem::rename(withSuffix(idsFile(rd.chr, rd.kind), ".new"), idsFile(rd.chr, rd.kind), ec);
+      }
+      {
+        std::set<std::string> stock;
+        if (rd.only) for (const std::string& l : readLines(stockFile(dir, rd.kind))) if (colorName(l)) stock.insert(l);
+        for (const std::string& p : rd.found) { if (rd.stock.count(p)) stock.insert(p); else stock.erase(p); }
+        std::ofstream f(withSuffix(stockFile(dir, rd.kind), ".new"), std::ios::trunc);
+        for (const std::string& p : stock) f << p << "\n";
+        f.flush();
+        const bool good = f.good();
+        f.close();
+        if (good) std::filesystem::rename(withSuffix(stockFile(dir, rd.kind), ".new"), stockFile(dir, rd.kind), ec);
       }
       g_map_job = std::async(std::launch::async, mapAndMove, dir, rd.kind, list, std::string());
       if (!rd.only) g_remapped.insert(g_map_job_key);  // Only one color was read again, so a new color can still be read in
@@ -16067,11 +18021,20 @@ static void updateBody(bool round_started) {
     std::set<std::string> paths;
     for (const auto& [k, c] : g_cap_saved)
       if (k.find("\t@") == std::string::npos) paths.insert(k.substr(0, k.find('\t')));  // A material's, put on by matPending
-    for (const std::string& path : paths) {
+    g_cap_queue.assign(paths.begin(), paths.end());
+    g_cap_queue_slot = g_cap_slot;
+    g_view_dirty = true;
+  }
+  if (!g_cap_queue.empty()) {
+    if (g_cap_queue_slot != g_cap_slot) g_cap_queue.clear();
+    const auto q0 = Clock::now();
+    while (!g_cap_queue.empty() && Clock::now() - q0 < std::chrono::milliseconds(5)) {
+      const std::string path = std::move(g_cap_queue.back());
+      g_cap_queue.pop_back();
       const std::wstring w(path.begin(), path.end());
       if (UObject* tpl = UObjectGlobals::StaticFindObject<UObject*>(nullptr, nullptr, w.c_str())) capAdd(tpl);
+      g_view_dirty = true;
     }
-    g_view_dirty = true;
   }
   laps.mark("saved effect colors on");
   if (false) {  // Saving is by hand now, with Save

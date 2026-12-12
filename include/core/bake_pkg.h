@@ -13,7 +13,7 @@
 #include <vector>
 
 namespace bake {
-  struct NameEntry { std::string s; uint16_t h1 = 0, h2 = 0; };
+  struct NameEntry { std::string s; uint16_t h1 = 0, h2 = 0; std::vector<uint8_t> wide; };
   uint16_t hashNonCase(const std::string& s);  // (the two hashes every name entry carries)
   uint16_t hashCase(const std::string& s);
 

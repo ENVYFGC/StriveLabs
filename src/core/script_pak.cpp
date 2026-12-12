@@ -84,6 +84,42 @@ namespace {
   }
 }  // namespace
 
+bool wrapPayload(const Bytes& uexp, const Bytes& uasset, const Bytes& payload, Bytes& out_uexp, Bytes& out_uasset, std::string& err) {
+  Bytes was;
+  if (!payloadOf(uexp, was, err)) return false;
+  return wrap(uexp, uasset, payload, out_uexp, out_uasset, err);
+}
+int renameSprites(Bytes& uexp, const short* sizes, int max_op, const std::string& state, const std::string& from, const std::string& to) {
+  const Sizes sz{sizes, max_op};
+  Bytes P;
+  std::string err;
+  if (!sizes || to.empty() || to.size() > 31 || !payloadOf(uexp, P, err) || P.size() < 4) return -1;
+  const uint32_t count = u32(P, 0);
+  const size_t code0 = 4 + static_cast<size_t>(count) * 36;
+  if (count == 0 || count > 8000 || code0 > P.size()) return -1;
+  size_t start = 0;
+  bool found = false;
+  for (uint32_t i = 0; i < count && !found; i++) {
+    if (cstr(P, 4 + i * 36, 32) != state) continue;
+    start = code0 + u32(P, 4 + i * 36 + 32);
+    found = start + 36 <= P.size() && i32(P, start) == 0 && cstr(P, start + 4, 32) == state;
+  }
+  if (!found) return -1;
+  const size_t end = blockEnd(P, start, sz);
+  if (!end) return -1;
+  int renamed = 0;
+  for (size_t p = start; p < end;) {
+    const int op = i32(P, p), n = sz.of(op);
+    if (!n) break;
+    if (op == 2 && n >= 36 && cstr(P, p + 4, 32) == from) {
+      std::memset(uexp.data() + kHead + p + 4, 0, 32);
+      std::memcpy(uexp.data() + kHead + p + 4, to.data(), to.size());
+      renamed++;
+    }
+    p += static_cast<size_t>(n);
+  }
+  return renamed;
+}
 bool rebuild(const Bytes& uexp, const Bytes& uasset, const short* sizes, int max_op, const std::vector<Block>& swaps, const std::vector<LineEdit>& edits,
              Result& out, std::string& err) {
   out = Result{};
@@ -148,9 +184,21 @@ bool rebuild(const Bytes& uexp, const Bytes& uasset, const short* sizes, int max
     pc.code.assign(P.begin() + static_cast<ptrdiff_t>(start), P.begin() + static_cast<ptrdiff_t>(end));
     return &pieces.emplace(start, std::move(pc)).first->second;
   };
+  std::vector<const Block*> added;
   for (const Block& s : swaps) {
     std::string why;
     size_t start = 0;
+    if (s.add) {
+      const int first = s.code.size() >= 4 ? i32(s.code, 0) : -1;
+      if (locate(s.name, s.kind == 0 ? 0 : 15, start, why)) { out.left_out.push_back(s.name + ": the game's file already has it, so it isn't added as new"); continue; }
+      why.clear();
+      if (s.name.empty() || s.name.size() > 31 || (s.kind == 0 ? first != 0 : first != 15) || !formed(s.code, first, s.name, sz, why)) { out.left_out.push_back(why.empty() ? s.name + ": isn't a whole new block" : why); continue; }
+      bool twice = false;
+      for (const Block* b : added) twice = twice || (b->name == s.name && (b->kind == 0) == (s.kind == 0));
+      if (twice) { out.left_out.push_back(s.name + ": named twice among the new blocks"); continue; }
+      added.push_back(&s);
+      continue;
+    }
     if (!locate(s.name, s.kind == 0 ? 0 : 15, start, why)) { out.left_out.push_back(why); continue; }
     if (!formed(s.code, i32(P, start), s.name, sz, why)) { out.left_out.push_back(why); continue; }
     const bool had = pieces.count(start) != 0;
@@ -225,6 +273,26 @@ bool rebuild(const Bytes& uexp, const Bytes& uasset, const short* sizes, int max
     }
     const uint32_t rel = static_cast<uint32_t>(now - code0);
     std::memcpy(N.data() + 4 + i * 36 + 32, &rel, 4);
+  }
+  if (!added.empty()) {
+    Bytes rows;
+    uint32_t new_count = count;
+    for (const Block* b : added) {
+      if (b->kind == 0) {
+        const uint32_t rel = static_cast<uint32_t>(N.size() - code0);
+        Bytes row(36, 0);
+        std::memcpy(row.data(), b->name.data(), b->name.size());
+        std::memcpy(row.data() + 32, &rel, 4);
+        rows.insert(rows.end(), row.begin(), row.end());
+        new_count++;
+      }
+      N.insert(N.end(), b->code.begin(), b->code.end());
+      out.blocks++;
+      out.notes.push_back(b->name + ": added as a new " + (b->kind == 0 ? "state" : "routine"));
+    }
+    if (new_count > 8000) { err = "too many states"; return false; }
+    N.insert(N.begin() + static_cast<ptrdiff_t>(code0), rows.begin(), rows.end());
+    std::memcpy(N.data(), &new_count, 4);
   }
   return wrap(uexp, uasset, N, out.uexp, out.uasset, err);
 }

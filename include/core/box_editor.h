@@ -30,7 +30,7 @@ namespace box_editor {
     float ox = 0, oy = 0, ow = 0, oh = 0;  // the game's own values, when edited
   };
   bool editable(int kind);  // every box kind (0-18)
-  struct EditedView { std::string chr, sprite, boxes; };  // boxes: "Hurt 2, Hit 1"
+  struct EditedView { std::string chr, sprite, boxes, move; };  // boxes: "Hurt 2, Hit 1"
   struct InstrView {
     int offset = 0;     // from the state's start, in bytes
     int op = 0;
@@ -83,6 +83,9 @@ namespace box_editor {
     int sprite_frame = 0, sprite_frames = 0;
     int sx = 1, sy = 1;              // the signs of the fighter's scale (which way +x and +y point on screen)
     std::vector<BoxView> boxes;      // the sprite's boxes, as the game reads them
+    bool shaped = false, can_shape = false;
+    std::string move_key;
+    bool move_boxes = false;
     bool push_on = false;
     int push[4] = {};                // the collision (push) box the game works out: left, top, right, bottom
     int throw_range = -1;            // -1 when the move can't throw
@@ -119,6 +122,7 @@ namespace box_editor {
     std::string db_note;   // where it was looked for, or how many instructions it has
     SideView side[2];
     std::vector<EditedView> edits;  // every sprite with changed boxes
+    std::vector<std::string> new_units;
     bool keep = true;               // edits are put back on new training fights
     bool can_undo = false, can_redo = false;
     std::vector<std::string> history;
@@ -138,18 +142,22 @@ namespace box_editor {
   void setInline(int side, const std::vector<std::string>& keys);
   void exportState(int side);  // the opened move as .bbs, into StriveLabs_scripts/<CHR>/
   void exportMove(int side, const std::string& name);  // a move, routine or object state by its list name
+  void exportWholeFile(int side, bool objects);
   void exportBoxes(int side);  // the sprite's boxes as COL JSON
   void exportPak(int side);
   const char* kindName(int kind);  // "Hurtbox", "Hitbox"...
   // Box edits (the UI asks, the game thread writes). index is into SideView::boxes; sprite says which one it was
   // asked for, so a request that comes after the sprite changed is dropped. undo_point: the start of a drag or a typed
   // value (one Ctrl+Z puts back the whole drag).
-  void editBox(int side, const std::string& sprite, int index, const BoxView& b, bool undo_point);
+  void editBox(int side, const std::string& sprite, int index, const BoxView& b, bool undo_point, const std::string& move = std::string());
   void resetBox(int side, const std::string& sprite, int index);
+  void addBox(int side, const std::string& sprite, int kind, int like, const std::string& move = std::string());
+  void removeBox(int side, const std::string& sprite, int index, const std::string& move = std::string());
+  void setBoxKind(int side, const std::string& sprite, int index, int kind, const std::string& move = std::string());
   // The box's values (fields: 1 X, 2 Y, 4 W, 8 H) to the same box (same kind, same number) of other sprites of the
   // fighter, on screen or not. One undo step for all of them; join: the same step as the last edit (a drag, then this).
   void copyBox(int side, const std::string& sprite, int index, int fields, const std::vector<std::string>& to, bool join = false);
-  void resetSprite(const std::string& chr, const std::string& sprite);
+  void resetSprite(const std::string& chr, const std::string& sprite, const std::string& move = std::string());
   // Script edits on the move opened in the Move panel (side, its name), by the line's offset in the state: a sprite
   // line's frames, an attack level (0-4, a cmn_AtkLvN call). Same size, so nothing moves; they last like box edits.
   void setFrames(int side, const std::string& state, int offset, int frames);
@@ -172,6 +180,8 @@ namespace box_editor {
   // The move from a .bbs text file in StriveLabs_scripts/<CHR>/ (as Export state writes them; edit it, then
   // load it): moveFiles lists {file name, the move its first line names}
   void loadMoveFile(int side, const std::string& state, const std::string& file);
+  void loadWholeFile(int side, const std::string& prefix, const std::string& file);
+  void reloadDatabase();
   std::vector<std::pair<std::string, std::string>> moveFiles(const std::string& chr);
   void reloadMoveFiles();
   void shownSide(int side);

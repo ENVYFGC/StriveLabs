@@ -20,6 +20,8 @@ namespace pak_mount {
   // L"../../../RED/Content/Chara/SOL/Costume01/Material/Color02/SOL_base.uexp". Game thread.
   bool readFile(const std::wstring& path, std::vector<uint8_t>& out);
   bool readGameFile(const std::wstring& path, std::vector<uint8_t>& out);
+  bool winningPak(const std::wstring& path, std::string& name, bool& mod);
+  int pakCount();
   // The files under a folder, as the game sees them (every pak), e.g.
   // L"../../../RED/Content/Chara/SOL/Costume01/Material/Color02". Game thread.
   bool listDir(const std::wstring& dir, std::vector<std::wstring>& files);

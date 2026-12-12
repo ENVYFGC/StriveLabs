@@ -6,6 +6,7 @@
 
 #include "arcsys.h"
 #include "box_editor.h"
+#include "shot_tools.h"
 #include "draw_utils.h"
 
 #if 0
@@ -393,7 +394,7 @@ void draw_hitboxes(const DrawTool &tool, const asw_entity &entity, bool active) 
       // starts with the character code, "fau" for Faust.
       const auto *owner = entity.parent_ply;
       const bool faust_item = !entity.is_player && owner &&
-          std::strncmp(reinterpret_cast<const char *>(owner) + 0x12F8, "fau", 3) == 0;
+          std::strncmp(reinterpret_cast<const char *>(owner) + 0x1348, "fau", 3) == 0;
       if (!faust_item) continue;
       drawn.hollow = true;
     }
@@ -583,6 +584,8 @@ void drawAllBoxes() {
 
   for (auto entidx = engine->entity_count - 1; entidx >= 0; entidx--) {
     const auto &entity = *engine->entities[entidx];
+    const asw_entity *owner = entity.is_player || entity.parent_ply == nullptr ? &entity : entity.parent_ply;
+    if (!shot_tools::drawsBoxesOf(owner == reinterpret_cast<const asw_entity *>(engine->players[1].entity) ? 1 : 0)) continue;
 
     draw_pushbox(tool, entity);
 

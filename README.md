@@ -2,8 +2,6 @@
 
 StriveLabs is a UE4SS mod for Guilty Gear Strive. It adds frame data, hitboxes, meter info, wall damage, replay takeover and recordings to the game itself, so you don't need anything open on the side.
 
-It started as WistfulHopes' [GGST Frame Viewer + Replay Takeover 0.2.4](https://github.com/WistfulHopes/UE4SSMods/releases/tag/replay-0.2.4) and grew from there.
-
 > StriveLabs is developed with AI assistance (Claude). Everything is tested in game before release.
 
 ## What it does
@@ -96,6 +94,8 @@ Your work is kept in `RED/Binaries/Win64/ue4ss/StriveLabs_colors/` (on Xbox, `Co
 
 Material colors, Material numbers and Material pictures list every color, number and picture of the part's materials, each with the material it belongs to. A picture can be swapped for another color's picture or for a PNG of your own (From a PNG file...). Picking on the fighter finds the part by itself, and What draws this tells you which material draws the spot you clicked. Weapon skins are parts of their own, and so is Giovanna's Powered up look.
 
+Captured effects also list their pictures and the material colors that live in the effect's base material. A color material that only effects draw gets a part of its own, and a summon drawn by its own model, like Zato's Eddie, takes the part's Material colors. A fighter wearing a mesh from a mod gets its regions from that mesh. With Show files on hover on, each control names the game file it changes and the pak that file comes from.
+
 Axl's second costume hair gradient, Dizzy's second costume pattern and Unika's Thunderseal have no tab and can't be recolored yet.
 
 ## Baking
@@ -110,11 +110,15 @@ Undo, Redo and History cover everything you change: boxes, lines and loaded file
 
 The list has one dropdown: Moves, Routines, Objects, Shared, Shared objects, Favourites and Recent. Objects are the fighter's projectiles and effects, and they can be edited without spawning them. Shared routines and Shared objects come from the common script every character uses: changing a shared routine makes your own copy for both fighters, and Put the game's routine back undoes it. On a createObject line, its lines lists the object's own lines under it.
 
-From file... also takes a `.bbs` that holds many moves or routines, and Reload file reloads everything loaded from a file. Export pak writes the character's edited script as a pak in `StriveLabs_scripts/export/<character>/`.
+From file... also takes a `.bbs` that holds many moves or routines, and Reload file reloads everything loaded from a file. Export pak writes the character's edited script as a pak in `StriveLabs_scripts/export/<character>/`, with your box changes and any new states and routines in it.
+
+The Add row puts a new Hurtbox, Hitbox or Combo hitbox on the sprite, and a right-click on a box in the list changes its type, copies it or removes it. Box edits belong to the sprite, so every move that shows it changes. Pick this move only to keep them inside the move playing. Open script opens the script of the move playing now. Whole script shows every move and routine of the file as blocks you unfold, and Load whole file... and Export whole file... take a whole `.bbs` in and out. Reload database re-reads `StriveLabs_scripts/db/` without a restart.
+
+Screenshots hides a fighter (it can't be hit while hidden), shows boxes for one player or both, and puts a plain color behind the fight in place of the stage.
 
 ## Online version select
 
-Outside training and replays, Ctrl+O opens StriveLabs Online. Pick a battle version there before a Park or room match. Your opponent needs StriveLabs with the same version picked. The pick is dropped when you go back to the main menu.
+Outside training and replays, Ctrl+O opens StriveLabs Online. Pick a battle version there before a Park or room match. Your opponent needs StriveLabs with the same version picked. Pick a version both characters exist in: a character has no data on versions before their own (Ragna before Ver. 5.04). The pick is dropped when you go back to the main menu.
 
 ## Update notifier
 
@@ -132,4 +136,4 @@ They use Eddienput notation: `W` wait, `X` tap, `[X]` hold, `]X[` release, `+` s
 
 ## Building
 
-It's a UE4SS C++ mod, built with xmake inside an RE-UE4SS checkout. The DLL goes in `ue4ss/Mods/StriveLabs/dlls/main.dll`. The menu uses [Dear ImGui](https://github.com/ocornut/imgui) (MIT, in `third_party/imgui`) and the Barlow fonts (SIL Open Font License, in `ue4ss/StriveLabs_fonts`). Baked paks are compressed with [zlib](https://zlib.net) (zlib license, fetched by xmake). Script & boxes' instruction database: [BBScriptDX](https://gamebanana.com/tools/24481) by Sliyne, [bbscript](https://github.com/super-continent/bbscript) by super-continent.
+It's a UE4SS C++ mod, built with xmake inside an RE-UE4SS checkout. Built on [GGST Frame Viewer + Replay Takeover 0.2.4](https://github.com/WistfulHopes/UE4SSMods/releases/tag/replay-0.2.4) by WistfulHopes. The DLL goes in `ue4ss/Mods/StriveLabs/dlls/main.dll`. The menu uses [Dear ImGui](https://github.com/ocornut/imgui) (MIT, in `third_party/imgui`) and the Barlow fonts (SIL Open Font License, in `ue4ss/StriveLabs_fonts`). Baked paks are compressed with [zlib](https://zlib.net) (zlib license, fetched by xmake). Script & boxes' instruction database: [BBScriptDX](https://gamebanana.com/tools/24481) by Sliyne, [bbscript](https://github.com/super-continent/bbscript) by super-continent.

@@ -41,7 +41,7 @@ namespace {
   // and the game adds 10000; at 10000 or more the next hit breaks the wall, and it
   // resets to 0.
   // Thresholds are the game's own values, hardcoded. Read them from the game if a patch changes them.
-  constexpr int WALL_DAMAGE_OFFSET = 0xD860;
+  constexpr int WALL_DAMAGE_OFFSET = 0xD8B0;
   constexpr int WALL_STICK = 3000;
   constexpr int WALL_BREAK = 10000;
 

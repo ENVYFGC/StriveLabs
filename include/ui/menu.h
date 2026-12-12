@@ -223,6 +223,8 @@ public:
   static float uiScale(int which = 0);    // size setting: 0 menu, 1 meters, 2 frame bar, 3 timeline (any thread)
   static float barTextScale();
   static std::string overlayFont();       // meters and frame bar font file in StriveLabs_fonts, "" = Barlow (any thread)
+  static bool fileTips();
+  static void setFileTips(bool on);
   bool barEnabled() const;
   bool inputBarEnabled() const;
   int inputBarRows() const;   // bits: 1 = P1's input row, 2 = P2's
