@@ -73,7 +73,7 @@ void Keybinds::checkBinds(bool await)
         if (binds::capturing >= 0) { if (!repeat) binds::offerKey(key); }
         else if (typing && (vk < VK_F1 || vk > VK_F24)) continue;
         // Held keys repeat only for frame step and the menu arrows (hold to keep stepping or scrolling).
-        else if (!repeat || key == ADVANCE_BUTTON || key == binds::key[binds::BOX_STEP] || key == binds::key[binds::STEP_BACK] || key == binds::key[binds::TICK_BACK] || key == binds::key[binds::TICK_FORWARD] || key == MENU_UP_BUTTON || key == MENU_DOWN_BUTTON
+        else if (!repeat || key == ADVANCE_BUTTON || key == binds::key[binds::BOX_STEP] || key == binds::key[binds::STEP_BACK] || key == binds::key[binds::TICK_BACK] || key == binds::key[binds::TICK_FORWARD] || key == binds::key[binds::FREE_CAMERA_WIDER] || key == binds::key[binds::FREE_CAMERA_NARROWER] || key == MENU_UP_BUTTON || key == MENU_DOWN_BUTTON
                  || key == MENU_LEFT_BUTTON || key == MENU_RIGHT_BUTTON)
             setButtonState(key, true);
     }

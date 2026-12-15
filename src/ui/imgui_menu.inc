@@ -3731,7 +3731,7 @@ namespace menu_ui {
           if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
             ImGui::SetTooltip("%s", !s.can_shape ? "The game's box reader wasn't found, so a sprite can't have its own boxes in one move."
                                     : s.move_key.empty() ? "The state playing now isn't one of this script's own moves."
-                                                         : "Box changes made with this stay inside the move the fighter is in now.\nThe same sprite keeps its other boxes in every other move.\nExport pak gives the move its own copy of the sprite.");
+                                                         : "Box changes made with this stay inside the move the fighter is in now.\nThe same sprite keeps its other boxes in every other move.\nMake mod pak gives the move its own copy of the sprite.");
           if (scope == 3 && !s.move_key.empty())
             ImGui::TextDisabled("%s", (s.move_boxes ? s.sprite + " has its own boxes in " + s.state + "." : "The next change gives " + s.sprite + " its own boxes in " + s.state + ".").c_str());
           if (scope == 1 || scope == 2)
@@ -3794,7 +3794,7 @@ namespace menu_ui {
             ImGui::SetTooltip("Loads every state and routine of a .bbs text file at once: a whole character script from StriveLabs_scripts/%s/,\n"
                               "or a whole object (EF) script from StriveLabs_scripts/%s/objects/.\n"
                               "Blocks the same as the game's are skipped. Blocks the game's file doesn't have are kept as new:\n"
-                              "the running game can't take those, they go into Export pak and work after a restart with that pak.", s.chr.c_str(), s.chr.c_str());
+                              "the running game can't take those, they go into the pak that \"Make mod pak\" writes and work after a restart with it.", s.chr.c_str(), s.chr.c_str());
           if (ImGui::BeginPopup("be_whole_file")) {
             if (whole_own.empty() && whole_obj.empty()) {
               ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 360 * S);
@@ -3808,7 +3808,7 @@ namespace menu_ui {
             ImGui::EndPopup();
           }
           ImGui::SameLine();
-          if (ImGui::SmallButton("Export whole file...")) ImGui::OpenPopup("be_whole_export");
+          if (ImGui::SmallButton("Save whole file as text...")) ImGui::OpenPopup("be_whole_export");
           if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Writes the whole script as it is in the game right now, with your changes, as one .bbs text file\ninto StriveLabs_scripts/%s/ (the object script into its objects folder).\nLoad whole file... reads it back.", s.chr.c_str());
           if (ImGui::BeginPopup("be_whole_export")) {
@@ -3830,7 +3830,7 @@ namespace menu_ui {
             if (ImGui::IsItemHovered()) {
               std::string all;
               for (const std::string& n : v.new_units) all += n + "\n";
-              ImGui::SetTooltip("%sStates and routines the game's file doesn't have. Export pak adds them; they work after a restart with that pak.", all.c_str());
+              ImGui::SetTooltip("%sStates and routines the game's file doesn't have. Make mod pak adds them; they work after a restart with that pak.", all.c_str());
             }
           }
         }
@@ -3842,17 +3842,17 @@ namespace menu_ui {
           std::string exp_name = exp_key;
           for (const char* pre : {box_editor::kCommonObjPrefix, box_editor::kObjectPrefix, box_editor::kSharedPrefix})
             if (exp_name.rfind(pre, 0) == 0) exp_name = exp_name.substr(strlen(pre));
-          const std::string exp_label = "Export " + (exp_name.empty() ? std::string("move") : exp_name) + " (.bbs)";
+          const std::string exp_label = "Save " + (exp_name.empty() ? std::string("move") : exp_name) + " as text";
           flow(exp_label.c_str(), true);
           ImGui::BeginDisabled(exp_key.empty());
           if (ImGui::SmallButton((exp_label + "###be_export_move").c_str())) box_editor::exportMove(side, exp_key);
           ImGui::EndDisabled();
           if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip("%s", exp_key.empty() ? "Click a move in the list once to pick it, then export it."
+            ImGui::SetTooltip("%s", exp_key.empty() ? "Click a move in the list once to pick it, then save it."
                                                     : "Writes the picked move as a .bbs text file in StriveLabs_scripts. Click another move in the list to pick that one.");
         }
-        flow("Export pak", true);
-        if (ImGui::SmallButton("Export pak")) box_editor::exportPak(side);
+        flow("Make mod pak", true);
+        if (ImGui::SmallButton("Make mod pak")) box_editor::exportPak(side);
         if (ImGui::IsItemHovered())
           ImGui::SetTooltip("Writes %s's whole script file with every script change made here (loaded moves, changed lines, shared routines)\n"
                             "as a real game file and a .pak, into StriveLabs_scripts/export/%s/.\n"
@@ -3979,7 +3979,7 @@ namespace menu_ui {
         }
         ImGui::TextDisabled("Click: pick   Double-click: open   Right-click: label");
         if (ImGui::IsItemHovered())
-          ImGui::SetTooltip("Click a move once to pick it (Export writes the picked one). Double-click opens it in its own panel.\n"
+          ImGui::SetTooltip("Click a move once to pick it (Save as text writes the picked one). Double-click opens it in its own panel.\n"
                             "Right-click a move to give it your own label.\nLabels are kept in StriveLabs_scripts/move_labels.txt. The game's script isn't changed.");
         if (!s.note.empty()) ImGui::TextDisabled("%s", s.note.c_str());
         if (!label_err.empty()) ImGui::TextDisabled("%s", label_err.c_str());
@@ -4247,7 +4247,7 @@ namespace menu_ui {
           if (sel_shared) {
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.78f, 0.35f, 1));
             ImGui::TextWrapped("Shared routine: every character that calls it runs it, for both fighters. Any change here makes your own copy of it "
-                               "(Export and From file... work too). Your copy can break moves of any character, runs only in training, and stays until you put the game's routine back. "
+                               "(Save as text and From file... work too). Your copy can break moves of any character, runs only in training, and stays until you put the game's routine back. "
                                "If the game seems off afterwards, put the game's routine back first.");
             ImGui::PopStyleColor();
             const bool has_copy = !s.sel_loaded.empty() && s.sel_loaded != "4.06 R.I.S.C. rules";
@@ -4285,7 +4285,7 @@ namespace menu_ui {
             }
             if (!s.selected.empty()) {  // the move from a .bbs text file
               static std::vector<std::pair<std::string, std::string>> files;
-              if (ImGui::SmallButton("Export")) box_editor::exportState(side);
+              if (ImGui::SmallButton("Save as text")) box_editor::exportState(side);
               if (ImGui::IsItemHovered()) {
                 const std::string into = sel_shared ? std::string("CMN") : sel_cmnobj ? std::string("CMN/objects") : sel_obj ? s.chr + "/objects" : s.chr;
                 ImGui::SetTooltip("Writes this %s as a .bbs text file in StriveLabs_scripts/%s/.\nChange the file in any text editor, then From file... loads it.", kind_word, into.c_str());
@@ -4294,7 +4294,7 @@ namespace menu_ui {
               const std::string from_dir = sel_cmnobj ? std::string("CMN/objects") : sel_obj ? s.chr + "/objects" : files_dir;
               if (ImGui::SmallButton("From file...")) { files = box_editor::moveFiles(from_dir); ImGui::OpenPopup("be_from_file"); }
               if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Load this %s from a .bbs text file in StriveLabs_scripts/%s/ (Export writes one to start from).\n"
+                ImGui::SetTooltip("Load this %s from a .bbs text file in StriveLabs_scripts/%s/ (Save as text writes one to start from).\n"
                                   "The file can hold one or many: a whole script file works, the one with this name is taken.\n"
                                   "You can add and remove lines in it. Reset move puts today's back.%s%s", kind_word, from_dir.c_str(),
                                   sel_obj || sel_cmnobj ? "\nObjects already out keep the old code: the next one put out runs the file." : "",
@@ -4326,7 +4326,7 @@ namespace menu_ui {
                 }
                 if (!shown_files) {
                   ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 360 * S);
-                  ImGui::TextDisabled("No .bbs file with %s in StriveLabs_scripts/%s/ (Export writes one).", s.selected.c_str(), from_dir.c_str());
+                  ImGui::TextDisabled("No .bbs file with %s in StriveLabs_scripts/%s/ (Save as text writes one).", s.selected.c_str(), from_dir.c_str());
                   ImGui::PopTextWrapPos();
                 }
                 ImGui::EndPopup();
@@ -4753,7 +4753,7 @@ namespace menu_ui {
                   }
                   if (ImGui::IsItemHovered()) {
                     paste_hover = true;
-                    wrapped_tip("Inserts script lines from the clipboard after this line. Same text as in an exported .bbs file, one instruction per line. Ctrl+V does the same while a line is picked.");
+                    wrapped_tip("Inserts script lines from the clipboard after this line. Same text as in a .bbs file from Save as text, one instruction per line. Ctrl+V does the same while a line is picked.");
                   }
                   ImGui::SameLine(100 * S);
                   if (ImGui::SmallButton("Copy lines as text")) {
@@ -4761,7 +4761,7 @@ namespace menu_ui {
                     if (!t.empty()) ImGui::SetClipboardText(t.c_str());
                   }
                   if (ImGui::IsItemHovered())
-                    wrapped_tip("Puts this line on the clipboard as text, the same text an exported .bbs file holds. A block's first or end line takes the whole block. Paste it into any move or routine, of any character, with Paste lines.");
+                    wrapped_tip("Puts this line on the clipboard as text, the same text a .bbs file from Save as text holds. A block's first or end line takes the whole block. Paste it into any move or routine, of any character, with Paste lines.");
                 }
                 auto fit = [&](const std::string& t, float w) {  // (a label cut to its column, "..." if longer: the tooltip has it whole)
                   if (ImGui::CalcTextSize(t.c_str()).x <= w - 10 * S) return t;
@@ -5561,7 +5561,12 @@ namespace menu_ui {
             if (probe_armed && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) probe_armed = false;
           }
         }
-        if (g_tab == 0) y += CHIP_H * S + 8 * S + (probe_wraps ? CHIP_H * S + 6 * S : 0.0f);
+        const float probe_y = probe_wraps ? y + CHIP_H * S + 6 * S : y;
+        float remap_x = (probe_wraps ? x0 : ppx) + small_button_w("What draws this") + 6 * S, remap_y = probe_y;
+        const bool remap_wraps = remap_x + small_button_w("Remap regions") > x1;
+        if (remap_wraps) { remap_x = x0; remap_y = probe_y + CHIP_H * S + 6 * S; }
+        if (g_tab == 0 && small_button(dl, "remap_btn", "Remap regions", ImVec2(remap_x, remap_y), R > 0 && !v.exporting && !v.picking)) recolor_test::remap();
+        if (g_tab == 0) y += CHIP_H * S + 8 * S + (probe_wraps ? CHIP_H * S + 6 * S : 0.0f) + (remap_wraps ? CHIP_H * S + 6 * S : 0.0f);
       }
       if (g_tab == 0) {
         {  // select all (a tick box), and how many are selected
@@ -6638,7 +6643,12 @@ namespace menu_ui {
           if (cio.MouseWheel != 0.0f) recolor_test::cameraInput(0.0f, 0.0f, cio.MouseWheel);
         }
         if (!only_editors && GetTickCount64() - solo_since < 7000) {
-          const char* help = "Free camera: left drag orbits, right drag pans, wheel zooms. With the fight frozen, WASD, Q/E and the arrows move it and R shows the whole fighter.";
+          const int hold = binds::BOX_PAUSE;
+          const std::wstring hk = binds::key[hold] ? binds::keyName(binds::key[hold]) : binds::pad[hold] ? binds::padName(binds::pad[hold]) : std::wstring();
+          char hk8[48]{};
+          if (!hk.empty()) WideCharToMultiByte(CP_UTF8, 0, hk.c_str(), -1, hk8, sizeof(hk8) - 1, nullptr, nullptr);
+          char help[320];
+          snprintf(help, sizeof(help), "Free camera: left drag orbits, right drag pans, wheel zooms. Hold the fight with Hold fight (%s) and WASD, Q/E and the arrows move it and R shows the whole fighter.", hk8[0] ? hk8 : "no key set, Controls page");
           ImDrawList* fg = ImGui::GetForegroundDrawList();
           const ImVec2 sz = ImGui::CalcTextSize(help);
           const ImVec2 p((cio.DisplaySize.x - sz.x) * 0.5f, 60 * S);

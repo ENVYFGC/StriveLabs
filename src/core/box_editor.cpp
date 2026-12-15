@@ -1155,9 +1155,10 @@ namespace {
     return named * 2 >= count;
   }
   std::map<std::string, std::vector<uint8_t>> g_ef_table;
+  constexpr char kNexusSuffix[] = "_STYLISH";
   std::string efName(const std::string& chr, const std::string& ver) { return "BBS_" + chr + "EF" + (ver.empty() ? std::string() : "_" + ver); }
   bool verOf(const std::string& name, const std::string& base, std::string& ver) {
-    if (name == base) { ver.clear(); return true; }
+    if (name == base || name == base + kNexusSuffix) { ver.clear(); return true; }
     if (name.size() != base.size() + 4 || name.compare(0, base.size(), base) != 0 || name[base.size()] != '_') return false;
     for (size_t k = base.size() + 1; k < name.size(); k++) if (name[k] < '0' || name[k] > '9') return false;
     ver = name.substr(base.size() + 1);
@@ -1170,19 +1171,46 @@ namespace {
     const uint8_t* files[2] = {};
     for (int i = 0; i < 2; i++) if (ents[i] && sideChr(ents[i]) == chr) files[i] = fileOf(ents[i]);
     if (!files[0] && !files[1]) return -1;
+    ptrdiff_t nexus_off = -1;
     for (RC::Unreal::UObject* o : objs) {
-      if (!o || !verOf(narrowName(o->GetName()), own, v)) continue;
+      if (!o) continue;
+      const std::string name = narrowName(o->GetName());
+      if (!verOf(name, own, v)) continue;
       const uint8_t* b = reinterpret_cast<const uint8_t*>(o);
       if (!readable(b + 0x28, 0xA0 - 0x28)) continue;
       for (size_t off = 0x28; off + 8 <= 0xA0; off += 8) {
         const uint8_t* p = *reinterpret_cast<const uint8_t* const*>(b + off);
         if (!p || (p != files[0] && p != files[1])) continue;
+        if (name != own && v.empty()) {
+          if (nexus_off < 0) nexus_off = static_cast<ptrdiff_t>(off);
+          break;
+        }
         ef.ver = v;
         ef.ver_known = true;
         return static_cast<ptrdiff_t>(off);
       }
     }
-    return -1;
+    if (nexus_off >= 0) {
+      ef.ver.clear();
+      ef.ver_known = true;
+    }
+    return nexus_off;
+  }
+  bool onNexus(asw_entity* e) {
+    const uint8_t* file = fileOf(e);
+    const std::string chr = sideChr(e);
+    if (!file || chr.empty()) return false;
+    const std::string name = "BBS_" + chr + kNexusSuffix;
+    std::vector<RC::Unreal::UObject*> objs;
+    RC::Unreal::UObjectGlobals::FindAllOf(STR("REDBBSData"), objs);
+    for (RC::Unreal::UObject* o : objs) {
+      if (!o || narrowName(o->GetName()) != name) continue;
+      const uint8_t* b = reinterpret_cast<const uint8_t*>(o);
+      if (!readable(b + 0x28, 0xA0 - 0x28)) continue;
+      for (size_t off = 0x28; off + 8 <= 0xA0; off += 8)
+        if (*reinterpret_cast<const uint8_t* const*>(b + off) == file) return true;
+    }
+    return false;
   }
   std::string scriptObjectNames(const std::vector<RC::Unreal::UObject*>& objs) {
     std::string list;
@@ -1192,8 +1220,8 @@ namespace {
     }
     return list;
   }
-  const std::vector<uint8_t>& efTable(const std::string& chr, const std::string& ver) {
-    const std::string name = efName(chr, ver);
+  const std::vector<uint8_t>& efTable(const std::string& chr, const std::string& ver, bool nexus) {
+    const std::string name = efName(chr, ver) + (nexus ? kNexusSuffix : "");
     auto it = g_ef_table.find(name);
     if (it != g_ef_table.end()) return it->second;
     std::vector<uint8_t> b, t;
@@ -1218,8 +1246,11 @@ namespace {
       RC::Unreal::UObjectGlobals::FindAllOf(STR("REDBBSData"), objs);
       efVersion(chr, ents, objs, ef);
     }
-    const std::vector<uint8_t>& table = efTable(chr, ef.ver);
-    if (table.empty() ? !named : !(readable(buf, table.size()) && std::memcmp(buf, table.data(), table.size()) == 0)) return false;
+    const std::vector<uint8_t>* tables[2] = {&efTable(chr, ef.ver, false), ef.ver.empty() ? &efTable(chr, ef.ver, true) : nullptr};
+    bool match = false;
+    for (const std::vector<uint8_t>* t : tables)
+      if (t && !t->empty()) match = match || (readable(buf, t->size()) && std::memcmp(buf, t->data(), t->size()) == 0);
+    if (!match && !(named && tables[0]->empty())) return false;
     States st;
     readStatesAt(buf, st);
     if (st.names.empty()) return false;
@@ -1239,10 +1270,16 @@ namespace {
     RC::Unreal::UObjectGlobals::FindAllOf(STR("REDBBSData"), objs);
     const ptrdiff_t holder = efVersion(chr, ents, objs, ef);
     const std::string efn = efName(chr, ef.ver);
+    const std::string efn_nexus = ef.ver.empty() ? efn + kNexusSuffix : std::string();
+    const auto efNamed = [&](RC::Unreal::UObject* o) {
+      if (!o) return false;
+      const std::string n = narrowName(o->GetName());
+      return n == efn || (!efn_nexus.empty() && n == efn_nexus);
+    };
     int named = 0;
     const size_t before = ef.files.size();
     for (RC::Unreal::UObject* o : objs) {
-      if (!o || narrowName(o->GetName()) != efn) continue;
+      if (!efNamed(o)) continue;
       named++;
       const uint8_t* b = reinterpret_cast<const uint8_t*>(o);
       if (holder >= 0 && readable(b + holder, 8)) {
@@ -1263,7 +1300,7 @@ namespace {
       }
     }
     for (RC::Unreal::UObject* o : objs) {
-      if (!o || ef.files.empty() || narrowName(o->GetName()) != efn) continue;
+      if (ef.files.empty() || !efNamed(o)) continue;
       const uint8_t* b = reinterpret_cast<const uint8_t*>(o);
       for (size_t off = 0x28; off + 8 <= 0x400 && readable(b + off, 8); off += 8) {
         const uint8_t* p = *reinterpret_cast<const uint8_t* const*>(b + off);
@@ -1275,7 +1312,7 @@ namespace {
       char h[48];
       if (holder >= 0) snprintf(h, sizeof(h), "at +0x%X of its object", static_cast<unsigned>(holder));
       else snprintf(h, sizeof(h), "not in its object");
-      COMBO_LOG("script & boxes: " + chr + "'s object script file not found (try " + std::to_string(ef.tries) + ": " + std::to_string(objs.size()) + " script objects, " + std::to_string(named) + " called " + efn +
+      COMBO_LOG("script & boxes: " + chr + "'s object script file not found (try " + std::to_string(ef.tries) + ": " + std::to_string(objs.size()) + " script objects, " + std::to_string(named) + " called " + efn + (efn_nexus.empty() ? std::string() : " or " + efn_nexus) +
                 ", the fighter's file " + h + ") [" + scriptObjectNames(objs) + "]");
     }
   }
@@ -3085,8 +3122,21 @@ namespace {
     return out;
   }
   struct FileItem { std::string key; int kind = 0; std::vector<uint8_t> code; bool back = false; };
-  struct FileJob { bool on = false; int side = -1; std::string chr, stem; std::vector<FileItem> items; size_t at = 0; int loaded = 0, same = 0, fresh = 0, failed = 0; std::string first_fail; };
+  struct FileJob { bool on = false, reload = false; int side = -1; std::string chr, prefix, stem; std::vector<FileItem> items; size_t at = 0; int loaded = 0, same = 0, fresh = 0, failed = 0, kept = 0, other = 0; std::string first_fail; };
   FileJob g_file_job;
+  struct FileWatch { std::string chr, prefix, stem; std::set<std::string> put; };
+  std::vector<FileWatch> g_file_watch;
+  std::vector<SReq> g_file_queue;
+  bool g_file_reload = false;
+  std::string g_reload_chr, g_reload_want;
+  bool watchHolds(const FileWatch& w, const std::string& chr, const std::string& key) {
+    return w.chr == chr && key.rfind(w.prefix, 0) == 0 && isObj(key) == isObj(w.prefix + "x") && isShared(key) == isShared(w.prefix + "x");
+  }
+  FileWatch* watchOf(const std::string& chr, const std::string& prefix, const std::string& stem) {
+    for (FileWatch& w : g_file_watch)
+      if (w.chr == chr && w.prefix == prefix && w.stem == stem) return &w;
+    return nullptr;
+  }
   bool unitExists(int side, const std::string& chr, const std::string& key) {
     if (isShared(key)) return sharedRoutines(asw_engine::get()).count(sharedName(key)) != 0;
     const std::string name = objName(key);
@@ -3104,9 +3154,12 @@ namespace {
   void fileJobDone(const std::string& lead) {
     FileJob& j = g_file_job;
     g_smsg = lead + j.stem + ".bbs: " + std::to_string(j.loaded) + " changed, " + std::to_string(j.same) + " the same as what is on" +
-             (j.fresh ? ", " + std::to_string(j.fresh) + " new (not in the game's file: they go into the exported pak and work after a restart with it)" : std::string()) +
-             (j.failed ? ", " + std::to_string(j.failed) + " not loaded (" + j.first_fail + ")" : std::string()) + ".";
+             (j.fresh ? ", " + std::to_string(j.fresh) + " new (not in the game's file: they go into the pak that \"Make mod pak\" writes and work after a restart with it)" : std::string()) +
+             (j.failed ? ", " + std::to_string(j.failed) + " not loaded (" + j.first_fail + ")" : std::string()) +
+             (j.kept ? ", " + std::to_string(j.kept) + " changed in the editor and kept as they are" : std::string()) +
+             (j.other ? ", " + std::to_string(j.other) + " put back or loaded from somewhere else since, left as they are (load the file again to take them)" : std::string()) + ".";
     COMBO_LOG("script & boxes: " + g_smsg);
+    if (j.reload) imgui_overlay::note(g_smsg);
     j = FileJob{};
   }
   void versionRequest(const SReq& r, const std::string& chr, int kind, asw_entity* const ents[2]);
@@ -3124,6 +3177,11 @@ namespace {
     if (!in) { g_smsg = "Couldn't read " + stem + ".bbs."; return; }
     const std::vector<std::pair<std::string, std::string>> blocks = fileBlocks(ss.str());
     if (blocks.empty()) { g_smsg = stem + ".bbs holds no state or routine."; return; }
+    if (!g_file_reload) {
+      g_file_watch.erase(std::remove_if(g_file_watch.begin(), g_file_watch.end(), [&](const FileWatch& w) { return w.chr == chr && w.prefix == prefix && w.stem == stem; }), g_file_watch.end());
+      g_file_watch.push_back(FileWatch{chr, prefix, stem, {}});
+    }
+    FileWatch* watch = watchOf(chr, prefix, stem);
     for (auto it = g_new_units.begin(); it != g_new_units.end();) {
       const bool same_place = it->first.first == chr && it->second.stem == stem && isObj(it->first.second) == isObj(prefix + "x") && isShared(it->first.second) == isShared(prefix + "x");
       it = same_place ? g_new_units.erase(it) : std::next(it);
@@ -3133,7 +3191,9 @@ namespace {
     j = FileJob{};
     j.side = r.side;
     j.chr = chr;
+    j.prefix = prefix;
     j.stem = stem;
+    j.reload = g_file_reload;
     std::vector<std::string> seen;
     auto fail = [&](const std::string& why) { j.failed++; if (j.first_fail.empty()) j.first_fail = why; };
     for (const auto& [name, text] : blocks) {
@@ -3155,10 +3215,21 @@ namespace {
       const std::vector<uint8_t> today = todayBytes(r.side, chr, key, kind);
       if (today.empty()) { fail(name + ": the game's own couldn't be read"); continue; }
       if (!assemble(text, name, routineKind(kind), code, err)) { fail(name + ": " + err); continue; }
+      if (j.reload && !(chr == g_reload_chr && key == g_reload_want)) {
+        bool touched = std::any_of(g_sedits.begin(), g_sedits.end(), [&](const auto& kv) { return kv.first.chr == chr && kv.first.state == key; });
+        if (const auto sw = g_swaps.find({chr, key}); sw != g_swaps.end() && sw->second.folder.rfind("edit:", 0) == 0) touched = true;
+        if (const auto rs = g_rswaps.find(rkeyOf(chr, key)); rs != g_rswaps.end() && rs->second.sw.folder.rfind("edit:", 0) == 0) touched = true;
+        if (touched) { j.kept++; continue; }
+      }
+      const std::string* folder = nullptr;
+      if (routineKind(kind)) { const auto rs = g_rswaps.find(rkeyOf(chr, key)); if (rs != g_rswaps.end()) folder = &rs->second.sw.folder; }
+      else { const auto sw = g_swaps.find({chr, key}); if (sw != g_swaps.end()) folder = &sw->second.folder; }
+      const bool from_here = folder && (*folder == "file:" + stem || *folder == "edit:" + stem);
+      if (j.reload && (folder ? !from_here : watch && watch->put.count(key) > 0)) { j.other++; continue; }
       const std::vector<uint8_t>* on = nullptr;
       if (routineKind(kind)) { const auto rs = g_rswaps.find(rkeyOf(chr, key)); if (rs != g_rswaps.end()) on = &rs->second.sw.code; }
       else { const auto sw = g_swaps.find({chr, key}); if (sw != g_swaps.end()) on = &sw->second.code; }
-      if (on ? *on == code : code == today) { j.same++; continue; }
+      if (on ? *on == code : code == today) { if (from_here && watch) watch->put.insert(key); j.same++; continue; }
       FileItem item;
       item.key = key;
       item.kind = kind;
@@ -3166,7 +3237,7 @@ namespace {
       item.code = std::move(code);
       j.items.push_back(std::move(item));
     }
-    if (j.items.empty()) { fileJobDone("Loaded "); return; }
+    if (j.items.empty()) { fileJobDone(j.reload ? "Reloaded " : "Loaded "); return; }
     j.on = true;
     g_smsg = "Loading " + stem + ".bbs: " + std::to_string(j.items.size()) + " changed blocks to put on...";
   }
@@ -3194,10 +3265,16 @@ namespace {
       g_ready_code = item.back ? nullptr : &item.code;
       versionRequest(one, j.chr, item.kind, ents);
       g_ready_code = nullptr;
-      if (item.back || g_smsg.rfind("Loaded", 0) == 0) j.loaded++;
+      if (item.back || g_smsg.rfind("Loaded", 0) == 0) {
+        j.loaded++;
+        if (FileWatch* w = watchOf(j.chr, j.prefix, j.stem)) {
+          if (item.back) w->put.erase(item.key);
+          else w->put.insert(item.key);
+        }
+      }
       else { j.failed++; if (j.first_fail.empty()) j.first_fail = g_smsg.empty() ? objName(sharedName(item.key)) + " couldn't be put on" : g_smsg; }
     }
-    if (j.at >= j.items.size()) { fileJobDone("Loaded "); histMark("Loaded file", std::string()); }
+    if (j.at >= j.items.size()) { const bool again = j.reload; fileJobDone(again ? "Reloaded " : "Loaded "); histMark(again ? "Reloaded file" : "Loaded file", std::string()); }
     else g_smsg = "Loading " + j.stem + ".bbs: " + std::to_string(j.at) + " of " + std::to_string(j.items.size()) + " changed blocks put on...";
     return true;
   }
@@ -4032,7 +4109,8 @@ namespace {
     const std::string chr = sideChr(ents[side]);
     if (chr.empty()) return "No fighter to export.";
     struct File { std::string folder, base; std::vector<script_pak::Block> swaps; std::vector<script_pak::LineEdit> edits; };
-    File files[3] = {{chr, "BBS_" + chr, {}, {}}, {chr, "BBS_" + chr + "EF", {}, {}}, {"CMN", "BBS_CMNEF", {}, {}}};
+    const std::string nexus = onNexus(ents[side]) ? kNexusSuffix : "";
+    File files[3] = {{chr, "BBS_" + chr + nexus, {}, {}}, {chr, "BBS_" + chr + "EF" + nexus, {}, {}}, {"CMN", "BBS_CMNEF", {}, {}}};
     for (const auto& [k, sw] : g_swaps) {
       if (k.first == chr && !sw.code.empty()) files[isObj(k.second) ? 1 : 0].swaps.push_back({0, objName(k.second), sw.code});
       else if (k.first == "CMN" && chr != "CMN" && isObj(k.second) && !sw.code.empty()) files[2].swaps.push_back({0, objName(k.second), sw.code});
@@ -5203,7 +5281,8 @@ void tick() {
         for (hitbox* p : ed.at) if (writable(p, sizeof(hitbox)) && static_cast<int>(p->type) == ed.orig.kind && same(*p, ed.now)) put(p, ed.orig);
         ed.at.clear();
       }
-      if (!g_keep) { g_new_units.clear(); g_shapes.clear(); g_edits.clear(); g_undo.clear(); g_sedits.clear(); g_swaps.clear(); g_rswaps.clear(); g_hist.clear(); g_hist_at = 0; g_hist_dirty = false; }
+      if (!g_keep) { g_new_units.clear(); g_shapes.clear(); g_edits.clear(); g_undo.clear(); g_sedits.clear(); g_swaps.clear(); g_rswaps.clear(); g_hist.clear(); g_hist_at = 0; g_hist_dirty = false; g_file_watch.clear(); }
+      g_file_queue.clear();
     }
     {
       static unsigned files_load = ~0u;
@@ -5274,12 +5353,29 @@ void tick() {
         std::lock_guard<std::mutex> lk(g_sel_m);
         shown_want = g_sel_want[shown];
       }
+      g_reload_chr = shown_chr;
+      g_reload_want = shown_want;
+      g_file_queue.clear();
+      const auto watched = [&](const std::string& chr, const std::string& key, const std::string& folder) {
+        for (const FileWatch& w : g_file_watch)
+          if (folder.substr(5) == w.stem && watchHolds(w, chr, key)) return true;
+        return false;
+      };
+      for (const FileWatch& w : g_file_watch)
+        for (int i = 0; i < 2; i++) {
+          if (!ents[i] || sideChr(ents[i]) != w.chr) continue;
+          SReq r;
+          r.t = SReq::File; r.side = i; r.state = w.prefix; r.folder = w.stem;
+          g_file_queue.push_back(std::move(r));
+          break;
+        }
       for (int i = 0; i < 2; i++) {
         if (!ents[i]) continue;
         const std::string chr = sideChr(ents[i]);
         for (const auto& [k, sw] : g_swaps) {
           const std::string& f = sw.folder;
           if (k.first != chr || (f.rfind("file:", 0) != 0 && f.rfind("edit:", 0) != 0) || f.size() <= 5) continue;
+          if (watched(chr, k.second, f)) continue;
           if (std::find(done.begin(), done.end(), k) != done.end()) continue;
           done.push_back(k);
           bool touched = f.rfind("edit:", 0) == 0;
@@ -5307,6 +5403,7 @@ void tick() {
       for (const auto& [k, rs] : g_rswaps) {
         const bool edited = rs.sw.folder.rfind("edit:", 0) == 0;
         if ((rs.sw.folder.rfind("file:", 0) != 0 && !edited) || rs.sw.folder.size() <= 5) continue;
+        if (watched(k.first, unitState(k), rs.sw.folder)) continue;
         int side = k.first == "CMN" && ents[any_side] ? any_side : -1;
         for (int i = 0; i < 2 && side < 0; i++) if (ents[i] && sideChr(ents[i]) == k.first) side = i;
         if (side < 0) continue;
@@ -5340,7 +5437,10 @@ void tick() {
     }
     if (reloading) {
       const int n = reloaded + reload_failed;
-      if (n == 0) g_smsg = "Reload: no move or routine is loaded from a file." + kept_note;
+      const std::string files_note = g_file_queue.empty() ? std::string()
+                                     : " Reading " + std::to_string(g_file_queue.size()) + (g_file_queue.size() == 1 ? " whole file" : " whole files") + " again.";
+      if (n == 0) g_smsg = g_file_queue.empty() ? "Reload: no move or routine is loaded from a file." + kept_note : "Reload:" + files_note + kept_note;
+      else if (!g_file_queue.empty()) g_smsg = "Reloaded " + std::to_string(reloaded) + " of " + std::to_string(n) + (n == 1 ? " file" : " files") + (reload_err.empty() ? "." : ". " + reload_err) + files_note + kept_note;
       else if (n > 1 || reload_failed || reload_kept) g_smsg = "Reloaded " + std::to_string(reloaded) + " of " + std::to_string(n) + (n == 1 ? " file" : " files") + (reload_err.empty() ? "." : ". " + reload_err) + kept_note;
       COMBO_LOG("script & boxes: reload: " + g_smsg);
       imgui_overlay::note(g_smsg);
@@ -5348,6 +5448,20 @@ void tick() {
     }
     if (!sreqs.empty()) { linkSigs(); g_code_gen++; }
     if (fileJobStep(ents)) { linkSigs(); g_code_gen++; }
+    if (!g_file_job.on && !g_file_queue.empty()) {
+      const SReq r = g_file_queue.front();
+      g_file_queue.erase(g_file_queue.begin());
+      g_file_reload = true;
+      g_smsg.clear();
+      handleS(r, ents);
+      g_file_reload = false;
+      if (!g_file_job.on) {
+        COMBO_LOG("script & boxes: reload: " + g_smsg);
+        imgui_overlay::note(g_smsg);
+      }
+      linkSigs();
+      g_code_gen++;
+    }
   }
   if (g_open || std::any_of(g_sedits.begin(), g_sedits.end(), [](const auto& kv) { return isObj(kv.first.state); }) ||
       std::any_of(g_swaps.begin(), g_swaps.end(), [](const auto& kv) { return isObj(kv.first.second); }) ||
@@ -5736,7 +5850,7 @@ void tick() {
         continue;
       }
       if (state_name.empty()) state_name = s.selected;
-      if (state_name.empty()) { v.status = "Nothing is picked to export: click a move in the list once, then Export."; continue; }
+      if (state_name.empty()) { v.status = "Nothing is picked: click a move in the list once, then Save as text."; continue; }
       const bool opened = state_name == s.selected;
       const std::string fchr = sideChr(ents[side]);
       const URef eu = unitOf(fchr, state_name);

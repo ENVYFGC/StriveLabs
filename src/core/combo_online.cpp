@@ -137,12 +137,21 @@ namespace {
   // The game's texts carry button icons as "^mAtkHS;": written as the button ("HS").
   std::wstring iconsAsText(const std::wstring& s) {
     std::wstring out;
+    size_t sp_at = std::wstring::npos;
     for (size_t i = 0; i < s.size();) {
       if (s[i] == L'^' && i + 1 < s.size() && s[i + 1] == L'm') {
         const size_t end = s.find(L';', i);
         if (end != std::wstring::npos && end - i < 24) {
           std::wstring code = s.substr(i + 2, end - i - 2);
           if (code.rfind(L"Atk", 0) == 0 || code.rfind(L"Btn", 0) == 0) code = code.substr(3);
+          const bool strength = code == L"SL" || code == L"SM" || code == L"SH" || code == L"SD";
+          const bool special = code == L"SSP";
+          if (strength || special) code = code.substr(1);
+          if (strength && sp_at != std::wstring::npos && sp_at + 3 == out.size() && out.compare(sp_at, 3, L"SP+") == 0) {
+            out.erase(sp_at);
+            code += L"+SP";
+          }
+          sp_at = special ? out.size() : std::wstring::npos;
           out += code;
           i = end + 1;
           continue;
@@ -168,7 +177,9 @@ namespace {
         if (b == std::string::npos) break;
         a = b + 1;
       }
-      if (!f[1].empty()) {
+      if (f[1] == "_NEUTRAL") {
+        out.push_back(L"");
+      } else if (!f[1].empty()) {
         std::wstring name = gameText(L"CMCR_" + widen(f[1]));
         if (name.empty()) name = widen(f[1]);
         if (f[2] == "1")
@@ -303,9 +314,9 @@ std::wstring search(const Filter& f, int sort, int page) {
   const uintptr_t mgr = g_mgr();
   if (auto why = notReady(mgr); !why.empty()) return why;
   // The search screen's parameters (0x78 bytes since Ver. 2.04): page, sort and order, count,
-  // then the filter: player, user ids (empty), character, vs character, cleared, version,
-  // type, number, two filters added in 2.04 (any), tags (empty), and the platform (6: every
-  // platform, like the game sends).
+  // then the filter: player, user ids (empty), character, its control type, vs character,
+  // its control type, cleared, version, type, number, tags (empty), and the platform (6:
+  // every platform, like the game sends).
   alignas(8) uint8_t p[0x78] = {};
   static const int kSort[7][2] = {{4, 2}, {3, 2}, {1, 2}, {1, 1}, {5, 2}, {5, 1}, {2, 2}};
   const int* const so = kSort[sort < 0 || sort > 6 ? 0 : sort];
@@ -316,11 +327,13 @@ std::wstring search(const Filter& f, int sort, int page) {
   at<int>(reinterpret_cast<uintptr_t>(p) + 0x18) = f.player >= 0 && f.player <= 3 ? f.player : -1;
   at<int>(reinterpret_cast<uintptr_t>(p) + 0x38) = f.chara;
   for (uintptr_t o : {0x3C, 0x40, 0x44, 0x48, 0x4C, 0x50, 0x54}) at<int>(reinterpret_cast<uintptr_t>(p) + o) = -1;
-  at<int>(reinterpret_cast<uintptr_t>(p) + 0x3C) = f.vs;
-  if (f.not_cleared) at<int>(reinterpret_cast<uintptr_t>(p) + 0x40) = 2;
-  if (f.current) at<int>(reinterpret_cast<uintptr_t>(p) + 0x44) = 40;
-  if (f.type == 1 || f.type == 2) at<int>(reinterpret_cast<uintptr_t>(p) + 0x48) = f.type;
-  if (f.number > 0) at<int>(reinterpret_cast<uintptr_t>(p) + 0x4C) = f.number;
+  if (f.chara_nexus == 0 || f.chara_nexus == 1) at<int>(reinterpret_cast<uintptr_t>(p) + 0x3C) = f.chara_nexus;
+  at<int>(reinterpret_cast<uintptr_t>(p) + 0x40) = f.vs;
+  if (f.vs_nexus == 0 || f.vs_nexus == 1) at<int>(reinterpret_cast<uintptr_t>(p) + 0x44) = f.vs_nexus;
+  if (f.not_cleared) at<int>(reinterpret_cast<uintptr_t>(p) + 0x48) = 2;
+  if (f.current) at<int>(reinterpret_cast<uintptr_t>(p) + 0x4C) = 40;
+  if (f.type == 1 || f.type == 2) at<int>(reinterpret_cast<uintptr_t>(p) + 0x50) = f.type;
+  if (f.number > 0) at<int>(reinterpret_cast<uintptr_t>(p) + 0x54) = f.number;
   // Tags: a std::vector<int> (first, last, end of storage); the game copies it.
   static int tags[8];
   const size_t n = (std::min)(f.tags.size(), std::size(tags));
@@ -345,6 +358,7 @@ std::wstring search(const Filter& f, int sort, int page) {
   COMBO_LOG("combo online: search, character " + std::to_string(f.chara) + " vs " + std::to_string(f.vs) + ", " +
             std::to_string(n) + " tags" + (creator.empty() ? "" : ", one creator") + ", player type " + std::to_string(f.player) +
             ", type " + std::to_string(f.type) + ", number " + std::to_string(f.number) + (f.not_cleared ? ", not cleared" : "") +
+            ", control type " + std::to_string(f.chara_nexus) + " vs " + std::to_string(f.vs_nexus) +
             (f.own_platform ? ", own platform" : "") + ", sort " + std::to_string(sort) +
             ", page " + std::to_string(page));
   return {};
@@ -432,7 +446,9 @@ bool update(std::wstring& message) {
       Result r;
       r.number = at<uint32_t>(e + 0x00);
       r.chara = at<int>(e + 0x28);
-      r.vs_chara = at<int>(e + 0x2C);
+      r.nexus = at<int>(e + 0x2C) != 0;
+      r.vs_chara = at<int>(e + 0x30);
+      r.vs_nexus = at<int>(e + 0x34) != 0;
       r.author = gameString(e + 0x58);
       r.platform = at<int>(e + 0xB8);
       r.downloads = at<int>(e + 0xE0);

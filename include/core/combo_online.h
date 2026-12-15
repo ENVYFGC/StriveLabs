@@ -9,6 +9,7 @@ namespace combo_online {
   struct Result {
     unsigned number = 0;
     int chara = -1, vs_chara = -1;
+    bool nexus = false, vs_nexus = false;
     int downloads = 0, likes = 0, clear_rate = 0;
     bool cleared = false, official = false;
     int platform = 0;
@@ -35,6 +36,8 @@ namespace combo_online {
     int player = -1;
     bool not_cleared = false;
     bool own_platform = false;
+    int chara_nexus = -1;
+    int vs_nexus = -1;
   };
   std::wstring tagName(int tag);
   // Sort: 0 downloads, 1 likes, 2 newest, 3 oldest, 4 higher clear rate, 5 lower clear rate, 6 number. Page from 0.

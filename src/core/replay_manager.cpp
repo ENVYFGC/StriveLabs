@@ -12,6 +12,7 @@
 #include "timeline.h"
 #include "menu.h"
 #include "input_delay.h"
+#include "combo_trials.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -240,6 +241,11 @@ struct ReplayManager::Data
     int assistSlot = -1;          // ring slot picked by F6, -1 = plain rewind
     uint32_t assistTarget = 0;    // replay position at F6
     uint32_t assistFrom = 0;      // replay position of the picked save
+    int assistGame = -1;
+    uint32_t assistPos = 0;
+    int assistShift = 0;
+    int assistFrame = -1;
+    ReplayHead assistHeads[6]{};
     bool assistStandby = false;
     asw_inputs* assistSide = nullptr;
     ULONGLONG assistActiveAt = 0;
@@ -265,6 +271,7 @@ struct ReplayManager::Data
         ringLast = 0;
         haveRingLast = false;
         assistSlot = -1;
+        assistGame = -1;
         assistStandby = false;
     }
 
@@ -325,6 +332,7 @@ struct ReplayManager::Data
     void pickAssistSave()
     {
         assistSlot = -1;
+        assistGame = -1;
         assistStandby = false;
         pointDiverged = diverged;
         const int want = assistFrames();
@@ -335,12 +343,28 @@ struct ReplayManager::Data
             return;
         }
         assistTarget = replayPosition();
+        const int shiftNow = stageAt;
+        auto take = [&](int game, int ringIndex, uint32_t position, int shift, int frame, const ReplayHead* heads) {
+            if (position + want > assistTarget || shift != shiftNow) return;
+            if (assistGame >= 0 && position <= assistPos) return;
+            assistGame = game;
+            assistSlot = ringIndex;
+            assistPos = position;
+            assistShift = shift;
+            assistFrame = frame;
+            for (int i = 0; i < 6; i++) assistHeads[i] = heads[i];
+        };
         for (int i = 0; i < kRingSlots; i++)
-            if (ring[i].valid && ring[i].position + want <= assistTarget
-                && (assistSlot < 0 || ring[i].position > ring[assistSlot].position))
-                assistSlot = i;
-        COMBO_LOG("assist: F6 at " + std::to_string(assistTarget) + ", save " + std::to_string(assistSlot)
-                  + (assistSlot >= 0 ? " at " + std::to_string(ring[assistSlot].position) : std::string()));
+            if (ring[i].valid) take(kRingFirstSlot + i, i, ring[i].position, ring[i].shift, -1, ring[i].heads);
+        const int slots = (std::min)(seekSlots(asw_rollback::get()), static_cast<int>(seekSaves.size()));
+        for (int i = 0; i < slots; i++)
+        {
+            const SeekSave& s = seekSaves[static_cast<size_t>(i)];
+            if (s.valid) take(kSeekFirstSlot + i, -1, s.position, s.shift, s.gameFrame, s.heads);
+        }
+        COMBO_LOG("assist: F6 at " + std::to_string(assistTarget) + ", "
+                  + (assistGame < 0 ? std::string("no save far enough back, plain rewind point")
+                                    : std::string(assistSlot >= 0 ? "assist save " : "Timeline save ") + std::to_string(assistGame) + " at " + std::to_string(assistPos)));
     }
 
     void updateAssist()
@@ -1573,16 +1597,33 @@ public:
 
     bool restoreAssist()
     {
-        if (!gameState->checkModeReplay() || assistFrames() <= 0 || !assistSide
-            || assistSlot < 0 || !ring[assistSlot].valid) return false;
-        const RingSave& save = ring[assistSlot];
-        if (!restoreRewindPoint(kRingFirstSlot + assistSlot, save.shift)) return false;
-        for (int i = 0; i < 6; i++) manager->m_ReplayBuffer[i].m_ReadHead = save.heads[i];
+        if (!gameState->checkModeReplay() || assistFrames() <= 0 || !assistSide || assistGame < 0) return false;
+        bool there = false;
+        if (assistSlot >= 0) there = ring[assistSlot].valid && ring[assistSlot].position == assistPos;
+        else
+        {
+            const int i = assistGame - kSeekFirstSlot;
+            there = i >= 0 && i < static_cast<int>(seekSaves.size()) && seekSaves[static_cast<size_t>(i)].valid
+                    && seekSaves[static_cast<size_t>(i)].position == assistPos;
+        }
+        if (!there)
+        {
+            COMBO_LOG("assist: the save at " + std::to_string(assistPos) + " is gone, plain rewind point");
+            return false;
+        }
+        if (!restoreRewindPoint(assistGame, assistShift)) return false;
+        const int loaded = asw_engine::get() ? static_cast<int>(asw_engine::get()->GameFrame) : -1;
+        if (assistFrame >= 0 && loaded != assistFrame)
+        {
+            COMBO_LOG("assist: the load gave frame " + std::to_string(loaded) + " and the save was made at " + std::to_string(assistFrame) + ", plain rewind point");
+            return false;
+        }
+        for (int i = 0; i < 6; i++) manager->m_ReplayBuffer[i].m_ReadHead = assistHeads[i];
         analyzer = nullptr;
         diverged = false;
-        ringLast = save.position;
+        ringLast = assistPos;
         haveRingLast = true;
-        assistFrom = save.position;
+        assistFrom = assistPos;
         assistStandby = true;
         resetRewindDelay();
         timeline->setPaused(false);
@@ -1813,6 +1854,7 @@ public:
             const auto* e = eng->players[p].entity;
             const char* sprite = e ? e->get_sprite_name() : nullptr;
             who += sprite ? std::string(sprite, strnlen(sprite, 3)) : std::string("?");  // sprites start with the character code
+            if (combo_trials::nexusSide(p)) who += 'N';
             who += '/';
         }
         return who;

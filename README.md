@@ -64,6 +64,8 @@ You can rebind all of them on the Controls and Takeover pages. Keyboard, pad but
 
 Hide all HUD is on the Controls page, unbound by default. It hides the game's HUD and every StriveLabs window, and pressing it again brings them back. With Editor panels while the HUD is hidden turned on (Appearance page), the color editor and Script & boxes stay usable on the clean screen. It does nothing in online matches.
 
+Free camera is on the Controls page, unbound by default. WASD, Q/E, R and the arrows move it while the fight is held with Hold fight (Controls page, Hold the fight section), or anytime with the color editor open; the mouse orbits, pans and zooms anytime. Field of view, in the Free camera section, sets how wide it sees (Game's own keeps the game's view), and Free camera wider view / narrower view change it by 5 degrees while the camera is on.
+
 ## Training
 
 The Training page has Input delay, 0 to 7 frames: your own inputs reach your fighter that many frames late. Slow motion slows the whole fight instead.
@@ -104,15 +106,15 @@ The color editor's Bake tab writes a slot's saved recolor into the game's own fi
 
 ## Script & boxes
 
-Press Ctrl+Alt+B in training. It shows each fighter's move, sprite, hitboxes and the move's script as it plays. With Hitboxes on, boxes can be picked, resized and moved on the fighter, or edited by their numbers. Script values can be changed live: startup, active and recovery, each hit's attack level, and any line's numbers (hover a name for what it does). Number fields have up and down arrows, with Ctrl for steps of 10, and Reset line puts a line back the way the game has it. Replace with... turns a line into another instruction of the same size, Version loads the move as it was in an older battle version, and From file... loads it from a `.bbs` text file you can add lines to (Export move writes one to start from). Search finds lines, and Save edits... / Load edits... keep everything you changed. Right-click a move to give it your own label: labels are kept in `StriveLabs_scripts/move_labels.txt` and the game's script isn't changed. Edits only apply in training: they're put back before any other fight, online included.
+Press Ctrl+Alt+B in training. It shows each fighter's move, sprite, hitboxes and the move's script as it plays. With Hitboxes on, boxes can be picked, resized and moved on the fighter, or edited by their numbers. Script values can be changed live: startup, active and recovery, each hit's attack level, and any line's numbers (hover a name for what it does). Number fields have up and down arrows, with Ctrl for steps of 10, and Reset line puts a line back the way the game has it. Replace with... turns a line into another instruction of the same size, Version loads the move as it was in an older battle version, and From file... loads it from a `.bbs` text file you can add lines to (Save as text writes one to start from). Search finds lines, and Save edits... / Load edits... keep everything you changed. Right-click a move to give it your own label: labels are kept in `StriveLabs_scripts/move_labels.txt` and the game's script isn't changed. Edits only apply in training: they're put back before any other fight, online included.
 
 Undo, Redo and History cover everything you change: boxes, lines and loaded files. Insert after..., Duplicate line, Remove line and Paste lines add and take away lines, with a preview on hover, and Copy lines as text copies them out. Names in a line can be edited too. Open routine, or a double-click on a call line, opens the routine it calls.
 
 The list has one dropdown: Moves, Routines, Objects, Shared, Shared objects, Favourites and Recent. Objects are the fighter's projectiles and effects, and they can be edited without spawning them. Shared routines and Shared objects come from the common script every character uses: changing a shared routine makes your own copy for both fighters, and Put the game's routine back undoes it. On a createObject line, its lines lists the object's own lines under it.
 
-From file... also takes a `.bbs` that holds many moves or routines, and Reload file reloads everything loaded from a file. Export pak writes the character's edited script as a pak in `StriveLabs_scripts/export/<character>/`, with your box changes and any new states and routines in it.
+From file... also takes a `.bbs` that holds many moves or routines, and Reload file reloads everything loaded from a file. Make mod pak writes the character's edited script as a pak in `StriveLabs_scripts/export/<character>/`, with your box changes and any new states and routines in it.
 
-The Add row puts a new Hurtbox, Hitbox or Combo hitbox on the sprite, and a right-click on a box in the list changes its type, copies it or removes it. Box edits belong to the sprite, so every move that shows it changes. Pick this move only to keep them inside the move playing. Open script opens the script of the move playing now. Whole script shows every move and routine of the file as blocks you unfold, and Load whole file... and Export whole file... take a whole `.bbs` in and out. Reload database re-reads `StriveLabs_scripts/db/` without a restart.
+The Add row puts a new Hurtbox, Hitbox or Combo hitbox on the sprite, and a right-click on a box in the list changes its type, copies it or removes it. Box edits belong to the sprite, so every move that shows it changes. Pick this move only to keep them inside the move playing. Open script opens the script of the move that is playing. Whole script shows every move and routine of the file as blocks you unfold, and Load whole file... and Save whole file as text... take a whole `.bbs` in and out. Reload database re-reads `StriveLabs_scripts/db/` without a restart.
 
 Screenshots hides a fighter (it can't be hit while hidden), shows boxes for one player or both, and puts a plain color behind the fight in place of the stage.
 
@@ -122,7 +124,7 @@ Outside training and replays, Ctrl+O opens StriveLabs Online. Pick a battle vers
 
 ## Update notifier
 
-From now on, StriveLabs tells you when a new update is out. The first time you open the menu each launch, it asks GitHub (api.github.com) for the latest release. If there's a newer one, the menu's title says "Update available", and clicking it opens the Releases page. Nothing is downloaded or installed.
+StriveLabs tells you when a new update is out. The first time you open the menu each launch, it asks GitHub (api.github.com) for the latest release. If there's a newer one, the menu's title says "Update available", and clicking it opens the Releases page. Nothing is downloaded or installed.
 
 ## Reporting a problem
 

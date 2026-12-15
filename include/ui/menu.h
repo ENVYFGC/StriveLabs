@@ -258,6 +258,8 @@ public:
   int inputDelay() const;
   double rewindDelaySeconds() const;
   double replayAssistSeconds() const;
+  double freeCameraFov() const;
+  void nudgeFreeCameraFov(int dir, double from);
   bool crossupEnabled() const;
   TensionOptions getTensionOptions() const;
   LayoutPositions getLayoutPositions() const;

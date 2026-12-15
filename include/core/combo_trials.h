@@ -65,6 +65,7 @@ namespace combo_trials {
   void setKeepToday(bool on);
   bool keepTodayOn();
   bool trainingOld();
+  bool nexusSide(int side);
   bool runsToday(const std::string& chr);
   void setEditedChars(const std::vector<std::string>& chars);
   std::vector<std::string> takeServedToday();

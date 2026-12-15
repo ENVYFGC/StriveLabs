@@ -323,6 +323,7 @@ namespace Settings {
 
   FloatSetting REWIND_DELAY_SECONDS = {"rewind_delay_seconds", 0.0, 0.0, 0.0, 5.0, 0.5};
   FloatSetting REPLAY_ASSIST_SECONDS = {"replay_assist_seconds", 0.0, 0.0, 0.0, 5.0, 0.5};
+  FloatSetting FREE_CAMERA_FOV = {"free_camera_fov", 0.0, 0.0, 0.0, 120.0, 5.0};
   FloatSetting STATUS_BG_OPACITY = {"status_bg_opacity", 0.6, 0.6, 0.0, 1.0, 0.05};
   FloatSetting STATUS_TEXT_SIZE = {"status_text_size", 1.0, 1.0, 0.5, 2.0, 0.05};
   // How dark the frame bar's and the meters' background is, so text over a bright stage stays readable.
@@ -334,7 +335,7 @@ namespace Settings {
   FloatSetting UI_NOTE_BG = {"ui_note_bg", 0.84, 0.84, 0.0, 1.0, 0.05};
   bool g_saw_damage_bg = false;
 
-  std::array<FloatSetting *, 28> float_settings = {
+  std::array<FloatSetting *, 29> float_settings = {
       &BAR_CENTER_X_RATIO,    // 0
       &BAR_CENTER_Y_RATIO,    // 1
       &TENSION_LEFT_OFFSET,   // 2
@@ -363,6 +364,7 @@ namespace Settings {
       &UI_BAR_TEXT,           // 25
       &UI_DAMAGE_BG,          // 26
       &UI_NOTE_BG,            // 27
+      &FREE_CAMERA_FOV,       // 28
   };
 
   const std::filesystem::path WORKING_DIRECTORY = UE4SSProgram::get_program().get_working_directory();
@@ -489,7 +491,7 @@ namespace Settings {
 
   void resetLayout() {
     for (auto *f : float_settings)
-      if (f != &REWIND_DELAY_SECONDS && f != &REPLAY_ASSIST_SECONDS && f != &STATUS_BG_OPACITY && f != &STATUS_TEXT_SIZE && f->id_.rfind("ui_", 0) != 0) f->reset();  // positions only, not the look
+      if (f != &REWIND_DELAY_SECONDS && f != &REPLAY_ASSIST_SECONDS && f != &FREE_CAMERA_FOV && f != &STATUS_BG_OPACITY && f != &STATUS_TEXT_SIZE && f->id_.rfind("ui_", 0) != 0) f->reset();  // positions only, not the look
     saveConfig();
   }
 }
@@ -563,10 +565,11 @@ namespace {
   int g_online_by = 0;
   std::string g_online_by_id, g_online_by_name;
   int g_online_number = -1, g_online_type = 0, g_online_sit = 0, g_online_official = 0, g_online_cleared = 0, g_online_platform = 0;
+  int g_online_nexus = 0, g_online_vs_nexus = 0;
   constexpr int kOnlineSorts = 7;
   constexpr int kSituationTags[] = {0, 8, 9, 10, 7, 11};
   constexpr size_t kOnlineFirstFilter = 3;
-  constexpr size_t kOnlineFilters = 10;
+  constexpr size_t kOnlineFilters = 12;
   bool onlinePageRow() { return !combo_online::results().empty() || g_online_page > 0; }
   size_t onlineHead() { return kOnlineFirstFilter + kOnlineFilters + (onlinePageRow() ? 1 : 0); }
   const char* const kCharaNames[] = {"Sol", "Ky", "May", "Axl", "Chipp", "Potemkin", "Faust", "Millia", "Zato-1", "Ramlethal",
@@ -576,7 +579,7 @@ namespace {
   constexpr int kCharaCount = static_cast<int>(sizeof(kCharaNames) / sizeof(kCharaNames[0]));
   struct OnlineFilterRow { int* value; int count; };
   std::vector<OnlineFilterRow> onlineFilterRows() {
-    return {{&g_online_vs, kCharaCount + 1}, {&g_online_ver, 2}, {&g_online_type, 3},
+    return {{&g_online_nexus, 3}, {&g_online_vs, kCharaCount + 1}, {&g_online_vs_nexus, 3}, {&g_online_ver, 2}, {&g_online_type, 3},
             {&g_online_pos, 3}, {&g_online_gauge, 4}, {&g_online_sit, 6}, {&g_online_official, 2},
             {&g_online_by, g_online_by_id.empty() ? 5 : 6}, {&g_online_cleared, 2}, {&g_online_platform, 2}};
   }
@@ -600,11 +603,13 @@ namespace {
     std::vector<std::string> l;
     l.push_back(utf8(r.title.empty() ? L"No." + std::to_wstring(r.number) : r.title));
     l.push_back("No." + std::to_string(r.number) + "  " + utf8(versionName(r.version)) + "  by " + (r.author.empty() ? "?" : r.author));
+    l.push_back(std::string("Control type: ") + (r.nexus ? "Nexus" : "Classic") + " vs " + (r.vs_nexus ? "Nexus" : "Classic"));
     l.push_back(std::to_string(r.downloads) + " downloads \xC2\xB7 " + std::to_string(r.likes) + " likes \xC2\xB7 " + std::to_string(r.clear_rate) + "% clear");
     if (!r.stage.empty()) l.push_back("Stage: " + utf8(r.stage));
     if (!r.tags.empty()) l.push_back("Tags: " + utf8(r.tags));
     if (!r.comment.empty()) l.push_back("\"" + r.comment + "\"");
-    for (size_t i = 0; i < r.steps.size(); i++) l.push_back(std::to_string(i + 1) + ".  " + utf8(r.steps[i]));
+    int n = 0;
+    for (const auto& s : r.steps) l.push_back(s.empty() ? std::string() : std::to_string(++n) + ".  " + utf8(s));
     return l;
   }
   constexpr size_t kDetailActions = 4;  // back, try, keep, this player's combos
@@ -627,16 +632,18 @@ namespace {
     f.number = g_online_number;
     f.not_cleared = g_online_cleared == 1;
     f.own_platform = g_online_platform == 1;
+    f.chara_nexus = g_online_nexus - 1;
+    f.vs_nexus = g_online_vs_nexus - 1;
     const std::wstring why = combo_online::search(f, g_online_sort, g_online_page);
     g_search_status = why.empty() ? L"Searching Combo Maker..." : why;
     if (why.empty()) g_detail = -1;
   }
   std::string onlineLabel(const combo_online::Result& r) {
-    const std::string vs = r.vs_chara >= 0 && r.vs_chara < kCharaCount ? kCharaNames[r.vs_chara] : "anyone";
+    const std::string vs = (r.vs_chara >= 0 && r.vs_chara < kCharaCount ? kCharaNames[r.vs_chara] : "anyone") + std::string(r.vs_nexus ? " (Nexus)" : "");
     std::wstring t = r.title.empty() ? L"No." + std::to_wstring(r.number) : r.title;
     if (t.size() > 48) t = t.substr(0, 46) + L"...";
     const std::string dot = " \xC2\xB7 ";
-    return utf8(t) + dot + utf8(versionName(r.version)) + dot + std::to_string(r.steps.size()) + " steps" + dot + "vs " + vs + dot +
+    return utf8(t) + dot + utf8(versionName(r.version)) + dot + (r.nexus ? "Nexus" + dot : std::string()) + std::to_string(std::count_if(r.steps.begin(), r.steps.end(), [](const std::wstring& s) { return !s.empty(); })) + " steps" + dot + "vs " + vs + dot +
            std::to_string(r.likes) + " likes";
   }
   std::wstring versionName(int index);
@@ -1158,6 +1165,12 @@ namespace {
       swprintf_s(buf, L"%.1f s", setting.value);
       return buf;
     }
+    if (&setting == &Settings::FREE_CAMERA_FOV) {
+      if (setting.value <= 0) return L"Game's own";
+      wchar_t buf[16]{};
+      swprintf_s(buf, L"%.0f\u00B0", setting.value);
+      return buf;
+    }
     return formatMenuFloat(setting.value);
   }
 
@@ -1523,6 +1536,10 @@ namespace {
           rows.back().section = section;
           section = L"";
         }
+        hotkey(binds::FREE_CAMERA_WIDER);
+        rows.back().section = L"Free camera";
+        hotkey(binds::FREE_CAMERA_NARROWER);
+        rows.push_back({L"", L"Field of view", nullptr, &FREE_CAMERA_FOV});
       } else {
         rows.push_back({L"Rewind", L"Playback delay", nullptr, &REWIND_DELAY_SECONDS});
         rows.push_back({L"", L"Replay assist", nullptr, &REPLAY_ASSIST_SECONDS});
@@ -1602,15 +1619,17 @@ namespace {
       case binds::TRAINING_PLAYBACK: return "The game's own Playback button for the dummy, on a key or pad button of your choice.";
       case binds::TRAINING_RESET:    return "The game's own Reset Position, on a key or pad button of your choice.";
       case binds::ONLINE_VERSION:    return "Opens or closes StriveLabs Online: the battle version for Park and room matches. Not in training or replays.";
-      case binds::BOX_PAUSE:         return "Training and replays: holds the fight but keeps the game drawing, so the mouse and the editors still work. Press again to let it go.";
+      case binds::BOX_PAUSE:         return "Training and replays: holds the fight but keeps the game drawing, so the mouse and the editors still work. With the free camera on, this is what lets the keyboard move it (WASD, Q/E, R, arrows). Press again to let it go.";
       case binds::BOX_STEP:          return "Training and replays: with the fight held by Hold fight, goes one frame forward. Hold it to keep stepping.";
       case binds::STEP_BACK:         return "Replays: goes one frame back and holds the fight there. Hold it to keep stepping back.";
       case binds::TICK_BACK:         return "Replays: jumps back to the previous mark on the Timeline (the marks are one second apart) and holds the fight there.";
       case binds::TICK_FORWARD:      return "Replays: jumps forward to the next mark on the Timeline (the marks are one second apart) and holds the fight there.";
-      case binds::FREE_CAMERA:       return "Training and replays: a camera you move yourself. In training it works with or without the color editor.";
+      case binds::FREE_CAMERA:       return "Training and replays: a camera you move yourself. In training it works with or without the color editor. The mouse moves it anytime; the keyboard moves it only while the fight is held with Hold fight, or with the color editor open.";
       case binds::COLOR_EDITOR:      return "Training: opens and closes the color editor.";
       case binds::BOX_EDITOR:        return "Training: opens and closes Script & boxes (each fighter's move, boxes and script).";
       case binds::RELOAD_SCRIPT:     return "Script & boxes: loads every move and shared routine that came from a .bbs file again, after you changed the files outside the game.";
+      case binds::FREE_CAMERA_WIDER:  return "With the free camera on: widens its view by 5 degrees. Hold it to keep going. Sets Field of view below.";
+      case binds::FREE_CAMERA_NARROWER: return "With the free camera on: narrows its view by 5 degrees, like zooming in. Hold it to keep going. Sets Field of view below.";
       case binds::HIDE_HUD:          return "Hides the game's own HUD and every StriveLabs window and overlay, for screenshots and recording. Press it again to bring them back. Hitboxes keep their own key.\nAn option on the Appearance page keeps the editor panels usable while it is on.";
       default: return "";
     }
@@ -1672,6 +1691,7 @@ namespace {
       {"timeline_replay_startup", "Yes: every replay starts with the timeline window open and its jumps on, whatever Timeline window says. Closing the window hides it for that replay. Changes count from the next replay."},
       {"ui_scale_timeline", "The size of the timeline window."},
       {"rewind_delay_seconds", "After Rewind, the fight stays paused this long. Training and replays. Not used with Replay Assist."},
+      {"free_camera_fov", "The free camera's field of view, in degrees across the screen. Game's own keeps the view the game had when the camera was turned on."},
       {"replay_assist_seconds", "While taking over, Rewind goes back at least this much earlier. The replay plays both sides, then hands you control."},
       {"status_line", "A line saying replay or training, the rewind point, Replay Assist and who you're taking over."},
       {"status_bg_opacity", "How dark the status line's background is."},
@@ -2889,10 +2909,14 @@ void ModMenu::buildView() {
       r.arrows = true; r.choice = g_online_sort; out.push_back(r); }
     { MenuRowView r; r.kind = MenuRowView::Kind::Field; r.label = "Combo number"; r.tip = "Finds one combo by its number. Leave it empty to search with the filters below.";
       r.value = g_online_number > 0 ? std::to_string(g_online_number) : std::string(); out.push_back(r); }
-    { MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Opponent"; r.section = "Filters"; r.tip = "Only combos made against this character.";
+    { MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Control type"; r.section = "Filters"; r.tip = "Only combos made with this control type for your character.";
+      r.choices = {"Any", "Classic", "Nexus"}; r.choice = g_online_nexus; out.push_back(r); }
+    { MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Opponent"; r.tip = "Only combos made against this character.";
       r.choices.push_back("Anyone");
       for (int k = 0; k < kCharaCount; k++) r.choices.push_back(kCharaNames[k]);
       r.choice = g_online_vs; out.push_back(r); }
+    { MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Opponent control type"; r.tip = "Only combos made against an opponent on this control type.";
+      r.choices = {"Any", "Classic", "Nexus"}; r.choice = g_online_vs_nexus; out.push_back(r); }
     { MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Version"; r.tip = "Any battle version, or only combos made on the current one.";
       r.choices = {"Any", "Current only"}; r.choice = g_online_ver; out.push_back(r); }
     { MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Type"; r.tip = "Only combos, or only setplay recipes.";
@@ -3068,6 +3092,13 @@ int ModMenu::oldRiscDamage() const { return Settings::OLD_RISC_DAMAGE.value; }
 bool ModMenu::crossupEnabled() const { return Settings::CROSSUP_ENABLED.value; }
 double ModMenu::rewindDelaySeconds() const { return Settings::REWIND_DELAY_SECONDS.value; }
 double ModMenu::replayAssistSeconds() const { return Settings::REPLAY_ASSIST_SECONDS.value; }
+double ModMenu::freeCameraFov() const { return Settings::FREE_CAMERA_FOV.value; }
+void ModMenu::nudgeFreeCameraFov(int dir, double from) {
+  auto& f = Settings::FREE_CAMERA_FOV;
+  const double start = f.value > 0 ? f.value : std::round(from / f.step) * f.step;
+  const double to = std::clamp(start + dir * f.step, f.step, f.max_value);
+  if (to != f.value) { f.value = to; g_number_unsaved = GetTickCount64(); }
+}
 
 int ModMenu::pauseType() const { return Settings::PAUSE_TYPE.value; }
 

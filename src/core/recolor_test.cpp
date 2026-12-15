@@ -10869,6 +10869,8 @@ namespace {
   std::atomic<float> g_tag_x{-1.0f}, g_tag_y{-1.0f};  // the selection on screen (0..1), -1 none
   float g_cam_pose[12] = {};  // location, forward, right, up of the camera as last set
   float g_cam_fov = 65.0f;    // horizontal
+  float g_cam_game_fov = 65.0f;
+  std::atomic<float> g_fov_want{0.0f};
   // Flying to the selection: aim (its place from the mapping), or else settle and probe (a scan of the selection
   // alone finds it on screen), then move there.
   enum class Focus { Idle, Aim, Settle, Probe, Move } g_focus = Focus::Idle;
@@ -13116,6 +13118,9 @@ void scanResult(int id, int screen_w, int screen_h, std::vector<ScanSample>& sam
   g_scan_done = true;
 }
 bool freeCameraKeys() { return g_cam_keys; }
+bool freeCameraOn() { return g_cam.on; }
+float freeCameraFovNow() { return g_cam_fov; }
+void setFreeCameraFov(float deg) { g_fov_want = deg; }
 void overlayFrame(bool typing, int screen_w, int screen_h) {
   g_typing = typing;
   if (screen_w > 0 && screen_h > 0) g_aspect = static_cast<float>(screen_w) / static_cast<float>(screen_h);
@@ -15261,6 +15266,15 @@ void toggleCamera() {
 }
 // The camera, put where its pose says (around the pivot, relative to the fighter's feet)
 void placeCamera(const Vec& feet) {
+  {
+    const float want = g_fov_want.load();
+    const float fov = want > 0.0f ? want : g_cam_game_fov;
+    if (fov != g_cam_fov && !g_scan_on && g_mapping == nullptr && !setupRunning()) {
+      g_cam_fov = fov;
+      if (!g_view_hooked && g_cam_actor)
+        if (auto* comp = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(g_cam_actor) + 0x230)) *reinterpret_cast<float*>(comp + 0x208) = g_cam_fov;
+    }
+  }
   const Vec pivot{feet.x + g_cam.pivot[0], feet.y + g_cam.pivot[1], feet.z + g_cam.pivot[2]};
   const float y = g_cam.yaw / 57.2958f, pt = g_cam.pitch / 57.2958f;
   const Vec loc{pivot.x + g_cam.dist * std::cos(pt) * std::cos(y), pivot.y + g_cam.dist * std::cos(pt) * std::sin(y), pivot.z + g_cam.dist * std::sin(pt)};
@@ -15391,6 +15405,8 @@ static void afterBattleUpdateBody(bool camera_only) {
     g_cam.pivot[1] = pov[1] + fwd[1] * depth - feet.y;
     g_cam.pivot[2] = pov[2] + fwd[2] * depth - feet.z;
     g_cam_fov = pov[6] > 5.0f && pov[6] < 140.0f ? pov[6] : 65.0f;
+    g_cam_game_fov = g_cam_fov;
+    if (const float want = g_fov_want.load(); want > 0.0f) g_cam_fov = want;
     if (!g_view_hooked)
       if (auto* comp = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(g_cam_actor) + 0x230)) {
         *reinterpret_cast<float*>(comp + 0x208) = g_cam_fov;

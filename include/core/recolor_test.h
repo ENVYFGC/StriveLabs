@@ -238,6 +238,9 @@ namespace recolor_test {
   void cameraInput(float dx, float dy, float wheel);
   void cameraPan(float dx, float dy);  // right drag moves what the camera looks at
   bool freeCameraKeys();               // the free camera owns WASD, Q/E, R and the arrows
+  bool freeCameraOn();
+  float freeCameraFovNow();
+  void setFreeCameraFov(float deg);
   void toggleCamera();                 // the Free camera bind (game thread): the editor's camera, or with it closed one of its own
   bool gameCameraPov(float out[7], const void** manager);
   void gameCameraPutBack();

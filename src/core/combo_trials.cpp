@@ -5,10 +5,12 @@
 #include "sigscan.h"
 #include "bake_core.h"
 #include "pak_mount.h"
+#include "script_pak.h"
 
 #include <Unreal/FMemory.hpp>
 #include <polyhook2/Detour/x64Detour.hpp>
 #include "arcsys.h"  // after polyhook: the game structs' macros upset it
+#include "bbscript.h"
 #include <atomic>
 #include <fstream>
 #include <memory>
@@ -32,6 +34,7 @@
 //  - Combo Maker keeps its combos in the save data, each in a 0x5C30-byte block
 //    with the very same per-step fields, which is what the game's own Load copies.
 //  - Refreshing the recipe redraws the trial panel and resets progress.
+namespace bbscript { extern short* instruction_sizes; }
 namespace combo_trials {
 void placeAsSet();
 namespace {
@@ -54,11 +57,12 @@ namespace {
   constexpr ListDef kLists[] = {{0x1758CE0, 10}, {0x17926C0, 100}, {0x1C12C40, 500}};
   constexpr int kCreatedList = 2;
   constexpr size_t kBlock = 0x5C30;
+  constexpr uint8_t kNexusBit = 2;
   constexpr int kMaxSteps = 64, kPanelRows = 32;
 
   // In a Combo Maker block
   constexpr size_t kNumber = 0x08, kCreator = 0x2A, kTitle = 0x86, kVersion = 0xF0, kChara = 0xF4,
-                   kMatchCond = 0x148, kMatchName = 0x248, kShowName = 0xA48, kShowCond = 0x1288;
+                   kNexus = 0x10C, kDummyNexus = 0x10D, kMatchCond = 0x148, kMatchName = 0x248, kShowName = 0xA48, kShowCond = 0x1288;
   // In the recipe object
   constexpr size_t rMatchName = 0x2558, rMatchCond = 0x2568, rShowName = 0x2578, rProgress = 0x2588,
                    rFlag = 0x2598, rShowCond = 0x25A8, rDone = 0x25B8, rStamp = 0x25C8, rSeparator = 0x25D0,
@@ -202,10 +206,10 @@ namespace {
   bool g_was_in_lobby = false;
   unsigned long long g_lobby_since = 0;  // when the lobby was first seen, 0 = not in one
   uint8_t gameMode() { return g_common && *g_common ? at<uint8_t>(*g_common + 0x2F0) : 0; }
-  int lobbyField() { return g_common && *g_common ? at<int32_t>(*g_common + 0xAD8) : 0; }
+  int lobbyField() { return g_common && *g_common ? at<int32_t>(*g_common + 0xAE0) : 0; }
   bool inOnlineLobby() {
     const int t = lobbyField();
-    return (t == 2 || t == 3) && at<int32_t>(*g_common + 0xB68) == 1;
+    return (t == 2 || t == 3) && at<int32_t>(*g_common + 0xB70) == 1;
   }
 
   int versionAsked() {
@@ -258,11 +262,30 @@ namespace {
       if (code == kFirstCodes[i]) return kFirst[i];
     return 0;
   }
-  bool keepToday(const GameStr* name) {
+  bool nexusOn(const std::string& c) {
+    if (!g_common || !*g_common) return false;
+    for (int side = 0; side < 2; side++) {
+      const uintptr_t e = at<uintptr_t>(*g_common + 0x4D0 + static_cast<size_t>(side) * 8);
+      if (!e || !at<uint8_t>(e + 0x29)) continue;
+      const int chara = at<uint8_t>(e + 0x2A);
+      if (chara < static_cast<int>(std::size(kFirstCodes)) && c == kFirstCodes[chara]) return true;
+    }
+    return false;
+  }
+  bool keepToday(const GameStr* name, bool nexus_file = false) {
     const int in_use = g_version_in_use.load(std::memory_order_relaxed);
     if (in_use <= 0 || gameMode() != 8) return false;
     const std::string c = chrCode(name);
     if (c.empty()) return false;
+    if (nexus_file || nexusOn(c)) {
+      bool first = false;
+      {
+        std::lock_guard<std::mutex> lk(g_today_m);
+        if (g_today_asked.size() < 48 && std::find(g_today_asked.begin(), g_today_asked.end(), c) == g_today_asked.end()) { g_today_asked.push_back(c); first = true; }
+      }
+      if (first) COMBO_LOG("battle version: " + c + " is on Nexus, which no old version has, so it runs on today's script and box files");
+      return true;
+    }
     if (firstVersionOf(c) > in_use) {
       bool first = false;
       {
@@ -289,7 +312,7 @@ namespace {
   }
   struct Today {
     bool on;
-    explicit Today(const GameStr* name) : on(keepToday(name)) { if (on) t_today++; }
+    explicit Today(const GameStr* name, bool nexus_file = false) : on(keepToday(name, nexus_file)) { if (on) t_today++; }
     ~Today() { if (on) t_today--; }
   };
   std::atomic<unsigned> g_load_no{0};
@@ -308,17 +331,17 @@ namespace {
     if (it->second.state != state) it->second.state = -1;
   }
   using Path2_t = void* (*)(void*, const GameStr*);
-  using Path4_t = void* (*)(void*, const GameStr*, bool, int);
+  using Path4_t = void* (*)(void*, const GameStr*, bool, int, uint8_t);
   using PathList_t = void* (*)(void*, void*, void*, void*);
   Path2_t orig_PathAdv = nullptr, orig_PathCol = nullptr;
   Path4_t orig_PathBbs = nullptr;
   PathList_t orig_PathList = nullptr;
   void* hook_PathAdv(void* out, const GameStr* name) { Today t(name); return orig_PathAdv(out, name); }
   void* hook_PathCol(void* out, const GameStr* name) { Today t(name); return orig_PathCol(out, name); }
-  void* hook_PathBbs(void* out, const GameStr* name, bool ef, int kind) {
-    Today t(name);
+  void* hook_PathBbs(void* out, const GameStr* name, bool ef, int kind, uint8_t nexus) {
+    Today t(name, kind == 0 && (nexus & kNexusBit));
     noteFiles(name);
-    return orig_PathBbs(out, name, ef, kind);
+    return orig_PathBbs(out, name, ef, kind, nexus);
   }
   void* hook_PathList(void* self, void* a, void* b, void* c) {
     Today t(self ? reinterpret_cast<const GameStr*>(static_cast<const uint8_t*>(self) + 8) : nullptr);
@@ -521,7 +544,7 @@ namespace {
   std::filesystem::path g_stock_dir;
   int g_stock_order = 500000;
   std::vector<bake::PakFile> g_shadowed;
-  struct Before { bool valid = false; int opponent = -1, version = 0; uint8_t stage = 0; uint32_t bgm = 0; uint8_t color[2] = {}; } g_before;
+  struct Before { bool valid = false; int opponent = -1, version = 0; uint8_t stage = 0; uint32_t bgm = 0; uint8_t color[2] = {}; bool nexus[2] = {}; } g_before;
   using Getter_t = void* (*)();
   using Select_t = void (*)(void*, int, int, bool);
   using Bgm_t = int (*)(int, int);
@@ -558,7 +581,10 @@ namespace {
     s.stage = at<uint8_t>(gc + 0x370);
     s.bgm = at<uint32_t>(gc + 0x37C);
     for (int i = 0; i < 2; i++)
-      if (const uintptr_t e = at<uintptr_t>(gc + 0x4D0 + static_cast<size_t>(i) * 8)) s.color[i] = at<uint8_t>(e + 0x2B);
+      if (const uintptr_t e = at<uintptr_t>(gc + 0x4D0 + static_cast<size_t>(i) * 8)) {
+        s.color[i] = at<uint8_t>(e + 0x2B);
+        s.nexus[i] = at<uint8_t>(e + 0x29) != 0;
+      }
     return s;
   }
 
@@ -588,6 +614,99 @@ namespace {
     for (const bake::PakFile& f : files) names += (names.empty() ? "" : ", ") + f.name.substr(f.name.rfind('/') + 1);
     COMBO_LOG(std::string("combo trials: ") + what + (ok ? ": mounted at order " : ": NOT mounted, order ") + std::to_string(order) + ": " + names);
     return ok;
+  }
+
+  std::string cmnFolder(int version) {
+    std::vector<std::wstring> folders;
+    if (version <= 0 || !pak_mount::listDirs(L"../../../RED/Content/Chara/CMN/Common/Data", folders)) return {};
+    std::vector<std::string> names;
+    for (const std::wstring& f : folders) {
+      std::string n;
+      for (wchar_t c : f.substr(f.find_last_of(L"/\\") + 1)) n += static_cast<char>(c);
+      if (n.size() == 3 && std::all_of(n.begin(), n.end(), [](char c) { return c >= '0' && c <= '9'; })) names.push_back(n);
+    }
+    std::sort(names.begin(), names.end());
+    return static_cast<size_t>(version) <= names.size() ? names[static_cast<size_t>(version) - 1] : std::string();
+  }
+  std::vector<script_pak::Block> nexusRoutines(const std::vector<uint8_t>& uexp, const short* sizes, int max_op) {
+    std::vector<script_pak::Block> out;
+    if (uexp.size() < 0x3C) return out;
+    const uint8_t* P = uexp.data() + 0x34;
+    const size_t n = uexp.size() - 0x38;
+    uint32_t count = 0;
+    std::memcpy(&count, P, 4);
+    size_t p = 4 + static_cast<size_t>(count) * 36, start = 0;
+    if (count == 0 || count > 8000 || p > n) return out;
+    std::string name;
+    bool in = false;
+    while (p + 4 <= n) {
+      int32_t op = 0;
+      std::memcpy(&op, P + p, 4);
+      const int s = op >= 0 && op < max_op ? sizes[op] : 0;
+      if (s < 4 || p + static_cast<size_t>(s) > n) break;
+      if (op == 15 && s >= 36) {
+        size_t len = 0;
+        while (len < 32 && P[p + 4 + len]) len++;
+        name.assign(reinterpret_cast<const char*>(P + p + 4), len);
+        in = name.rfind("cmn_Stylish_", 0) == 0;
+        start = p;
+      }
+      p += static_cast<size_t>(s);
+      if (op == 16 && in) {
+        out.push_back({15, name, script_pak::Bytes(P + start, P + p), true});
+        in = false;
+      }
+    }
+    return out;
+  }
+  std::vector<std::string> g_cmn_nexus_folders;
+  int g_cmn_nexus_tried = 0, g_cmn_nexus_seen = 0;
+  unsigned long long g_cmn_nexus_since = 0;
+  void cmnNexusTick() {
+    const int v = g_version_in_use.load();
+    if (v != g_cmn_nexus_seen) {
+      g_cmn_nexus_seen = v;
+      g_cmn_nexus_since = GetTickCount64();
+      return;
+    }
+    if (v <= 0 || v == g_cmn_nexus_tried || GetTickCount64() - g_cmn_nexus_since < 1500 || gameMode() != 8 || !pak_mount::found() || !bbscript::instruction_sizes) return;
+    g_cmn_nexus_tried = v;
+    const std::string folder = cmnFolder(v);
+    if (folder.empty()) {
+      COMBO_LOG("battle version: no CMN folder found for version " + std::to_string(v) + ", the Nexus routines aren't added");
+      return;
+    }
+    if (std::find(g_cmn_nexus_folders.begin(), g_cmn_nexus_folders.end(), folder) != g_cmn_nexus_folders.end()) return;
+    const std::wstring dir = L"../../../RED/Content/Chara/CMN/Common/Data/", wf(folder.begin(), folder.end());
+    std::vector<uint8_t> today, old_e, old_a;
+    if (!pak_mount::readFile(dir + L"BBS_CMNEF.uexp", today) || !pak_mount::readFile(dir + wf + L"/BBS_CMNEF_" + wf + L".uexp", old_e) ||
+        !pak_mount::readFile(dir + wf + L"/BBS_CMNEF_" + wf + L".uasset", old_a)) {
+      COMBO_LOG("battle version: the CMN files for " + folder + " couldn't be read, the Nexus routines aren't added");
+      g_cmn_nexus_folders.push_back(folder);
+      return;
+    }
+    const int max_op = static_cast<int>(bbscript::opcode::MAX);
+    const std::vector<script_pak::Block> add = nexusRoutines(today, bbscript::instruction_sizes, max_op);
+    if (add.empty()) {
+      COMBO_LOG("battle version: today's CMN has no cmn_Stylish_ routines, nothing added for " + folder);
+      g_cmn_nexus_folders.push_back(folder);
+      return;
+    }
+    script_pak::Result r;
+    std::string err;
+    if (!script_pak::rebuild(old_e, old_a, bbscript::instruction_sizes, max_op, add, {}, r, err)) {
+      COMBO_LOG("battle version: the " + folder + " CMN couldn't be rebuilt with the Nexus routines: " + err);
+      g_cmn_nexus_folders.push_back(folder);
+      return;
+    }
+    std::string names, left;
+    for (const script_pak::Block& b : add) names += (names.empty() ? "" : ", ") + b.name;
+    for (const std::string& l : r.left_out) left += (left.empty() ? "" : "; ") + l;
+    COMBO_LOG("battle version: version " + std::to_string(v) + " is CMN folder " + folder + "; " + std::to_string(r.blocks) + " of " + std::to_string(add.size()) + " Nexus routines added from today's CMN (" + names + ")" +
+              (left.empty() ? std::string() : ", left out: " + left));
+    if (r.blocks <= 0) { g_cmn_nexus_folders.push_back(folder); return; }
+    const std::string rel = "RED/Content/Chara/CMN/Common/Data/" + folder + "/BBS_CMNEF_" + folder;
+    if (mountTrialPak({{rel + ".uexp", r.uexp}, {rel + ".uasset", r.uasset}}, ("the " + folder + " CMN with the Nexus routines").c_str())) g_cmn_nexus_folders.push_back(folder);
   }
 
   int stockOn(const std::vector<std::string>& chrs) {
@@ -633,6 +752,11 @@ namespace {
     return ok;
   }
 
+  bool sideNexus(uintptr_t gc, int side) {
+    const uintptr_t e = at<uintptr_t>(gc + 0x4D0 + static_cast<size_t>(side & 1) * 8);
+    return e && at<uint8_t>(e + 0x29) != 0;
+  }
+
   bool reloadWith(int opponent) {
     if (!g_req_ctor || !g_side_fill || !g_submit || !g_common || !*g_common || gameMode() != 8) return false;
     alignas(16) uint8_t req[0x100] = {};
@@ -643,8 +767,8 @@ namespace {
     const uintptr_t entry = at<uintptr_t>(gc + 0x4D0 + static_cast<size_t>(me) * 8);
     if (!entry) return false;
     const int mine = at<uint8_t>(entry + 0x2A);
-    g_side_fill(&ctx, me, mine, false);
-    g_side_fill(&ctx, me ^ 1, opponent, false);
+    g_side_fill(&ctx, me, mine, sideNexus(gc, me));
+    g_side_fill(&ctx, me ^ 1, opponent, sideNexus(gc, me ^ 1));
     const uintptr_t r = reinterpret_cast<uintptr_t>(req);
     int32_t& my_color = at<int32_t>(r + 0xC + static_cast<size_t>(me) * 0x48 + 4);
     int32_t& their_color = at<int32_t>(r + 0xC + static_cast<size_t>(me ^ 1) * 0x48 + 4);
@@ -702,7 +826,7 @@ namespace {
       at<int32_t>(slot + 8) = 0;
       at<int32_t>(slot + 0xC) = 0;
       at<int32_t>(slot + 0x10) = 2;
-      at<uint8_t>(slot + 0x14) = 0;
+      at<uint8_t>(slot + 0x14) = at<uint8_t>(b + (player ? kNexus : kDummyNexus)) ? kNexusBit : 0;
       for (int extra = 1; extra < 3; extra++) {
         const uintptr_t x = slot + static_cast<size_t>(extra) * 0x18;
         at<int32_t>(x) = nobody;
@@ -747,8 +871,8 @@ namespace {
     if (!entry) return false;
     const int mine = at<uint8_t>(entry + 0x2A);
     const int opponent = was.valid && dummyValid(was.opponent) ? was.opponent : charaAt(true);
-    g_side_fill(&ctx, me, mine, false);
-    g_side_fill(&ctx, me ^ 1, opponent, false);
+    g_side_fill(&ctx, me, mine, was.valid ? was.nexus[me] : sideNexus(gc, me));
+    g_side_fill(&ctx, me ^ 1, opponent, was.valid ? was.nexus[me ^ 1] : sideNexus(gc, me ^ 1));
     const uintptr_t r = reinterpret_cast<uintptr_t>(req);
     {
       const int32_t my_color = at<int32_t>(r + 0xC + static_cast<size_t>(me) * 0x48 + 4);
@@ -844,6 +968,7 @@ std::wstring record(int& version) {
   const int mine = charaAt(false), opp = charaAt(true);
   if (!dummyValid(mine) || !dummyValid(opp)) return L"The fight isn't ready, press Record again";
   if (const int oldest = oldestVersion(); oldest > 0 && v < oldest) return L"One of the two fighters wasn't in the game on that version";
+  if (v < today && (sideNexus(*g_common, 0) || sideNexus(*g_common, 1))) return L"Nexus isn't on old versions: record on the current version, or pick Classic";
   uintptr_t gc = *g_common;
   const int me = at<uint8_t>(gc + 0x2F4) & 1;
   const uintptr_t entry = at<uintptr_t>(gc + 0x4D0 + static_cast<size_t>(me) * 8);
@@ -860,8 +985,8 @@ std::wstring record(int& version) {
   alignas(16) uint8_t req[0x100] = {};
   g_req_ctor(req);
   struct { uintptr_t* gc; void* req; } ctx{&gc, req};
-  g_side_fill(&ctx, me, at<uint8_t>(entry + 0x2A), false);
-  g_side_fill(&ctx, me ^ 1, opp, false);
+  g_side_fill(&ctx, me, at<uint8_t>(entry + 0x2A), sideNexus(gc, me));
+  g_side_fill(&ctx, me ^ 1, opp, sideNexus(gc, me ^ 1));
   const uintptr_t r = reinterpret_cast<uintptr_t>(req);
   {
     const int32_t my_color = at<int32_t>(r + 0xC + static_cast<size_t>(me) * 0x48 + 4);
@@ -895,6 +1020,7 @@ bool recording() { return g_create && nativeFight(); }
 bool nativeFight() { return g_native && g_common && *g_common && gameMode() == 0x1A && asw_engine::get(); }
 
 void nativeTick() {
+  cmnNexusTick();
   if (g_mode_want >= 0 && g_common && *g_common) {
     const uintptr_t gc = *g_common;
     if (!asw_engine::get()) {
@@ -1105,9 +1231,10 @@ void setOldRiscDamage(int mode) {
 void setKeepToday(bool on) { g_keep_today = on && g_today_hooks; }
 bool keepTodayOn() { return g_keep_today.load(std::memory_order_relaxed) && g_today_hooks; }
 bool trainingOld() { return g_version_in_use.load(std::memory_order_relaxed) > 0 && gameMode() == 8; }
+bool nexusSide(int side) { return g_common && *g_common && sideNexus(*g_common, side); }
 bool runsToday(const std::string& chr) {
   const int in_use = g_version_in_use.load(std::memory_order_relaxed);
-  return in_use > 0 && gameMode() == 8 && g_today_hooks && firstVersionOf(chr) > in_use;
+  return in_use > 0 && gameMode() == 8 && g_today_hooks && (firstVersionOf(chr) > in_use || nexusOn(chr));
 }
 void setEditedChars(const std::vector<std::string>& chars) {
   std::lock_guard<std::mutex> lk(g_today_m);

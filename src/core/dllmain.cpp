@@ -11,7 +11,8 @@
 namespace crash_log { void install(const std::filesystem::path& dir); }
 namespace select_memory { void init(const std::filesystem::path& dir); void save(); }
 namespace recolor_test { void init(const std::filesystem::path& dir); void update(bool round_started); void afterBattleUpdate(); void battleGone(); void menuUpdate(bool in_fight); void menuRelease(); bool isOpen(); bool holdsFight(); bool setupRunning();
-                         void toggleCamera(); bool gameCameraPov(float out[7], const void** manager = nullptr); void gameCameraPutBack(); bool soloCamera(); void soloCameraOff(); void replayCamera(); void toggle(); void outsideTraining(); }
+                         void toggleCamera(); bool gameCameraPov(float out[7], const void** manager = nullptr); void gameCameraPutBack(); bool soloCamera(); void soloCameraOff(); void replayCamera(); void toggle(); void outsideTraining();
+                         bool freeCameraOn(); float freeCameraFovNow(); void setFreeCameraFov(float deg); }
 #include "box_editor.h"
 #include "shot_tools.h"
 #include "menu.h"
@@ -141,6 +142,49 @@ uint32_t hook_KeyConfigLookup(int pad, int entry, int set)
         else if (entry == 0xD) mask |= g_training_press & kFakeReset;
     }
     return mask;
+}
+
+using funcOnlineUsersDone_t = void (*)(void* self, int local_user, bool ok, void* list);
+funcOnlineUsersDone_t orig_OnlineUsersDone = nullptr;
+PLH::x64Detour* OnlineUsersDone_Detour = nullptr;
+
+static bool onlineUserKnown(const uint8_t* sub, int local_user)
+{
+    if (*reinterpret_cast<const int32_t*>(sub + 0xDA0) == *reinterpret_cast<const int32_t*>(sub + 0xDCC)) return false;
+    const int32_t* hash = *reinterpret_cast<int32_t* const*>(sub + 0xDD8);
+    if (!hash) hash = reinterpret_cast<const int32_t*>(sub + 0xDD0);
+    const int64_t size = *reinterpret_cast<const int32_t*>(sub + 0xDE0);
+    const uint8_t* items = *reinterpret_cast<uint8_t* const*>(sub + 0xD98);
+    int32_t at = hash[(size - 1) & static_cast<int64_t>(local_user)];
+    for (int guard = 0; at != -1 && guard < 4096; guard++)
+    {
+        const uint8_t* item = items + static_cast<int64_t>(at) * 32;
+        if (*reinterpret_cast<const int32_t*>(item) == local_user) return true;
+        at = *reinterpret_cast<const int32_t*>(item + 0x18);
+    }
+    return false;
+}
+
+void hook_OnlineUsersDone(void* self, int local_user, bool ok, void* list)
+{
+    const uint8_t* sub = self ? *static_cast<uint8_t* const*>(self) : nullptr;
+    if (ok && sub && list)
+    {
+        const auto* l = static_cast<const uint8_t*>(list);
+        if ((*reinterpret_cast<const int32_t*>(l + 8) > 0 || *reinterpret_cast<const int32_t*>(l + 0x18) > 1) && !onlineUserKnown(sub, local_user))
+        {
+            static bool said = false;
+            if (!said)
+            {
+                said = true;
+                COMBO_LOG("online: the game's Epic user list answered for local user " + std::to_string(local_user)
+                          + ", who is no longer signed in there; passed on as failed instead of crashing");
+            }
+            orig_OnlineUsersDone(self, local_user, false, list);
+            return;
+        }
+    }
+    orig_OnlineUsersDone(self, local_user, ok, list);
 }
 
 using funcKeyJustPressed_t = bool (*)(void* controller, uint32_t mask);
@@ -623,6 +667,9 @@ void hook_UpdateBattle(AREDGameState_Battle* GameState, float DeltaTime)
     if (keybindings.takeAction(binds::TICK_BACK) && game_state.checkModeReplay()) ReplayManager::instance().stepTick(-1);
     if (keybindings.takeAction(binds::TICK_FORWARD) && game_state.checkModeReplay()) ReplayManager::instance().stepTick(1);
     if (keybindings.takeAction(binds::FREE_CAMERA) && held_modes) recolor_test::toggleCamera();  // (with or without the color editor)
+    if (keybindings.takeAction(binds::FREE_CAMERA_WIDER) && recolor_test::freeCameraOn()) ModMenu::instance().nudgeFreeCameraFov(1, recolor_test::freeCameraFovNow());
+    if (keybindings.takeAction(binds::FREE_CAMERA_NARROWER) && recolor_test::freeCameraOn()) ModMenu::instance().nudgeFreeCameraFov(-1, recolor_test::freeCameraFovNow());
+    recolor_test::setFreeCameraFov(static_cast<float>(ModMenu::instance().freeCameraFov()));
     if (keybindings.takeAction(binds::COLOR_EDITOR) && game_state.checkModeTraining()) recolor_test::toggle();
     if (keybindings.takeAction(binds::BOX_EDITOR) && game_state.checkModeTraining()) box_editor::toggle();
     if (keybindings.takeAction(binds::RELOAD_SCRIPT) && game_state.checkModeTraining()) box_editor::reloadMoveFiles();
@@ -1246,6 +1293,18 @@ public:
         }
         catch (...) {}
 
+        bool online_guard = false;
+        try
+        {
+            const uint64_t OnlineUsersDone_Addr = sigscan::get().scan(
+                "\x40\x55\x56\x41\x56\x41\x57\x48\x8D\xAC\x24\x38\xF0\xFF\xFF\xB8\xC8\x10\x00\x00\xE8\x00\x00\x00\x00\x48\x2B\xE0\x48\x8B\x05\x00\x00\x00\x00\x48\x33\xC4\x48\x89\x85\xB0\x0F\x00\x00\x48\x63\xF2\x4D\x8B\xF9\x4C\x8B\xF1\x45\x84\xC0\x0F\x84\xE3\x01\x00\x00\x41\x83\x79\x08\x00\x7F\x0B\x41\x83\x79\x18\x01\x0F\x8E\xD1\x01\x00\x00\x4C\x8B\x09\x48\x89\x9C\x24\x00\x11\x00\x00\x48\x89\xBC\x24\xC0\x10\x00\x00\x33\xFF\x41\x8B\x81\xA0\x0D\x00\x00\x41\x3B\x81\xCC\x0D\x00\x00\x74\x57\x49\x63\x91\xE0\x0D\x00\x00\x4D\x8D\x81\xD0\x0D\x00\x00\x49\x8B\x48\x08\x48\xFF\xCA\x48\x23\xD6\x48\x85\xC9\x4C\x0F\x45\xC1\x41\x8B\x04\x90",
+                "xxxxxxxxxxxxxxxxxxxxx????xxxxxx????xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+            OnlineUsersDone_Detour = new PLH::x64Detour(OnlineUsersDone_Addr, reinterpret_cast<uint64_t>(&hook_OnlineUsersDone),
+                                                        reinterpret_cast<uint64_t*>(&orig_OnlineUsersDone));
+            online_guard = OnlineUsersDone_Detour->hook();
+        }
+        catch (...) {}
+
         ASWInitFunctions();
         bbscript::BBSInitializeFunctions();  // frame bar countdown; turns itself off if not found
         keybindings.loadButtons();
@@ -1256,6 +1315,7 @@ public:
         log_started = true;
         COMBO_LOG("StriveLabs loaded");
         if (!training_hook) COMBO_LOG("training binds: button config lookup not found");
+        COMBO_LOG(online_guard ? "online: Epic user list guard on" : "online: Epic user list guard not found, the game's own crash after a sign-out stays");
         COMBO_LOG(bbscript::scriptReaderAvailable() ? "countdown: script reader ready" : "countdown: script reader not found, recovery countdown off");
         combo_trials::init(working_dir);
         handshake::install();
