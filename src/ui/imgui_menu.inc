@@ -842,7 +842,7 @@ namespace menu_ui {
   ImVec4 bar_rect(0, 0, 0, 0);   // x, y, w, h of the frame bar window this frame
   int bar_frame = -1;            // ImGui frame the bar was drawn on
 
-  void draw_framebar(bool interactive, bool hide_decorations, int title_mode, int panel_mode) {
+  void draw_framebar(bool interactive, bool hide_decorations, int title_mode, int panel_mode, bool centered) {
     use(E_BAR);
     imgui_overlay::FrameBarView fb;
     std::string info[2];
@@ -855,7 +855,16 @@ namespace menu_ui {
     ImGuiIO& io = ImGui::GetIO();
     const ImVec2 def_size(1660 * S, 150 * S);
     const float lh = f_framebar_stats->FontSize + 4 * S;
-    Frame f = begin_window("Frame bar##sl_bar", "Frame bar",
+    const char* id = "Frame bar##sl_bar";
+    static bool held = false;
+    const ImGuiWindow* win = ImGui::FindWindowByName(id);
+    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && win && ImGui::GetCurrentContext()->HoveredWindow == win) held = true;
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) held = false;
+    // Like snapped meters, wait for the drag/resize to finish. The pivot uses
+    // the current width, while Y stays at the height chosen by the user.
+    if (centered && !held && win && g_win[id].gen == g_layout_gen)
+      ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, win->Pos.y), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+    Frame f = begin_window(id, "Frame bar",
                            ImVec2(io.DisplaySize.x * 0.5f - def_size.x * 0.5f, io.DisplaySize.y * 0.8f - def_size.y * 0.5f),
                            def_size, ImVec2(360 * S, HEAD * S + 2 * lh + (fb.inputs ? 220 : 60) * S), interactive, BAR_BG, hide_decorations, f_bar_title, title_mode, panel_mode);
     if (f.closed) ModMenu::instance().click(MenuClick{MenuClick::Type::BarWindow, 0, 0});
@@ -6609,7 +6618,7 @@ namespace menu_ui {
     // way, unless our own menu is open (to move them).
     const bool behind_game_menu = g_game_menu_open && !v.showing;
     if (!behind_game_menu && !only_editors) {
-    draw_framebar(v.showing, v.hide_window_decorations, v.bar_title - 1, v.bar_panel - 1);
+    draw_framebar(v.showing, v.hide_window_decorations, v.bar_title - 1, v.bar_panel - 1, v.bar_centered);
     draw_damage(v.showing, v.hide_window_decorations, v.damage_panel_bg - 1, v.damage_at_game, v.damage_title - 1);
     if (v.version_shown) draw_version(v.showing, v.hide_window_decorations, v.version_panel - 1, v.version_title - 1, v.version_bg);
     draw_meters(v.showing, v.meters_right, v.meters_snap, v.hide_window_decorations, v.meters_panel - 1, v.meters_split,

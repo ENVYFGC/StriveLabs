@@ -144,6 +144,9 @@ namespace Settings {
   SettingsEntry BAR_ROWS = SettingsEntry{
       OptionData{L"Frame Bar Rows:", 3, {L"<    Both    >", L"<  P1 only   >", L"<  P2 only   >"}},
       "framebar_rows", 0};
+  SettingsEntry BAR_POSITION = SettingsEntry{
+      OptionData{L"Frame Bar Position:", 2, {L"<    Free    >", L"<  Centered  >"}},
+      "framebar_position", 0};
   SettingsEntry BAR_FOLD_AFTER = SettingsEntry{
       OptionData{L"Fold Stretches Longer Than:", 6, {L"<  10 frames >", L"<  5 frames  >", L"<  3 frames  >", L"<  2 frames  >", L"<  30 frames >", L"<    Never    >"}},
       "framebar_fold_after", 0};
@@ -271,8 +274,8 @@ namespace Settings {
   SettingsEntry UI_HIDE_WINDOW_DECORATIONS = SettingsEntry{
       OptionData{L"Hide Decorations When Menu Is Closed:", 2, {L"<  Disabled  >", L"<  Enabled   >"}},
       "ui_hide_window_decorations", 0};
-  std::array<SettingsEntry *, 56> settings = {
-      &FRAMEBAR, &HITBOXES, &FADE, &DELIM, &COLOR_SCHEME,
+  std::array<SettingsEntry *, 57> settings = {
+      &FRAMEBAR, &HITBOXES, &FADE, &DELIM, &COLOR_SCHEME, &BAR_POSITION,
       &SHOW_DASH_FRAMES, &CROSSUP_ENABLED, &PAUSE_TYPE, &DELAY_AMOUNT,
       &TENSION_ENABLED, &TENSION_GAIN, &TENSION_ADVANTAGE,
       &TENSION_ADV_CHANGE, &TENSION_BURST, &TENSION_PULSE, &TENSION_PENALTY, &TENSION_CURRENT, &WALL_DAMAGE, &TENSION_SIDE, &METERS_DECIMALS, &METERS_SNAP, &UI_ACCENT, &TIMELINE_ON, &TIMELINE_REPLAY,
@@ -1421,26 +1424,25 @@ namespace {
         {L"", L"Dash frames", &SHOW_DASH_FRAMES},
         {L"", L"Crossups", &CROSSUP_ENABLED},
         {L"", L"Rows", &BAR_ROWS},
-        {L"", L"Fold after", &BAR_FOLD_AFTER},
-        {L"", L"Unfold last frames", &BAR_UNFOLD},
-        {L"Appearance", L"Color scheme", &COLOR_SCHEME},
-        {L"", L"Fade effect", &FADE},
-        {L"", L"Segment borders", &DELIM},
       };
       if (imgui_overlay::running()) {
-        rows.insert(rows.begin() + 5, {SettingsRowDef{L"", L"Compact", &BAR_COMPACT},  // drawn by the overlay only
-                                       SettingsRowDef{L"", L"Long moves as", &BAR_BLOCKS},
-                                       SettingsRowDef{L"", L"Frame-perfect marks", &BAR_PERFECT},
-                                       SettingsRowDef{L"", L"Hit marks", &BAR_HITS},
-                                       SettingsRowDef{L"", L"Gap counts", &BAR_GAPS},
-                                       SettingsRowDef{L"", L"Stun countdown", &BAR_COUNTDOWN},
-                                       SettingsRowDef{L"", L"Knockdown colors", &BAR_KNOCKDOWN},
-                                       SettingsRowDef{L"", L"Input bar", &INPUT_BAR}});
-        for (size_t i = 0; i < rows.size(); i++)
-          if (rows[i].setting == &BAR_UNFOLD) {
-            rows.insert(rows.begin() + i + 1, SettingsRowDef{L"", L"Unfold recovery only", &BAR_UNFOLD_REC});
-            break;
-          }
+        rows.insert(rows.end(), {SettingsRowDef{L"", L"Frame-perfect marks", &BAR_PERFECT},
+                                 SettingsRowDef{L"", L"Hit marks", &BAR_HITS},
+                                 SettingsRowDef{L"", L"Gap counts", &BAR_GAPS},
+                                 SettingsRowDef{L"", L"Stun countdown", &BAR_COUNTDOWN},
+                                 SettingsRowDef{L"", L"Knockdown colors", &BAR_KNOCKDOWN},
+                                 SettingsRowDef{L"", L"Input bar", &INPUT_BAR}});
+      }
+      rows.push_back({L"Folding", L"Fold after", &BAR_FOLD_AFTER});
+      if (imgui_overlay::running()) rows.push_back({L"", L"Compact", &BAR_COMPACT});
+      rows.push_back({L"", L"Unfold last frames", &BAR_UNFOLD});
+      if (imgui_overlay::running()) rows.push_back({L"", L"Unfold recovery only", &BAR_UNFOLD_REC});
+      rows.insert(rows.end(), {SettingsRowDef{L"Appearance", L"Color scheme", &COLOR_SCHEME},
+                               SettingsRowDef{L"", L"Fade effect", &FADE},
+                               SettingsRowDef{L"", L"Segment borders", &DELIM},
+                               SettingsRowDef{L"", L"Position", &BAR_POSITION}});
+      if (imgui_overlay::running()) {
+        rows.push_back({L"", L"Long moves as", &BAR_BLOCKS});
         rows.push_back({L"", L"Title", &BAR_TITLE});
         rows.push_back({L"", L"Background", &BAR_PANEL});
         rows.push_back({L"", L"Opacity", nullptr, &UI_BAR_BG});
@@ -1641,6 +1643,7 @@ namespace {
       {"show_dash", "Gives dash frames their own color. Off, they look like standing still."},
       {"crossup_enabled", "Marks the frame where the players switch sides."},
       {"framebar_rows", "Which player's row the bar shows."},
+      {"framebar_position", "Free to drag, or kept horizontally centered on screen at the height you choose. Recenters after dragging or resizing."},
       {"framebar_fold_after", "When both players stay in one state longer than this, it folds into one cell with its length. Active frames never fold."},
       {"framebar_compact", "Folds stretches over 2 frames: one number per cell, lengths on brackets, the punish window in green."},
       {"framebar_blocks", "Joins each stretch's cells into one block, or keeps them as separate cells."},
@@ -2982,6 +2985,7 @@ void ModMenu::buildView() {
   v.tension_on = Settings::TENSION_ENABLED.value != 0;
   v.meters_right = Settings::TENSION_SIDE.value == 1;
   v.meters_snap = Settings::METERS_SNAP.value == 1;
+  v.bar_centered = Settings::BAR_POSITION.value == 1;
   v.bar_legend = shown == MenuPage::FrameBar && imgui_overlay::running();
   v.bar_compact = compactBar();
   v.version_shown = Settings::VERSION_SHOWN.value != 0;
@@ -3120,7 +3124,7 @@ TensionOptions ModMenu::getTensionOptions() const {
 
 LayoutPositions ModMenu::getLayoutPositions() const {
   return LayoutPositions{
-      Settings::BAR_CENTER_X_RATIO.value,
+      Settings::BAR_POSITION.value == 1 ? 0.5 : Settings::BAR_CENTER_X_RATIO.value,
       Settings::BAR_CENTER_Y_RATIO.value,
       static_cast<int>(Settings::TENSION_LEFT_OFFSET.value),
       static_cast<int>(Settings::TENSION_BOTTOM_GAP.value),
