@@ -766,12 +766,32 @@ void hook_UpdateBattle(AREDGameState_Battle* GameState, float DeltaTime)
         COMBO_LOG(std::string("training: ") + (g_training_press & kFakeRecord ? "record " : "") + (g_training_press & kFakePlayback ? "playback " : "")
                   + (g_training_press & kFakeReset ? "reset " : "") + "bind");
     }
+    const auto applyMinimumWallDamage = []
+    {
+        if (!game_state.checkModeTraining()) return;
+        if (auto* engine = asw_engine::get())
+        {
+            for (int side = 0; side < 2; ++side)
+            {
+                int damage = ModMenu::instance().minimumWallDamage(side);
+                auto* player = engine->players[side].entity;
+                if (damage >= 0 && player)
+                {
+                    damage = (std::max)(damage, player->wall_damage);
+                    player->wall_damage = damage;
+                }
+            }
+        }
+    };
+    applyMinimumWallDamage();
     {
         perf::Scope game(perf::GAME);
         g_fight_skipped = false;
         g_fight_tick++;
         orig_UpdateBattle(GameState, DeltaTime);
     }
+    // The game can lower the counters during its update.
+    applyMinimumWallDamage();
     if (game_state.checkModeTraining())
     {
         perf::Scope timed(perf::COLORS);

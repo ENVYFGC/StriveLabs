@@ -81,6 +81,13 @@ struct FloatSetting {
   void reset() { value = default_value; }
 };
 
+struct MinimumWallDamageSetting {
+  const char* id;
+  int value = -1;
+
+  void set(int damage) { value = std::clamp(damage, -1, 10000); }
+};
+
 // Write a double to the config file with fixed 6-decimal precision.
 // Using a stringstream with fixed+setprecision avoids locale-dependent
 // formatting and guarantees round-trip fidelity.
@@ -242,6 +249,10 @@ namespace Settings {
       OptionData{L"Wall Damage:", 4,
                  {L"<  Disabled  >", L"<     P1     >", L"<     P2     >", L"<    Both    >"}},
       "wall_damage", 0};
+  MinimumWallDamageSetting MINIMUM_WALL_DAMAGE[] = {
+      // Reuse the initial-value config IDs so saved values carry over.
+      {"initial_wall_damage_p1"}, {"initial_wall_damage_p2"},
+  };
   SettingsEntry TENSION_SIDE = SettingsEntry{
       OptionData{L"Overlay Side:", 2, {L"<    Left    >", L"<   Right    >"}},
       "tension_side", 0};
@@ -425,6 +436,12 @@ namespace Settings {
       if (key == "overlay_font") { setOverlayFont(val_str); continue; }
       if (key == "color_file_tips") { file_tips = val_str != "0"; continue; }
 
+      for (auto& entry : MINIMUM_WALL_DAMAGE) {
+        if (key != entry.id) continue;
+        try { entry.set(std::stoi(val_str)); } catch (...) {}
+        break;
+      }
+
       {
         int index = indexById(key);
         if (index != -1) {
@@ -472,6 +489,9 @@ namespace Settings {
     }
     for (auto &entry : float_settings) {
       configFile << entry->id_ << "=" << formatConfigFloat(entry->value) << "\n";
+    }
+    for (const auto& entry : MINIMUM_WALL_DAMAGE) {
+      configFile << entry.id << "=" << entry.value << "\n";
     }
     binds::save(configFile);
     configFile << "overlay_font=" << overlayFont() << "\n";
@@ -1405,6 +1425,7 @@ namespace {
     FloatSetting* number = nullptr;
     SettingsAction action = SettingsAction::None;
     int capture = -1;  // stable binds::Action or GAME_BASE + GameAction ID
+    MinimumWallDamageSetting* wall_damage = nullptr;
   };
 
   constexpr binds::Action TAKEOVER_HOTKEYS[] = {binds::SAVE, binds::TAKEOVER_P1, binds::TAKEOVER_P2, binds::LOAD};
@@ -1459,6 +1480,8 @@ namespace {
     if (page == MenuPage::TimingInput) {
       std::vector<SettingsRowDef> rows = {{L"", L"Input delay", &INPUT_DELAY},
                                           {L"", L"Slow motion", &DELAY_AMOUNT},
+                                          {.section = L"Minimum Wall Damage", .label = L"P1", .wall_damage = &MINIMUM_WALL_DAMAGE[0]},
+                                          {.label = L"P2", .wall_damage = &MINIMUM_WALL_DAMAGE[1]},
                                           {L"Battle version", L"Training runs on", nullptr, nullptr, SettingsAction::TrainingVersion},
                                           {L"", L"Fighters with edits keep today's script", &EDITS_KEEP_TODAY},
                                           {L"Rules from older versions", L"Hurtboxes when hit or blocking", &OLD_HURTBOXES},
@@ -1968,6 +1991,11 @@ void ModMenu::updateInner(PressedKeys data) {
       changeSetting(static_cast<size_t>(Settings::indexById(row.setting->id_)), data.rotate_right);
     else if (row.number)
       changeLayoutFloat(static_cast<size_t>(Settings::floatIndexById(row.number->id_)), data.rotate_right);
+    else if (auto* damage = row.wall_damage) {
+      const int step = damage->value < 0 || (!data.rotate_right && damage->value == 0) ? 1 : 100;
+      damage->set(damage->value + (data.rotate_right ? step : -step));
+      Settings::saveConfig();
+    }
     else switch (row.action) {
       case SettingsAction::ResetWindows: Settings::resetLayout(); imgui_overlay::resetWindows(); break;
       case SettingsAction::PickColor: Settings::UI_ACCENT.value = 6; Settings::saveConfig(); g_picker_seq++; break;
@@ -2370,6 +2398,7 @@ void ModMenu::draw() {
             binds::padName(game ? binds::gpad[id] : binds::pad[id]);
       } else if (row.setting) value = row.setting->display.values[row.setting->value];
       else if (row.number) value = formatMenuNumber(*row.number);
+      else if (row.wall_damage) value = row.wall_damage->value < 0 ? L"Off" : std::to_wstring(row.wall_damage->value);
       else if (row.action == SettingsAction::TakeoverToggle)
         value = binds::use_mod_binds ? L"<  Enabled   >" : L"<  Disabled  >";
       else if (row.action == SettingsAction::TrainingVersion)
@@ -2642,7 +2671,13 @@ void ModMenu::applyClick(const MenuClick& c) {
     if (!isSettingsPage(page) || c.a < 1) return;
     const auto defs = settingsRowsForPage(page);
     const size_t k = static_cast<size_t>(c.a) - 1;
-    if (k >= defs.size() || !defs[k].number) return;
+    if (k >= defs.size()) return;
+    if (auto* damage = defs[k].wall_damage) {
+      damage->set(c.b);
+      Settings::saveConfig();
+      return;
+    }
+    if (!defs[k].number) return;
     const int fi = Settings::floatIndexById(defs[k].number->id_);
     if (fi < 0) return;
     auto* f = Settings::float_settings[static_cast<size_t>(fi)];
@@ -2784,6 +2819,10 @@ void ModMenu::buildView() {
         if (f->id_.rfind("ui_", 0) == 0) {
           r.value = std::to_string(static_cast<int>(std::lround(f->value * 100))) + "%";
         } else r.value = utf8(formatMenuNumber(*f));
+      } else if (def.wall_damage) {
+        r.kind = MenuRowView::Kind::Number;
+        r.integer = def.wall_damage->value;
+        r.tip = "Keeps wall damage at or above this minimum each frame in Training Mode. Press Enter to save. Clear the field to turn it off.";
       } else {
         r.kind = MenuRowView::Kind::Action;
         r.value = def.action == SettingsAction::PickColor ? "Pick" : "Reset";
@@ -3133,6 +3172,7 @@ LayoutPositions ModMenu::getLayoutPositions() const {
 constexpr int delayAmounts[4] = {0, 20, 30, 60};
 int ModMenu::delayAmount() const { return delayAmounts[Settings::DELAY_AMOUNT.value]; }
 int ModMenu::inputDelay() const { return Settings::INPUT_DELAY.value; }
+int ModMenu::minimumWallDamage(int side) const { return Settings::MINIMUM_WALL_DAMAGE[side].value; }
 
 CurrentOptions ModMenu::getScheme() const {
   return CurrentOptions{color_palettes[Settings::COLOR_SCHEME.value],

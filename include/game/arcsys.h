@@ -708,6 +708,7 @@ public:
 
   FIELD(0xC55C, ID_CMNACT, cur_cmn_action_id); // original: 0xC26C + 0x060 = 0xC2CC
   FIELD(0xD298, int, slowdown_timer); // original: 0xCF9C + 0x060 = 0xCFFC
+  FIELD(0xD8B0, int, wall_damage); // accumulated on the defending player
   FIELD(0x109A0, MoveDataCollection, move_datas);
 
   FIELD(0x103F0, int, afro); // m_IsAfro Header: 0xed28, Offset: 0x508

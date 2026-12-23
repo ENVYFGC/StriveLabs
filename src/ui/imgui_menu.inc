@@ -526,7 +526,27 @@ namespace menu_ui {
         dl->AddRectFilled(la, lb, CHIP); dl->AddRectFilled(ra, rb, CHIP);
         arrow(dl, ImVec2((la.x + lb.x) * 0.5f, cy), 4 * S, false, sel ? TEXT : MUTED);
         arrow(dl, ImVec2((ra.x + rb.x) * 0.5f, cy), 4 * S, true, sel ? TEXT : MUTED);
-        text(dl, f_small, ImVec2(lb.x + (ra.x - lb.x - text_w(f_small, val)) * 0.5f, cy - f_small->FontSize * 0.5f), TEXT, val);
+        if (r.integer) {
+          char buffer[16]{};
+          if (*r.integer >= 0) std::snprintf(buffer, sizeof(buffer), "%d", *r.integer);
+          ImGui::PushFont(f_small);
+          ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5 * S, 2 * S));
+          ImGui::SetCursorScreenPos(ImVec2(lb.x + 4 * S, cy - ImGui::GetFrameHeight() * 0.5f));
+          ImGui::SetNextItemWidth(vw);
+          const bool submitted = ImGui::InputTextWithHint("##number", "Off", buffer, sizeof(buffer),
+              ImGuiInputTextFlags_CharsDecimal | ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+          ImGui::PopStyleVar();
+          ImGui::PopFont();
+          if (submitted) {
+            int value = -1;
+            const char* end = buffer + std::strlen(buffer);
+            const auto parsed = std::from_chars(buffer, end, value);
+            if (end == buffer || (parsed.ec == std::errc{} && parsed.ptr == end))
+              sendf(MenuClick{MenuClick::Type::SetNumber, i, value});
+          }
+        } else {
+          text(dl, f_small, ImVec2(lb.x + (ra.x - lb.x - text_w(f_small, val)) * 0.5f, cy - f_small->FontSize * 0.5f), TEXT, val);
+        }
         if (clicked_rect("l", la, lb)) sendf(MenuClick{MenuClick::Type::Row, i, 0});
         if (clicked_rect("r", ra, rb)) sendf(MenuClick{MenuClick::Type::Row, i, 1});
       } else if (r.kind == MenuRowView::Kind::Action || r.kind == MenuRowView::Kind::Open) {
