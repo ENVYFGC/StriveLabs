@@ -1424,27 +1424,25 @@ namespace {
         {L"", L"Dash frames", &SHOW_DASH_FRAMES},
         {L"", L"Crossups", &CROSSUP_ENABLED},
         {L"", L"Rows", &BAR_ROWS},
-        {L"", L"Fold after", &BAR_FOLD_AFTER},
-        {L"", L"Unfold last frames", &BAR_UNFOLD},
-        {L"Appearance", L"Color scheme", &COLOR_SCHEME},
-        {L"", L"Fade effect", &FADE},
-        {L"", L"Segment borders", &DELIM},
-        {L"", L"Position", &BAR_POSITION},
       };
       if (imgui_overlay::running()) {
-        rows.insert(rows.begin() + 5, {SettingsRowDef{L"", L"Compact", &BAR_COMPACT},  // drawn by the overlay only
-                                       SettingsRowDef{L"", L"Long moves as", &BAR_BLOCKS},
-                                       SettingsRowDef{L"", L"Frame-perfect marks", &BAR_PERFECT},
-                                       SettingsRowDef{L"", L"Hit marks", &BAR_HITS},
-                                       SettingsRowDef{L"", L"Gap counts", &BAR_GAPS},
-                                       SettingsRowDef{L"", L"Stun countdown", &BAR_COUNTDOWN},
-                                       SettingsRowDef{L"", L"Knockdown colors", &BAR_KNOCKDOWN},
-                                       SettingsRowDef{L"", L"Input bar", &INPUT_BAR}});
-        for (size_t i = 0; i < rows.size(); i++)
-          if (rows[i].setting == &BAR_UNFOLD) {
-            rows.insert(rows.begin() + i + 1, SettingsRowDef{L"", L"Unfold recovery only", &BAR_UNFOLD_REC});
-            break;
-          }
+        rows.insert(rows.end(), {SettingsRowDef{L"", L"Frame-perfect marks", &BAR_PERFECT},
+                                 SettingsRowDef{L"", L"Hit marks", &BAR_HITS},
+                                 SettingsRowDef{L"", L"Gap counts", &BAR_GAPS},
+                                 SettingsRowDef{L"", L"Stun countdown", &BAR_COUNTDOWN},
+                                 SettingsRowDef{L"", L"Knockdown colors", &BAR_KNOCKDOWN},
+                                 SettingsRowDef{L"", L"Input bar", &INPUT_BAR}});
+      }
+      rows.push_back({L"Folding", L"Fold after", &BAR_FOLD_AFTER});
+      if (imgui_overlay::running()) rows.push_back({L"", L"Compact", &BAR_COMPACT});
+      rows.push_back({L"", L"Unfold last frames", &BAR_UNFOLD});
+      if (imgui_overlay::running()) rows.push_back({L"", L"Unfold recovery only", &BAR_UNFOLD_REC});
+      rows.insert(rows.end(), {SettingsRowDef{L"Appearance", L"Color scheme", &COLOR_SCHEME},
+                               SettingsRowDef{L"", L"Fade effect", &FADE},
+                               SettingsRowDef{L"", L"Segment borders", &DELIM},
+                               SettingsRowDef{L"", L"Position", &BAR_POSITION}});
+      if (imgui_overlay::running()) {
+        rows.push_back({L"", L"Long moves as", &BAR_BLOCKS});
         rows.push_back({L"", L"Title", &BAR_TITLE});
         rows.push_back({L"", L"Background", &BAR_PANEL});
         rows.push_back({L"", L"Opacity", nullptr, &UI_BAR_BG});
