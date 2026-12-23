@@ -589,6 +589,7 @@ void FrameBar::Data::drawFrame(const CurrentOptions& scheme, const FrameInfo &in
 
 void FrameBar::Data::resetFrames() {
   current_segment_idx = 0;
+  next_column = 0;
   fold_tail_n = 0;
   folding = false;
   doBoth(&PlayerData::resetFrames);
@@ -749,6 +750,7 @@ void FrameBar::Data::addFrame() {
         store_inputs(prev_idx, true);
         data.first.segments[prev_idx].frames++;
         data.second.segments[prev_idx].frames++;
+        layoutFold(prev_idx);
         return;
       }
       // The last `keep` frames of the fold keep cells of their own, right after the
@@ -782,6 +784,7 @@ void FrameBar::Data::addFrame() {
         s[prev_idx].trunc = 0;
       }
       store_inputs(idx, false);
+      layoutFold(prev_idx);
       doBoth(&PlayerData::fadeSegment, tail(fold_tail_n - 1 + FADE_DISTANCE));
       return;
     }
@@ -823,6 +826,7 @@ void FrameBar::Data::addFrame() {
 
     doBoth(&PlayerData::initSegment, current_segment_idx);
   }
+  data.first.segments[current_segment_idx].column = data.second.segments[current_segment_idx].column = next_column++;
   store_inputs(current_segment_idx, false);
 
   // fade effect, clear segments near tail
@@ -876,6 +880,18 @@ int FrameBar::Data::foldFromStart(int prev_idx, int keep) {
   current_segment_idx = at(start + 1);
   fold_tail_n = tail;
   return start;
+}
+
+void FrameBar::Data::layoutFold(int folded_idx) {
+  int64_t column = data.first.segments[folded_idx].column;
+  // A double-width cell starts at the left edge if only one column remains.
+  if (column % FRAME_SEGMENTS == FRAME_SEGMENTS - 1) ++column;
+  data.first.segments[folded_idx].column = data.second.segments[folded_idx].column = column;
+  for (int k = 0; k < fold_tail_n; ++k) {
+    const int idx = (current_segment_idx + k) % FRAME_SEGMENTS;
+    data.first.segments[idx].column = data.second.segments[idx].column = column + 2 + k;
+  }
+  next_column = column + 2 + fold_tail_n;
 }
 
 void FrameBar::Data::reset() {
@@ -932,7 +948,8 @@ void FrameBar::Data::draw() {
     view.hits = menu.markHits();
     view.gaps = menu.markGaps();
     // Countdown for each side while it's in stun or recovery, next to the newest cell.
-    view.newest = (current_segment_idx + fold_tail_n - 1 + FRAME_SEGMENTS) % FRAME_SEGMENTS;
+    const int newest = (current_segment_idx + fold_tail_n - 1 + FRAME_SEGMENTS) % FRAME_SEGMENTS;
+    view.newest = static_cast<int>(data.first.segments[newest].column % FRAME_SEGMENTS);
     view.left[0] = combo_active ? data.first.current_state.left : -1;
     view.left[1] = combo_active ? data.second.current_state.left : -1;
     // Both stuck: who gets out first and by how much. Both count down together, so
@@ -941,13 +958,16 @@ void FrameBar::Data::draw() {
     view.adv[0] = view.both ? view.left[1] - view.left[0] : 0;
     view.adv[1] = -view.adv[0];
     const PlayerData* rows[2] = {&data.first, &data.second};
+    const int64_t oldest_column = (std::max)(int64_t{0}, next_column - FRAME_SEGMENTS + FADE_DISTANCE);
     for (int r = 0; r < 2; r++) {
+      for (auto& cell : view.rows[r]) cell = {};
       for (int i = 0; i < FRAME_SEGMENTS && i < 120; i++) {
         const FrameInfo& in = rows[r]->segments[i];
-        auto& out = view.rows[r][i];
-        out.on = in.state != PST_None;
-        out.frames = out.on ? in.frames : 0;
-        if (!out.on) continue;
+        if (in.state == PST_None || in.column < oldest_column || in.column >= next_column) continue;
+        auto& out = view.rows[r][in.column % FRAME_SEGMENTS];
+        out.on = true;
+        out.frames = in.frames;
+        out.columns = in.frames > 1 ? 2 : 1;
         auto color = options.palette.state_colors[in.state == PST_Lying ? PST_HitStunned : in.state];
         if (options.show_fade) color = color * static_cast<float>(in.decay);
         out.color = pack(color);
