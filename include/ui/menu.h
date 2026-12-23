@@ -98,6 +98,7 @@ struct MenuRowView {
   bool ranged = false;               // Number with a range: drawn as a slider
   bool live = true;                  // applied while dragging (false: when the handle is let go)
   double num = 0, lo = 0, hi = 0, step = 0;
+  std::optional<int> integer;        // editable Number, -1 displays Off
 };
 
 // A page popped out into its own ImGui window.
@@ -172,8 +173,8 @@ struct MenuClick {
   enum class Type { OpenNav, Row, SetChoice, Move, TensionWindow, CloseMenu,
                     TlRewind, TlSetPoint, TlPlay, TlStep, TlRecord, TlShow, BarWindow, SetColor, VersionWindow, TlSeek, SetNumber } type;  // SetColor: a = 0xRRGGBB  // Move: a, b = center x, y ratio * 10000
   int a = 0;          // nav index or row index
-  int b = 0;          // Row: 1 = right / activate, 0 = left; SetChoice: choice index
-  int page = -1;      // Row / SetChoice in a popped-out window: that window's page
+  int b = 0;          // Row: 1 = right / activate, 0 = left; SetChoice: choice index; SetNumber: value
+  int page = -1;      // Row / SetChoice / SetNumber in a popped-out window: that window's page
 };
 
 class ModMenu {
@@ -256,6 +257,7 @@ public:
   int pauseType() const;
   int delayAmount() const;
   int inputDelay() const;
+  int minimumWallDamage(int side) const;  // -1 leaves the game's value alone
   double rewindDelaySeconds() const;
   double replayAssistSeconds() const;
   double freeCameraFov() const;

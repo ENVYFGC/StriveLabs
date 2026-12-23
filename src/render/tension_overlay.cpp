@@ -36,18 +36,13 @@ namespace {
   constexpr int LINE_HEIGHT = 40;
   constexpr double TEXT_SCALE = 1.2;
 
-  // Wall damage lives on the character being hit, at +0xD860 (read from the game's
+  // Wall damage lives on the character being hit, in asw_player::wall_damage (read from the game's
   // wall code). Once it is at 3000 or more, the next wall hit sticks the defender
   // and the game adds 10000; at 10000 or more the next hit breaks the wall, and it
   // resets to 0.
   // Thresholds are the game's own values, hardcoded. Read them from the game if a patch changes them.
-  constexpr int WALL_DAMAGE_OFFSET = 0xD8B0;
   constexpr int WALL_STICK = 3000;
   constexpr int WALL_BREAK = 10000;
-
-  int read_wall_damage(const void* player) {
-    return player ? *reinterpret_cast<const int*>(reinterpret_cast<const char*>(player) + WALL_DAMAGE_OFFSET) : 0;
-  }
 
   std::wstring format_wall(const int value) {
     if (value >= WALL_BREAK) return L"STICK (next hit breaks)";
@@ -222,10 +217,10 @@ struct TensionOverlay::Data {
     p2_tension_pulse = engine->P2TensionPulse;
     p1_tension_penalty = engine->P1TensionPenalty;
     p2_tension_penalty = engine->P2TensionPenalty;
-    p1_wall_damage = read_wall_damage(engine->players[0].entity);
-    p2_wall_damage = read_wall_damage(engine->players[1].entity);
     auto* p1 = engine->players[0].entity;
     auto* p2 = engine->players[1].entity;
+    p1_wall_damage = p1 ? p1->wall_damage : 0;
+    p2_wall_damage = p2 ? p2->wall_damage : 0;
 
     if (p1_damage == L"0" && zero_check == 0) {
       p1_tension_gain = 0.0;
