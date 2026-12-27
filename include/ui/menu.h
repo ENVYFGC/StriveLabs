@@ -116,6 +116,7 @@ struct MenuView {
   bool tension_on = false;   // Tension Overlay setting
   bool meters_right = false; // Overlay Side setting: put the meters window on the right
   bool meters_snap = false;  // Layout: keep the meters window on top of the frame bar
+  bool bar_centered = false; // keep the frame bar horizontally centered on screen
   bool bar_legend = false;   // Frame Bar page: the legend under the settings
   bool version_shown = false;  // the battle version's small window
   // Each window's own look while the menu is closed, as bar_title / bar_panel.
