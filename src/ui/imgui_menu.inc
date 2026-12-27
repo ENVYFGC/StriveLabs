@@ -880,18 +880,13 @@ namespace menu_ui {
       const float sp = std::min(desired_sp, (x1 - x0) / (120 * 2.0f + 1.0f));
       const float cell = (x1 - x0 - sp) / 120.0f;
       const float seg_w = cell - sp;
-      // Folded cells are two frames wide, so their count fits. Folds are in the same
-      // columns on both rows, so the rows stay lined up. If that runs past the bar,
-      // every column narrows to fit.
+      // Folds occupy two fixed grid positions on both rows. Their width includes
+      // the internal spacing, so recording a fold never rescales earlier cells.
       float xs[121];
-      {
-        float units[120], total = 0;
-        for (int i = 0; i < 120; i++) total += units[i] = (fb.rows[0][i].frames > 1 || fb.rows[1][i].frames > 1) ? 2.0f : 1.0f;
-        const float k = cell * std::min(1.0f, 120.0f / total);
-        xs[0] = x0;
-        for (int i = 0; i < 120; i++) xs[i + 1] = xs[i] + units[i] * k;
-      }
-      auto segw = [&](int i) { return xs[i + 1] - xs[i] - sp; };
+      for (int i = 0; i <= 120; i++) xs[i] = x0 + i * cell;
+      auto columns = [&](int i) { return std::max(int(fb.rows[0][i].columns), int(fb.rows[1][i].columns)); };
+      auto right = [&](int i) { return xs[i + columns(i)]; };
+      auto segw = [&](int i) { return right(i) - xs[i] - sp; };
       const float vsp = bar_h * (4.0f / 44.0f);
       auto stats = [&](const std::string& s, float ty) {
         const float outline = std::max(S, 1.0f);
@@ -910,17 +905,17 @@ namespace menu_ui {
           for (int s = 0; s < 120;) {
             if (!fb.rows[row][s].on) { s++; continue; }
             int e = s;
-            while (!(fb.rows[row][e].mods & 4) && e < 119 && fb.rows[row][e + 1].on) e++;
-            const bool wraps = e == 119 && !(fb.rows[row][e].mods & 4) && fb.rows[row][0].on;
-            for (int j = s; j < (wraps ? e : e - fb.rows[row][e].keep); j++) join[j] = true;
-            s = e + 1;
+            while (!(fb.rows[row][e].mods & 4) && e + columns(e) < 120 && fb.rows[row][e + columns(e)].on) e += columns(e);
+            const bool wraps = e + columns(e) == 120 && !(fb.rows[row][e].mods & 4) && fb.rows[row][0].on;
+            for (int j = s; j < (wraps ? e : e - fb.rows[row][e].keep); j += columns(j)) join[j] = true;
+            s = e + columns(e);
           }
           // Where the other side gets free while this one is still stuck, the block keeps
           // a border: the frames from there on are the other side's window to act (a
           // punish, or the advantage), with their own count.
           const auto& other = fb.rows[1 - row];
           for (int j = 0; j < 120; j++) {
-            const int n = (j + 1) % 120;
+            const int n = (j + columns(j)) % 120;
             if (join[j] && !fb.rows[row][j].free && (other[j].mods & 4) && other[n].on && other[n].free) join[j] = false;
           }
         }
@@ -930,10 +925,10 @@ namespace menu_ui {
           const float left = xs[i] + sp, seg_w = segw(i);
           if (c.mods & 2) dl->AddRectFilled(ImVec2(left - bt, sy - bt), ImVec2(left + seg_w + bt, sy + sh + bt), fb.bg);
           dl->AddRectFilled(ImVec2(left, sy), ImVec2(left + seg_w, sy + sh), c.color);
-          if (join[i]) dl->AddRectFilled(ImVec2(left + seg_w, sy), ImVec2(xs[i + 1] + sp, sy + sh), c.color);
+          if (join[i]) dl->AddRectFilled(ImVec2(left + seg_w, sy), ImVec2(right(i) + sp, sy + sh), c.color);
           if (c.under) {
             const float uh = std::max(2.0f, sh * 0.2f);
-            dl->AddRectFilled(ImVec2(left, sy + sh - uh), ImVec2(join[i] ? xs[i + 1] + sp : left + seg_w, sy + sh), c.under);
+            dl->AddRectFilled(ImVec2(left, sy + sh - uh), ImVec2(join[i] ? right(i) + sp : left + seg_w, sy + sh), c.under);
           }
           if (fb.perfect && (c.mods & 0x20)) {
             // White outline, and a white cap on top with a black star.
@@ -968,9 +963,9 @@ namespace menu_ui {
           const auto& other = fb.rows[1 - row];
           auto free_vs_recovery = [&](int i) { return me[i].on && other[i].on && me[i].free && other[i].recovering; };
           int window[120] = {};  // on a punish window's last cell: its length
-          for (int i = 0, n = 0; i < 120; i++) {
+          for (int i = 0, n = 0; i < 120; i += columns(i)) {
             n = free_vs_recovery(i) ? n + me[i].frames : 0;
-            if (n && (i == 119 || !free_vs_recovery(i + 1))) window[i] = n;
+            if (n && (i + columns(i) == 120 || !free_vs_recovery(i + columns(i)))) window[i] = n;
           }
           // Numbers go where they don't touch another one: the punish windows and gaps
           // first, then single-cell stretches, then folded counts. One with no room is left
@@ -990,8 +985,11 @@ namespace menu_ui {
           for (int s = 0; s < 120;) {
             if (!me[s].on) { s++; continue; }
             int e = s, total = me[s].frames;
-            while (!(me[e].mods & 4) && e < 119 && me[e + 1].on) total += me[++e].frames;
-            for (int i = s; i <= e; i++) {
+            while (!(me[e].mods & 4) && e + columns(e) < 120 && me[e + columns(e)].on) {
+              e += columns(e);
+              total += me[e].frames;
+            }
+            for (int i = s; i <= e; i += columns(i)) {
               const auto& c = me[i];
               if (fb.gaps && c.gap > 0) num(i, c.gap, RGBA(255, 214, 0), 2);
               else if (window[i]) num(i, window[i], RGBA(124, 255, 107), 2);
@@ -999,7 +997,7 @@ namespace menu_ui {
               else if (c.frames > 1 && !c.stun) num(i, c.frames, TEXT, 0);
             }
             if (e > s && total > 2) {
-              const float bx0 = xs[s] + sp + 1 * S, bx1 = xs[e + 1] - 1 * S;
+              const float bx0 = xs[s] + sp + 1 * S, bx1 = right(e) - 1 * S;
               const std::string t = std::to_string(total);
               const float tx = (bx0 + bx1 - text_w(f_framebar_stats, t)) * 0.5f;
               if (row == 0) {  // above the bar, ticks down
@@ -1016,7 +1014,7 @@ namespace menu_ui {
                 labels.push_back({tx, ly + line + 1 * S, t});
               }
             }
-            s = e + 1;
+            s = e + columns(e);
           }
           std::stable_sort(nums.begin(), nums.end(), [](const Num& a, const Num& b) { return a.prio > b.prio; });
           std::vector<std::pair<float, float>> taken;
@@ -1024,11 +1022,11 @@ namespace menu_ui {
             // Smaller (down to 65%) where it's wider than its own cell.
             const std::string t = std::to_string(n.n);
             float fs = f_framebar->FontSize, w = text_w(f_framebar, t);
-            if (const float room = xs[n.i + 1] - xs[n.i]; w > room) {
+            if (const float room = right(n.i) - xs[n.i]; w > room) {
               fs = std::max(fs * 0.65f, fs * room / w);
               w = f_framebar->CalcTextSizeA(fs, FLT_MAX, 0.0f, t.c_str()).x;
             }
-            const float x = xs[n.i + 1] - w;
+            const float x = right(n.i) - w;
             if (fits(taken, x, x + w)) text_outlined(dl, f_framebar, ImVec2(x, sy + (sh - fs) * 0.5f), n.col, t, fs);
           }
           taken.clear();
@@ -1045,7 +1043,7 @@ namespace menu_ui {
             const std::string n = std::to_string(c.frames);
             const float fs = std::min(f_framebar->FontSize * 0.62f, sh * 0.42f);
             const float tw = f_framebar->CalcTextSizeA(fs, FLT_MAX, 0.0f, n.c_str()).x;
-            text_outlined(dl, f_framebar, ImVec2(xs[i + 1] - tw - sp, sy), RGBA(200, 200, 200), n, fs);
+            text_outlined(dl, f_framebar, ImVec2(right(i) - tw - sp, sy), RGBA(200, 200, 200), n, fs);
           }
           // Gaps: the free frames between two stuns, in yellow, instead of a count.
           // Otherwise the stretch's total length, at its end; under a cell's own length
@@ -1054,7 +1052,7 @@ namespace menu_ui {
           if (!gap && c.trunc <= 0) continue;
           const std::string n = std::to_string(gap ? c.gap : c.trunc);
           const float fs = own ? std::min(f_framebar->FontSize, sh * 0.58f) : f_framebar->FontSize;
-          const float tx = xs[i + 1] - f_framebar->CalcTextSizeA(fs, FLT_MAX, 0.0f, n.c_str()).x;
+          const float tx = right(i) - f_framebar->CalcTextSizeA(fs, FLT_MAX, 0.0f, n.c_str()).x;
           const float ty = own ? sy + sh - fs : sy + (sh - fs) * 0.5f;
           text_outlined(dl, f_framebar, ImVec2(tx, ty), gap ? RGBA(255, 214, 0) : TEXT, n, fs);
         }
@@ -1064,12 +1062,13 @@ namespace menu_ui {
           const int n = std::min(fb.left[row], 119);
           const ImU32 col = (fb.rows[row][fb.newest].color & 0x00FFFFFF) | (170u << 24);
           const float th = std::max(1.0f, bt * 0.7f);
+          const int last_column = fb.newest + columns(fb.newest) - 1;
           for (int k = 1; k <= n; k++) {
-            const int ci = (fb.newest + k) % 120;
-            const float l = xs[ci] + sp, w = segw(ci);
+            const int ci = (last_column + k) % 120;
+            const float l = xs[ci] + sp, w = seg_w;
             dl->AddRect(ImVec2(l + th * 0.5f, sy + th * 0.5f), ImVec2(l + w - th * 0.5f, sy + sh - th * 0.5f), col, 0, 0, th);
           }
-          const int e = (fb.newest + n) % 120;
+          const int e = (last_column + n) % 120;
           const float lx = xs[e + 1] + sp * 0.5f, lw = std::max(2.0f, bt * 1.5f);
           dl->AddRectFilled(ImVec2(lx - lw * 0.5f, sy - bt * 2), ImVec2(lx + lw * 0.5f, sy + sh + bt * 2), RGBA(120, 200, 255));
           if (fb.both) {
@@ -1108,7 +1107,7 @@ namespace menu_ui {
         int prev_dir = -1;
         unsigned short prev_macro = 0;
         int hovered = -1;
-        for (int i = 0; i < 120; i++) {
+        for (int i = 0; i < 120; i += columns(i)) {
           const auto& c = fb.rows[row][i];
           if (!c.on || c.dir == 0) {
             prev_dir = -1; prev_macro = 0;

@@ -42,6 +42,7 @@ namespace imgui_overlay {
       unsigned char keep = 0;                        // one block: last frames of the stretch kept as cells
       int gap = 0;                                   // gaps: free frames between two stuns, on the last of them
       unsigned short frames = 0;                     // frames the cell holds; more than 1 = folded, drawn wider
+      unsigned char columns = 1;                    // fixed grid positions occupied, including their spacing
       bool free = false;                             // the player could act (neutral or dash)
       bool stun = false, recovering = false;         // in blockstun or hitstun; in a move's recovery
     };

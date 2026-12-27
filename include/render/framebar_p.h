@@ -6,6 +6,7 @@
 #include "menu.h"
 
 #include <utility>
+#include <cstdint>
 
 constexpr int FRAME_SEGMENTS = 120;
 
@@ -118,6 +119,7 @@ struct FrameInfo {
   // stun could act before the next one began.
   int gap = 0;
   uint16_t frames = 0;  // frames this cell holds: 1, more when folded (drawn wider, with its count)
+  int64_t column = 0;  // position in the fixed-width display grid, before wrapping
 };
 
 struct MoveStats {
@@ -159,6 +161,7 @@ struct FrameBar::Data {
   int fold_keep = 0;  // read once per fold, so changing the setting mid-fold can't mix the two
   bool combo_active = false;
   int current_segment_idx = 0;
+  int64_t next_column = 0;
   bool tracking_advantage = false;
   int advantage = 0;
   std::pair<PlayerData, PlayerData> data;
@@ -184,6 +187,7 @@ struct FrameBar::Data {
   void drawFrame(const CurrentOptions& scheme,  const FrameInfo &info, int top, int left);
   void resetFrames();
   int foldFromStart(int prev_idx, int keep);
+  void layoutFold(int folded_idx);
 
   Data();
   void addFrame();
