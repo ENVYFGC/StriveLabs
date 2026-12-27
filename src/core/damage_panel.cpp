@@ -13,6 +13,7 @@
 #include <vector>
 #include <Windows.h>
 #include <cstring>
+#include "offsets.h"
 
 using namespace RC;
 using namespace RC::Unreal;
@@ -146,13 +147,13 @@ namespace {
 
   // The frame info the game shows under the damage (Total Action, Attack Startup, Frame
   // Advantage, Follow-up Window, Attack Interval): five ints per side in training's
-  // manager at +0x42A4, side * 20. The game writes them into its panel only while that
-  // side's frame info is on (+0x4288), else its text keeps placeholder numbers; read
+  // manager at gamepos::training::frame_info, side * 20. The game writes them into its panel only while that
+  // side's frame info is on (+0x4288 before Ver. 5.04), else its text keeps placeholder numbers; read
   // here, they show either way. Clamped like the game does.
   std::string frameInfo(int side, int row) {
     const uintptr_t m = combo_trials::trainingManager();
     if (!m || side < 0 || side > 1 || row < 0 || row > 4) return {};
-    int v = *reinterpret_cast<const int*>(m + 0x42D8 + side * 20 + row * 4);
+    int v = *reinterpret_cast<const int*>(m + gamepos::training::frame_info + side * 20 + row * 4);
     const int lo = row < 3 ? -999 : 0;
     v = v < lo ? lo : v > 999 ? 999 : v;
     return std::to_string(v);

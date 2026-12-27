@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -15,7 +16,10 @@ public:
 	// Needs a singleton so it can be used in global initializers
 	static const sigscan &get();
 
-	uintptr_t scan(const char *sig, const char *mask) const;
+	uintptr_t scan(const char *sig, const char *mask, const char *name = nullptr) const;
+
+	static int searched();
+	static std::vector<std::string> missing();
 };
 
 inline void *get_rip_relative(uintptr_t offset)

@@ -12,6 +12,7 @@
 #include <iterator>
 #include <map>
 #include <string>
+#include "offsets.h"
 
 // The game's network manager (one static object) sends every online request: it
 // serializes, encrypts and posts it on its own HTTP worker, and its ticker (game thread)
@@ -46,13 +47,13 @@ namespace {
   InputKey_t g_input_key = nullptr;
   const int* g_input_first = nullptr;  // non-zero: the input goes before the move's name
 
-  // Network manager: request in progress (API id, 0 = none) +0x2FF1CC; has a session
-  // +0x2F4184; responses: combo search +0x2FC8C8, combo load +0x2FC538 (each: status
-  // +0xA8, 0 = ok).
-  constexpr uintptr_t kCurrentApi = 0x2FF1F4, kHasSession = 0x2F4184, kSearchResp = 0x2FC8F0, kLoadResp = 0x2FC550;
+  // Network manager: request in progress (API id, 0 = none); has a session; responses:
+  // combo search, combo load (each: status +0xA8, 0 = ok). Positions: gamepos::net in
+  // offsets.h.
+  constexpr uintptr_t kCurrentApi = gamepos::net::current_api, kHasSession = gamepos::net::has_session, kSearchResp = gamepos::net::search_response, kLoadResp = gamepos::net::load_response;
   constexpr int kApiGetCombo = 0x60, kApiLoad = 0x5E;
   // Save data: saving enabled +0x28229AC; a save job queued +0x2822190 (0 = none).
-  constexpr uintptr_t kSaveEnabled = 0x28229AC, kSaveJob = 0x2822190;
+  constexpr uintptr_t kSaveEnabled = gamepos::save::enabled, kSaveJob = gamepos::save::job;
   constexpr int kKeptMax = 100, kPerPage = 20;
 
   enum class Job { None, Search, Download, Try, Save } g_job = Job::None;
@@ -246,43 +247,23 @@ namespace {
 void init() {
   try {
     auto& s = sigscan::get();
-    g_get_combo = reinterpret_cast<Request_t>(s.scan(
-        "\x40\x55\x53\x56\x41\x54\x41\x55\x48\x8D\x6C\x24\xC9\x48\x81\xEC\xB0\x00\x00\x00\x83\xB9\xF4\xF1\x2F\x00\x00\x4D\x8B\xE0\x4C\x89\x45\xCF\x4C\x8B\xEA\x48\x8B\xD9\x74\x23\x48\x8D\x91\xF0\xC8\x2F\x00",
-        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
-    g_load = reinterpret_cast<Request_t>(s.scan(
-        "\x40\x55\x53\x41\x54\x41\x56\x41\x57\x48\x8D\x6C\x24\xC9\x48\x81\xEC\xB0\x00\x00\x00\x83\xB9\xF4\xF1\x2F\x00\x00\x4C\x8D\xA1\x50\xC5\x2F\x00\x4D\x8B\xF0\x48\x89\x55\xCF\x4C\x8B\xFA\x48\x8B\xD9",
-        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
-    g_kept_count = reinterpret_cast<RootInt_t>(s.scan(
-        "\x33\xD2\x48\x81\xC1\x20\xDF\x79\x01\x44\x8D\x4A\x02\x0F\x1F\x00\x80\xB9\xA0\x47\xFF\xFF\x00\x8D\x42\x01",
-        "xxxxxxxxxxxxxxxxxxxxxxxxxx"));
-    g_kept_slot = reinterpret_cast<RootInt_t>(s.scan(
-        "\x45\x33\xC0\x4C\x8B\xD1\x45\x8B\xC8\x41\x8B\xD0\x48\x81\xC1\xC0\x26\x79\x01\xB8\xFF\xFF\xFF\xFF",
-        "xxxxxxxxxxxxxxxxxxxxxxxx"));
-    g_request_save = reinterpret_cast<RootBool_t>(s.scan(
-        "\x48\x89\x5C\x24\x10\x57\x48\x83\xEC\x20\x0F\xB6\xB9\xAC\x29\x82\x02\x48\x8B\xD9\x40\x84\xFF\x74\x3C",
-        "xxxxxxxxxxxxxxxxxxxxxxxxx"));
+    g_get_combo = reinterpret_cast<Request_t>(s.scan(PAT_COMBO_GET));
+    g_load = reinterpret_cast<Request_t>(s.scan(PAT_COMBO_LOAD));
+    g_kept_count = reinterpret_cast<RootInt_t>(s.scan(PAT_COMBO_KEPT_COUNT));
+    g_kept_slot = reinterpret_cast<RootInt_t>(s.scan(PAT_COMBO_KEPT_SLOT));
+    g_request_save = reinterpret_cast<RootBool_t>(s.scan(PAT_COMBO_REQUEST_SAVE));
     // In the game's own "download and save": a call to the network manager getter, and
     // the address of its "downloaded" step.
-    const uintptr_t m = s.scan("\xE8\x00\x00\x00\x00\x8B\x53\x6C\x33\xED\x8B\x8B\x34\x0A\x00\x00\x83\xFA\xFF\x48\x8B\xF0",
-                               "x????xxxxxxxxxxxxxxxxx");
+    const uintptr_t m = s.scan(PAT_COMBO_NET_MANAGER_CALL);
     g_mgr = reinterpret_cast<GetMgr_t>(m + 5 + at<int32_t>(m + 1));
-    const uintptr_t l = s.scan("\x8B\x83\x34\x0A\x00\x00\x89\x87\x94\x00\x00\x00\x48\x8D\x05\x00\x00\x00\x00",
-                               "xxxxxxxxxxxxxxx????");
+    const uintptr_t l = s.scan(PAT_COMBO_ON_LOADED_SITE);
     g_on_loaded = reinterpret_cast<Loaded_t>(l + 19 + at<int32_t>(l + 15));
-    g_text = reinterpret_cast<GameText_t>(s.scan(
-        "\x48\x89\x5C\x24\x08\x48\x89\x74\x24\x10\x48\x89\x7C\x24\x18\x4C\x89\x74\x24\x20\x55\x48\x8D\x6C\x24\xA9\x48\x81\xEC\x90\x00\x00\x00\x45\x84\xC0",
-        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
-    g_to_string = reinterpret_cast<ToString_t>(s.scan(
-        "\x40\x53\x48\x83\xEC\x20\x48\x8B\xD9\xE8\x00\x00\x00\x00\x48\x8B\x0B\x48\x8B\x01\x48\x83\xC4\x20\x5B\x48\xFF\x60\x10\xCC\xCC\xCC",
-        "xxxxxxxxxx????xxxxxxxxxxxxxxxxxx"));
-    g_stage_key = reinterpret_cast<StageKey_t>(s.scan(
-        "\x48\x89\x5C\x24\x18\x48\x89\x6C\x24\x20\x56\x48\x83\xEC\x20\x33\xDB\x8B\xEA\x48\x8B\xF1\x83\xFA\x05\x75\x4D\x48\x89\x19\x8D\x55\x0B",
-        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
-    g_input_key = reinterpret_cast<InputKey_t>(s.scan(
-        "\x40\x55\x53\x56\x57\x41\x54\x41\x56\x41\x57\x48\x8D\x6C\x24\x80\x48\x81\xEC\x80\x01\x00\x00\x48\x8B\x05\x00\x00\x00\x00\x48\x33\xC4\x48\x89\x45\x70\x48\x8B\xF2\x48\x8B\xF9\x49\x8B\xD0\x48\x8D\x4C\x24\x50\x45\x8B\xF9",
-        "xxxxxxxxxxxxxxxxxxxxxxxxxx????xxxxxxxxxxxxxxxxxxxxxxxx"));
+    g_text = reinterpret_cast<GameText_t>(s.scan(PAT_COMBO_GAME_TEXT));
+    g_to_string = reinterpret_cast<ToString_t>(s.scan(PAT_COMBO_TO_STRING));
+    g_stage_key = reinterpret_cast<StageKey_t>(s.scan(PAT_COMBO_STAGE_KEY));
+    g_input_key = reinterpret_cast<InputKey_t>(s.scan(PAT_COMBO_INPUT_KEY));
     {  // in the game's recipe rows: cmp dword [order flag], 0
-      const uintptr_t o = s.scan("\x44\x39\x35\x00\x00\x00\x00\x75\x4D\x44\x8D\x43\xFF\x85\xDB\x75", "xxx????xxxxxxxxx");
+      const uintptr_t o = s.scan(PAT_COMBO_INPUT_ORDER_FLAG);
       g_input_first = reinterpret_cast<const int*>(o + 7 + at<int32_t>(o + 3));
     }
   } catch (...) {
@@ -317,40 +298,40 @@ std::wstring search(const Filter& f, int sort, int page) {
   // then the filter: player, user ids (empty), character, its control type, vs character,
   // its control type, cleared, version, type, number, tags (empty), and the platform (6:
   // every platform, like the game sends).
-  alignas(8) uint8_t p[0x78] = {};
+  alignas(8) uint8_t p[gamepos::search_request::size] = {};
   static const int kSort[7][2] = {{4, 2}, {3, 2}, {1, 2}, {1, 1}, {5, 2}, {5, 1}, {2, 2}};
   const int* const so = kSort[sort < 0 || sort > 6 ? 0 : sort];
-  at<int>(reinterpret_cast<uintptr_t>(p) + 0x08) = page;
-  at<int>(reinterpret_cast<uintptr_t>(p) + 0x0C) = so[0];
-  at<int>(reinterpret_cast<uintptr_t>(p) + 0x10) = so[1];
-  at<int>(reinterpret_cast<uintptr_t>(p) + 0x14) = kPerPage;
-  at<int>(reinterpret_cast<uintptr_t>(p) + 0x18) = f.player >= 0 && f.player <= 3 ? f.player : -1;
-  at<int>(reinterpret_cast<uintptr_t>(p) + 0x38) = f.chara;
-  for (uintptr_t o : {0x3C, 0x40, 0x44, 0x48, 0x4C, 0x50, 0x54}) at<int>(reinterpret_cast<uintptr_t>(p) + o) = -1;
-  if (f.chara_nexus == 0 || f.chara_nexus == 1) at<int>(reinterpret_cast<uintptr_t>(p) + 0x3C) = f.chara_nexus;
-  at<int>(reinterpret_cast<uintptr_t>(p) + 0x40) = f.vs;
-  if (f.vs_nexus == 0 || f.vs_nexus == 1) at<int>(reinterpret_cast<uintptr_t>(p) + 0x44) = f.vs_nexus;
-  if (f.not_cleared) at<int>(reinterpret_cast<uintptr_t>(p) + 0x48) = 2;
-  if (f.current) at<int>(reinterpret_cast<uintptr_t>(p) + 0x4C) = 40;
-  if (f.type == 1 || f.type == 2) at<int>(reinterpret_cast<uintptr_t>(p) + 0x50) = f.type;
-  if (f.number > 0) at<int>(reinterpret_cast<uintptr_t>(p) + 0x54) = f.number;
+  at<int>(reinterpret_cast<uintptr_t>(p) + gamepos::search_request::page) = page;
+  at<int>(reinterpret_cast<uintptr_t>(p) + gamepos::search_request::sort_by) = so[0];
+  at<int>(reinterpret_cast<uintptr_t>(p) + gamepos::search_request::sort_order) = so[1];
+  at<int>(reinterpret_cast<uintptr_t>(p) + gamepos::search_request::per_page) = kPerPage;
+  at<int>(reinterpret_cast<uintptr_t>(p) + gamepos::search_request::made_by) = f.player >= 0 && f.player <= 3 ? f.player : -1;
+  at<int>(reinterpret_cast<uintptr_t>(p) + gamepos::search_request::chara) = f.chara;
+  for (uintptr_t o : {gamepos::search_request::chara_nexus, gamepos::search_request::vs, gamepos::search_request::vs_nexus, gamepos::search_request::cleared, gamepos::search_request::version, gamepos::search_request::type, gamepos::search_request::number}) at<int>(reinterpret_cast<uintptr_t>(p) + o) = -1;
+  if (f.chara_nexus == 0 || f.chara_nexus == 1) at<int>(reinterpret_cast<uintptr_t>(p) + gamepos::search_request::chara_nexus) = f.chara_nexus;
+  at<int>(reinterpret_cast<uintptr_t>(p) + gamepos::search_request::vs) = f.vs;
+  if (f.vs_nexus == 0 || f.vs_nexus == 1) at<int>(reinterpret_cast<uintptr_t>(p) + gamepos::search_request::vs_nexus) = f.vs_nexus;
+  if (f.not_cleared) at<int>(reinterpret_cast<uintptr_t>(p) + gamepos::search_request::cleared) = 2;
+  if (f.current) at<int>(reinterpret_cast<uintptr_t>(p) + gamepos::search_request::version) = gameinfo::newest_version;
+  if (f.type == 1 || f.type == 2) at<int>(reinterpret_cast<uintptr_t>(p) + gamepos::search_request::type) = f.type;
+  if (f.number > 0) at<int>(reinterpret_cast<uintptr_t>(p) + gamepos::search_request::number) = f.number;
   // Tags: a std::vector<int> (first, last, end of storage); the game copies it.
   static int tags[8];
   const size_t n = (std::min)(f.tags.size(), std::size(tags));
   for (size_t i = 0; i < n; i++) tags[i] = f.tags[i];
   if (n) {
-    at<int*>(reinterpret_cast<uintptr_t>(p) + 0x58) = tags;
-    at<int*>(reinterpret_cast<uintptr_t>(p) + 0x60) = tags + n;
-    at<int*>(reinterpret_cast<uintptr_t>(p) + 0x68) = tags + n;
+    at<int*>(reinterpret_cast<uintptr_t>(p) + gamepos::search_request::tags_begin) = tags;
+    at<int*>(reinterpret_cast<uintptr_t>(p) + gamepos::search_request::tags_end) = tags + n;
+    at<int*>(reinterpret_cast<uintptr_t>(p) + gamepos::search_request::tags_cap) = tags + n;
   }
   static std::string creator;
   creator = f.creator_id;
   if (!creator.empty()) {
-    at<std::string*>(reinterpret_cast<uintptr_t>(p) + 0x20) = &creator;
-    at<std::string*>(reinterpret_cast<uintptr_t>(p) + 0x28) = &creator + 1;
-    at<std::string*>(reinterpret_cast<uintptr_t>(p) + 0x30) = &creator + 1;
+    at<std::string*>(reinterpret_cast<uintptr_t>(p) + gamepos::search_request::creators_begin) = &creator;
+    at<std::string*>(reinterpret_cast<uintptr_t>(p) + gamepos::search_request::creators_end) = &creator + 1;
+    at<std::string*>(reinterpret_cast<uintptr_t>(p) + gamepos::search_request::creators_cap) = &creator + 1;
   }
-  at<int>(reinterpret_cast<uintptr_t>(p) + 0x70) = f.own_platform ? 3 : 6;
+  at<int>(reinterpret_cast<uintptr_t>(p) + gamepos::search_request::platform) = f.own_platform ? 3 : 6;
   alignas(8) uint8_t delegate[16] = {};  // no callback: the reply is polled
   if (!g_get_combo(mgr, p, delegate)) return L"Request failed, try again.";
   g_job = Job::Search;
@@ -387,8 +368,8 @@ std::wstring fetch(const Result& r, Job job) {
   const uintptr_t mgr = g_mgr();
   if (auto why = notReady(mgr); !why.empty()) return why;
   alignas(8) uint8_t p[0x10] = {};  // number, creator's platform
-  at<uint32_t>(reinterpret_cast<uintptr_t>(p) + 0x08) = r.number;
-  at<int>(reinterpret_cast<uintptr_t>(p) + 0x0C) = r.platform;
+  at<uint32_t>(reinterpret_cast<uintptr_t>(p) + gamepos::fetch_request::number) = r.number;
+  at<int>(reinterpret_cast<uintptr_t>(p) + gamepos::fetch_request::platform) = r.platform;
   alignas(8) uint8_t delegate[16] = {};
   if (!g_load(mgr, p, delegate)) return L"Request failed, try again.";
   g_job = job;
@@ -434,39 +415,39 @@ bool update(std::wstring& message) {
   if (g_job == Job::Search) {
     g_job = Job::None;
     const uintptr_t resp = mgr + kSearchResp;
-    const int status = at<int>(resp + 0xA8);
+    const int status = at<int>(resp + gamepos::response::status);
     if (status != 0) { message = failed(status); COMBO_LOG("combo online: search failed " + std::to_string(status)); return true; }
     g_results.clear();
     // Each result is 0x150 bytes since Ver. 2.04 (two fields added after the characters, so
     // everything from the creator on sits 8 bytes later): number, title, characters, the
     // creator (name at +0x58), platform, date, downloads, likes, clear rate, cleared, comment,
     // recipe, tags.
-    const uintptr_t first = at<uintptr_t>(resp + 0xB0), last = at<uintptr_t>(resp + 0xB8);
-    for (uintptr_t e = first; e && e + 0x150 <= last && g_results.size() < 50; e += 0x150) {
+    const uintptr_t first = at<uintptr_t>(resp + gamepos::response::data), last = at<uintptr_t>(resp + gamepos::response::data_end);
+    for (uintptr_t e = first; e && e + gamepos::search_result::size <= last && g_results.size() < 50; e += gamepos::search_result::size) {
       Result r;
-      r.number = at<uint32_t>(e + 0x00);
-      r.chara = at<int>(e + 0x28);
-      r.nexus = at<int>(e + 0x2C) != 0;
-      r.vs_chara = at<int>(e + 0x30);
-      r.vs_nexus = at<int>(e + 0x34) != 0;
-      r.author = gameString(e + 0x58);
-      r.platform = at<int>(e + 0xB8);
-      r.downloads = at<int>(e + 0xE0);
-      r.likes = at<int>(e + 0xE4);
-      r.clear_rate = at<int>(e + 0xE8);
-      r.cleared = at<int>(e + 0xEC) != 0;
-      r.comment = gameString(e + 0xF8);
-      r.version = at<int>(e + 0xF4);
+      r.number = at<uint32_t>(e + gamepos::search_result::number);
+      r.chara = at<int>(e + gamepos::search_result::chara);
+      r.nexus = at<int>(e + gamepos::search_result::nexus) != 0;
+      r.vs_chara = at<int>(e + gamepos::search_result::vs_chara);
+      r.vs_nexus = at<int>(e + gamepos::search_result::vs_nexus) != 0;
+      r.author = gameString(e + gamepos::search_result::author);
+      r.platform = at<int>(e + gamepos::search_result::platform);
+      r.downloads = at<int>(e + gamepos::search_result::downloads);
+      r.likes = at<int>(e + gamepos::search_result::likes);
+      r.clear_rate = at<int>(e + gamepos::search_result::clear_rate);
+      r.cleared = at<int>(e + gamepos::search_result::cleared) != 0;
+      r.comment = gameString(e + gamepos::search_result::comment);
+      r.version = at<int>(e + gamepos::search_result::version);
       std::vector<int> tags;
-      for (uintptr_t t = at<uintptr_t>(e + 0x138); t && t < at<uintptr_t>(e + 0x140) && tags.size() < 16; t += 4) {
+      for (uintptr_t t = at<uintptr_t>(e + gamepos::search_result::tags_begin); t && t < at<uintptr_t>(e + gamepos::search_result::tags_end) && tags.size() < 16; t += 4) {
         tags.push_back(at<int>(t));
         if (at<int>(t) == 1) r.official = true;
       }
-      r.title = titleText(gameString(e + 0x08));
+      r.title = titleText(gameString(e + gamepos::search_result::title));
       r.tags = tagTexts(tags);
-      r.steps = stepTexts(gameString(e + 0x118), r.version);
-      r.stage = stageText(at<int>(e + 0xF0));
-      r.creator_id = gameString(e + 0x38);
+      r.steps = stepTexts(gameString(e + gamepos::search_result::steps), r.version);
+      r.stage = stageText(at<int>(e + gamepos::search_result::stage));
+      r.creator_id = gameString(e + gamepos::search_result::creator_id);
       g_results.push_back(std::move(r));
     }
     message = g_results.empty() ? L"No combos found" : std::to_wstring(g_results.size()) + L" combos found";
@@ -479,8 +460,8 @@ bool update(std::wstring& message) {
   const Job job = g_job;
   g_job = Job::None;
   const uintptr_t resp = mgr + kLoadResp;
-  const int status = at<int>(resp + 0xA8);
-  if (status != 0 || at<size_t>(resp + 0xB0 + 0x10) == 0) {
+  const int status = at<int>(resp + gamepos::response::status);
+  if (status != 0 || at<size_t>(resp + gamepos::response::data + 0x10) == 0) {
     message = failed(status);
     COMBO_LOG("combo online: download failed " + std::to_string(status));
     return true;
@@ -491,7 +472,7 @@ bool update(std::wstring& message) {
       message = fight ? L"That combo is for another character" : L"Open this in training mode";
       return true;
     }
-    const std::vector<uint8_t> block = unbase64url(gameString(resp + 0xB0, 1 << 20));
+    const std::vector<uint8_t> block = unbase64url(gameString(resp + gamepos::response::data, 1 << 20));
     bool reloading = false;
     message = combo_trials::startData(block.data(), block.size(), reloading);
     if (message.empty()) message = (reloading ? L"Loading the fight for No." : L"Trying No.") + std::to_wstring(g_downloading.number) + L" (not saved).";
@@ -504,16 +485,16 @@ bool update(std::wstring& message) {
   }
   // What the game's download request carries into that step: number, official, cleared,
   // creator's platform; it reports back at +0x88 (1 = stored).
-  alignas(8) uint8_t req[0x98] = {};
+  alignas(8) uint8_t req[gamepos::store_request::size] = {};
   const uintptr_t q = reinterpret_cast<uintptr_t>(req);
-  at<uint32_t>(q + 0x8C) = g_downloading.number;
-  at<uint8_t>(q + 0x90) = g_downloading.official ? 1 : 0;
-  at<uint8_t>(q + 0x91) = g_downloading.cleared ? 1 : 0;
-  at<int>(q + 0x94) = g_downloading.platform;
+  at<uint32_t>(q + gamepos::store_request::number) = g_downloading.number;
+  at<uint8_t>(q + gamepos::store_request::official) = g_downloading.official ? 1 : 0;
+  at<uint8_t>(q + gamepos::store_request::cleared) = g_downloading.cleared ? 1 : 0;
+  at<int>(q + gamepos::store_request::platform) = g_downloading.platform;
   g_on_loaded(req, resp, true);
-  if (at<int>(q + 0x88) != 1) {
+  if (at<int>(q + gamepos::store_request::result) != 1) {
     message = L"The game couldn't store the combo";
-    COMBO_LOG("combo online: store failed " + std::to_string(at<int>(q + 0x88)));
+    COMBO_LOG("combo online: store failed " + std::to_string(at<int>(q + gamepos::store_request::result)));
     return true;
   }
   COMBO_LOG("combo online: stored No." + std::to_string(g_downloading.number));

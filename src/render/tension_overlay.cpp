@@ -16,6 +16,7 @@
 // #define TENSION_DEBUG_SCAN
 
 #include "tension_overlay.h"
+#include "minimum_wall_damage.h"
 
 #include "arcsys.h"
 #include "menu.h"
@@ -29,6 +30,7 @@
 #include <cwctype>
 #include <string>
 #include <vector>
+#include "offsets.h"
 
 namespace {
   constexpr int BOX_WIDTH = 620;
@@ -36,13 +38,13 @@ namespace {
   constexpr int LINE_HEIGHT = 40;
   constexpr double TEXT_SCALE = 1.2;
 
-  // Wall damage lives on the character being hit, in asw_player::wall_damage (read from the game's
+  // Wall damage lives on the character being hit, at asw_player::wall_damage (read from the game's
   // wall code). Once it is at 3000 or more, the next wall hit sticks the defender
   // and the game adds 10000; at 10000 or more the next hit breaks the wall, and it
   // resets to 0.
   // Thresholds are the game's own values, hardcoded. Read them from the game if a patch changes them.
-  constexpr int WALL_STICK = 3000;
-  constexpr int WALL_BREAK = 10000;
+  constexpr int WALL_STICK = MinimumWallDamageSetting::wall_stick;
+  constexpr int WALL_BREAK = MinimumWallDamageSetting::wall_break;
 
   std::wstring format_wall(const int value) {
     if (value >= WALL_BREAK) return L"STICK (next hit breaks)";

@@ -34,7 +34,15 @@ public:
     void resetButtons();
     void loadButtons();
     void checkBinds(bool await = false);
+    void pollBindings(unsigned short held, unsigned short edge, unsigned long long now);
+    int takePresetRequest();
+    void forgetPadChords();
 
 private:
     bool buttonStates[BUTTON_COUNT] = {};
+    bool suppressRepeat[256]{};
+    int presetRequest = -1;
+    struct PendingChord { unsigned short mask = 0; unsigned long long until = 0; };
+    PendingChord pending[BUTTON_COUNT + binds::SWITCH_COUNT + binds::PRESET_LIMIT]{};
+    unsigned inputEpoch = 0;
 };

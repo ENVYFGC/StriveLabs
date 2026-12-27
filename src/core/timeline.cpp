@@ -76,6 +76,11 @@ void Timeline::pressHotkey(int action)
     pendingHotkeys |= 1u << action;
 }
 
+bool Timeline::inTraining() const
+{
+    return gameState && gameState->checkMode() && gameState->checkModeTraining();
+}
+
 int Timeline::mode() const
 {
     if (!gameState) return 0;  // asked before the hooks are set up (the game still starting)

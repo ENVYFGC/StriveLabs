@@ -7,6 +7,7 @@
 
 namespace imgui_overlay {
   bool install();   // call once at startup; true if the Present hook is in place
+  bool installWaiting();
   bool running();   // true once ImGui has drawn its first frame
   // Game thread: the tension overlay's lines for this frame ("P1 Burst: 1.07"...).
   void setTensionLines(const std::vector<std::wstring>& lines);
@@ -29,6 +30,7 @@ namespace imgui_overlay {
   bool onlinePickerOpen();
   int takeOnlinePickStep();
   bool typing();
+  bool shortcutBlocked();
   void noteOnlineKey();
   void note(const std::string& text);
 
@@ -63,7 +65,21 @@ namespace imgui_overlay {
     int adv[2] = {0, 0};
   };
   void setFrameBar(const FrameBarView& view);
+  void hideFrameBar();
 
   // Game thread: put every window back to its default place and size.
+  enum class Window { FrameBar, Meters, Damage, Version, Timeline };
+  void resetWindow(Window which);
   void resetWindows();
+
+  struct WinLayout {
+    std::string id;
+    float x = 0, y = 0, w = 0, h = 0;
+    bool collapsed = false;
+    float open_h = 0;
+    float aux_a = 0, aux_b = 0;
+    float display_w = 0, display_h = 0, unit_x = 0, unit_y = 0;
+  };
+  bool windowLayout(std::vector<WinLayout>& out, bool& busy, bool& touched);
+  void applyWindowLayout(const std::vector<WinLayout>& to);
 }

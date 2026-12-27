@@ -2,6 +2,7 @@
 
 #include <Unreal/AActor.hpp>
 #include "struct_util.h"
+#include "offsets.h"
 #include "bbscript.h"
 
 void ASWInitFunctions();
@@ -708,7 +709,8 @@ public:
 
   FIELD(0xC55C, ID_CMNACT, cur_cmn_action_id); // original: 0xC26C + 0x060 = 0xC2CC
   FIELD(0xD298, int, slowdown_timer); // original: 0xCF9C + 0x060 = 0xCFFC
-  FIELD(0xD8B0, int, wall_damage); // accumulated on the defending player
+  static constexpr int wall_damage_offset = gamepos::entity::wall_damage;
+  FIELD(wall_damage_offset, int, wall_damage); // accumulated on the defending player
   FIELD(0x109A0, MoveDataCollection, move_datas);
 
   FIELD(0x103F0, int, afro); // m_IsAfro Header: 0xed28, Offset: 0x508
@@ -716,6 +718,7 @@ public:
   FIELD(0x1042C, int, afroH);
 
   int calc_advantage();
+  bool guard_window() const;
   int script_frames_left();  // frames until the current state script ends, -1 if unknown
   bool is_in_hitstun() const;
   bool is_in_blockstun() const;
@@ -732,6 +735,7 @@ public:
   bool is_stunned() const;
   bool is_jump_recovery() const;
   bool is_stance_idle() const;
+  bool is_stance_cancel() const;
   bool is_fdash() const;
   bool is_move(std::string_view moveId) const;
 

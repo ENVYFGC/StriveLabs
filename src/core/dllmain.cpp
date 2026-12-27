@@ -3,18 +3,42 @@
 
 #include "arcsys.h"
 #include "keybindings.h"
+#include "pose_guide.h"
 #include "draw_utils.h"
 #include "framebar.h"
 #include "hitboxes.h"
 #include "keybinds.h"
+#include "bind_watcher.h"
 #include "imgui_overlay.h"
+#include "update_check.h"
 namespace crash_log { void install(const std::filesystem::path& dir); }
 namespace select_memory { void init(const std::filesystem::path& dir); void save(); }
-namespace recolor_test { void init(const std::filesystem::path& dir); void update(bool round_started); void afterBattleUpdate(); void battleGone(); void menuUpdate(bool in_fight); void menuRelease(); bool isOpen(); bool holdsFight(); bool setupRunning();
+namespace recolor_test { void init(const std::filesystem::path& dir); void update(bool round_started); void afterBattleUpdate(); void battleGone(); void fightRan(); void menuUpdate(bool in_fight); void menuRelease(); bool isOpen(); bool holdsFight(); bool setupRunning();
                          void toggleCamera(); bool gameCameraPov(float out[7], const void** manager = nullptr); void gameCameraPutBack(); bool soloCamera(); void soloCameraOff(); void replayCamera(); void toggle(); void outsideTraining();
                          bool freeCameraOn(); float freeCameraFovNow(); void setFreeCameraFov(float deg); }
 #include "box_editor.h"
+#include <Windows.h>
+#include <sstream>
+#include <string_view>
+
+#if defined(STRIVELABS_MOTION_SELF_TEST)
+#include <Unreal/Hooks.hpp>
+namespace box_editor { void motionCheck(const std::filesystem::path&); void motionNative(); }
+static bool motionCheckRequested(){
+    std::wistringstream args(GetCommandLineW());
+    std::wstring token;
+    bool run=false,offline=false,noUI=false;
+    while(args>>token){
+        if(token==L"-SLMotionCheck")run=true;
+        if(token==L"-nullrhi")offline=true;
+        if(token==L"-unattended")noUI=true;
+    }
+    return run && offline && noUI;
+}
+#endif
+
 #include "shot_tools.h"
+#include "fx_hold.h"
 #include "menu.h"
 #include "recordings.h"
 #include "replay_manager.h"
@@ -54,6 +78,7 @@ using namespace std::chrono_literals;
 #include "Windows.h"
 #include <psapi.h>
 #include <Xinput.h>
+#include "offsets.h"
 #pragma comment(lib, "xinput9_1_0.lib")
 
 #define STRIVEFRAMEDATA_API __declspec(dllexport)
@@ -150,11 +175,11 @@ PLH::x64Detour* OnlineUsersDone_Detour = nullptr;
 
 static bool onlineUserKnown(const uint8_t* sub, int local_user)
 {
-    if (*reinterpret_cast<const int32_t*>(sub + 0xDA0) == *reinterpret_cast<const int32_t*>(sub + 0xDCC)) return false;
-    const int32_t* hash = *reinterpret_cast<int32_t* const*>(sub + 0xDD8);
-    if (!hash) hash = reinterpret_cast<const int32_t*>(sub + 0xDD0);
-    const int64_t size = *reinterpret_cast<const int32_t*>(sub + 0xDE0);
-    const uint8_t* items = *reinterpret_cast<uint8_t* const*>(sub + 0xD98);
+    if (*reinterpret_cast<const int32_t*>(sub + gamepos::online_sub::users_num) == *reinterpret_cast<const int32_t*>(sub + gamepos::online_sub::users_free)) return false;
+    const int32_t* hash = *reinterpret_cast<int32_t* const*>(sub + gamepos::online_sub::users_hash);
+    if (!hash) hash = reinterpret_cast<const int32_t*>(sub + gamepos::online_sub::users_hash_inline);
+    const int64_t size = *reinterpret_cast<const int32_t*>(sub + gamepos::online_sub::users_hash_size);
+    const uint8_t* items = *reinterpret_cast<uint8_t* const*>(sub + gamepos::online_sub::users_items);
     int32_t at = hash[(size - 1) & static_cast<int64_t>(local_user)];
     for (int guard = 0; at != -1 && guard < 4096; guard++)
     {
@@ -250,6 +275,10 @@ public:
             {
                 keybindings.checkBinds(false);
                 pollGamepad();
+                // This loop cannot paint the UI or start a recording. Don't
+                // queue a press for an unrelated frame after the user resumes.
+                for (int a = binds::LEGACY_COUNT; a < binds::COUNT; ++a)
+                    keybindings.resetAction(a);
                 // Under Proton, key presses are only read in when the window's thread checks its
                 // queue, and this loop holds that thread. This lets them in without handling any.
                 // (Wine only: on Windows input arrives anyway, so nothing changes there.)
@@ -288,7 +317,7 @@ class UeTracker
 
         /* HUD Rendering vtable hook*/
         const auto** AHUD_vtable = (const void**)get_rip_relative(
-            sigscan::get().scan("\x48\x8D\x05\x00\x00\x00\x00\xC6\x83\x18\x03", "xxx????xxxx") + 3);
+            sigscan::get().scan(PAT_AHUD_VTABLE) + 3);
         orig_AHUDPostRender = (funcAHUDPostRender_t)vtable_hook(AHUD_vtable, 214, hook_AHUDPostRender);
     }
 
@@ -526,6 +555,7 @@ void hook_AHUDPostRender(void* hud)
             if (!hud_hidden || imgui_overlay::running())
             {
                 if (ModMenu::instance().barEnabled()) the_bar.draw();
+                else imgui_overlay::hideFrameBar();
                 tension_overlay.draw();
             }
         }
@@ -543,13 +573,9 @@ static void pollGamepad()
     static WORD prev = 0;
     const WORD now = binds::heldPadMask(), edge = now & ~prev;
     prev = now;
-    if (!edge) return;
-    if (binds::capturing >= 0) { binds::offerPad(now); return; }
-    for (int a = 0; a < binds::COUNT; a++)
-    {
-        const WORD m = binds::pad[a];
-        if (m && (now & m) == m && (edge & m)) keybindings.setButtonIndex(a, true);
-    }
+    keybindings.pollBindings(now,edge,GetTickCount64());
+    if(const int request=keybindings.takePresetRequest();request>=0)
+        ModMenu::instance().presetShortcut(request,pause_manager.cinematicShouldAdvance());
 }
 
 using funcCameraUpdate_t = void (*)(void*, float);
@@ -582,7 +608,7 @@ static void fightSkipped()
         found = -1;
         try
         {
-            if (sigscan::get().scan("\x48\x8B\x89\xC0\x02\x00\x00\x48\x85\xC9\x74\x0A\x48\x8B\x01\x48\xFF\xA0\x80\x06\x00\x00", "xxxxxxxxxxxxxxxxxxxxxx")) found = 1;
+            if (sigscan::get().scan(PAT_CAMERA_UPDATE_CHECK)) found = 1;
         }
         catch (...) {}
         if (found < 0)
@@ -627,6 +653,7 @@ void hook_UpdateBattle(AREDGameState_Battle* GameState, float DeltaTime)
         combo_trials::update(false);  // a trial's settings never go into other modes
         perf::Scope game(perf::GAME);
         g_fight_skipped = false;
+        fx_hold::release();
         orig_UpdateBattle(GameState, DeltaTime);
         return;
     }
@@ -666,7 +693,8 @@ void hook_UpdateBattle(AREDGameState_Battle* GameState, float DeltaTime)
     if (keybindings.takeAction(binds::STEP_BACK) && game_state.checkModeReplay()) ReplayManager::instance().stepBack();
     if (keybindings.takeAction(binds::TICK_BACK) && game_state.checkModeReplay()) ReplayManager::instance().stepTick(-1);
     if (keybindings.takeAction(binds::TICK_FORWARD) && game_state.checkModeReplay()) ReplayManager::instance().stepTick(1);
-    if (keybindings.takeAction(binds::FREE_CAMERA) && held_modes) recolor_test::toggleCamera();  // (with or without the color editor)
+    const bool poseCamera=pose_guide::requestView.exchange(false) && pose_guide::active()>=0;
+    if ((keybindings.takeAction(binds::FREE_CAMERA) || poseCamera) && held_modes) recolor_test::toggleCamera();  // (with or without the color editor)
     if (keybindings.takeAction(binds::FREE_CAMERA_WIDER) && recolor_test::freeCameraOn()) ModMenu::instance().nudgeFreeCameraFov(1, recolor_test::freeCameraFovNow());
     if (keybindings.takeAction(binds::FREE_CAMERA_NARROWER) && recolor_test::freeCameraOn()) ModMenu::instance().nudgeFreeCameraFov(-1, recolor_test::freeCameraFovNow());
     recolor_test::setFreeCameraFov(static_cast<float>(ModMenu::instance().freeCameraFov()));
@@ -675,6 +703,8 @@ void hook_UpdateBattle(AREDGameState_Battle* GameState, float DeltaTime)
     if (keybindings.takeAction(binds::RELOAD_SCRIPT) && game_state.checkModeTraining()) box_editor::reloadMoveFiles();
     if (keybindings.takeAction(binds::ONLINE_VERSION)) imgui_overlay::noteOnlineKey();
     if (keybindings.takeAction(binds::HIDE_HUD)) hud_hide::toggle(game_state.currentMode());
+    for (int action=binds::LEGACY_COUNT;action<binds::COUNT;++action)
+        if(keybindings.takeAction(action) && held_modes)ModMenu::instance().runShortcut(action);
     {
         perf::Scope timed(perf::TRIALS);
         combo_trials::update(game_state.checkModeTraining());
@@ -683,7 +713,8 @@ void hook_UpdateBattle(AREDGameState_Battle* GameState, float DeltaTime)
         perf::Scope timed(perf::PAUSE_MENU);
         game_menu::update();
     }
-    if (game_state.checkModeTraining() && orig_KeyJustPressed) g_training_pending |= pressed;
+    if (game_state.checkModeTraining())
+        g_training_pending |= orig_KeyJustPressed ? pressed : (recordings::streamMix() ? pressed & kFakePlayback : 0u);
     else g_training_pending = 0;
 
     if (game_state.checkModeReplay())
@@ -700,6 +731,7 @@ void hook_UpdateBattle(AREDGameState_Battle* GameState, float DeltaTime)
         perf::Scope timed(perf::COLORS);
         if (game_state.checkModeTraining()) { recolor_test::update(false); recolor_test::afterBattleUpdate(); box_editor::tick(); shot_tools::tick(); }  // paused here too
         else if (game_state.checkModeReplay()) recolor_test::replayCamera();
+        if (style == 1 || scan_hold) fx_hold::hold();
         fightSkipped();
         return;
     }
@@ -722,14 +754,16 @@ void hook_UpdateBattle(AREDGameState_Battle* GameState, float DeltaTime)
     game_state.checkRound();
 
     const bool round_started = game_state.roundJustStarted;
+    const unsigned fresh_wall_damage = game_state.checkModeTraining()
+        ? ModMenu::instance().rollWallDamage(round_started) : 0;
     if (round_started) input_delay::forget_wanted = true;
     if (game_state.roundJustStarted)
     {
         game_state.roundJustStarted = false;
         g_overlays_visible = true;
-        // Round call is the sync point: an armed stream begins here, and
-        // re-begins on every reset, so the dummy's inputs line up with the
-        // round rather than with when the user opened the menu.
+        // The battle-start event follows a position reset whether or not
+        // the player uses the Round Call intro. Draw once per restart.
+        if (recordings::streamMix()) COMBO_LOG("mix: roll at battle start");
         recordings::streamOnRoundStart();
         combo_trials::onRoundStart();
         ReplayManager::instance().onRoundStart();
@@ -758,40 +792,58 @@ void hook_UpdateBattle(AREDGameState_Battle* GameState, float DeltaTime)
         shot_tools::tick();
     }  // the free camera, paused
     if (game_state.checkModeReplay() && !Timeline::instance().canAdvanceFrame()) recolor_test::replayCamera();
-    if (!Timeline::instance().canAdvanceFrame()) { fightSkipped(); return; }  // timeline pause: no fight update this frame
+    if (!Timeline::instance().canAdvanceFrame()) { fx_hold::hold(); fightSkipped(); return; }  // timeline pause: no fight update this frame
+    if(game_state.checkModeTraining()) box_editor::beforeAdvance();
     if (g_training_pending)
     {
         g_training_press = g_training_pending;
         g_training_pending = 0;
-        COMBO_LOG(std::string("training: ") + (g_training_press & kFakeRecord ? "record " : "") + (g_training_press & kFakePlayback ? "playback " : "")
+        // An armed mix owns only the StriveLabs Play bind. Avoid starting
+        // vanilla slot playback alongside it or rerolling twice on a reset.
+        if ((g_training_press & kFakePlayback) && recordings::streamMix() && game_state.checkModeTraining())
+        {
+            g_training_press &= ~kFakePlayback;
+            if (!round_started && !(g_training_press & (kFakeRecord | kFakeReset))) {
+                recordings::streamPlayMix();
+                COMBO_LOG("training: play mix bind");
+            }
+        }
+        if (g_training_press) COMBO_LOG(std::string("training: ") + (g_training_press & kFakeRecord ? "record " : "") + (g_training_press & kFakePlayback ? "playback " : "")
                   + (g_training_press & kFakeReset ? "reset " : "") + "bind");
     }
-    const auto applyMinimumWallDamage = []
+    const auto applyMinimumWallDamage = [](unsigned fresh)
     {
-        if (!game_state.checkModeTraining()) return;
+        // A position reset clears damage before the new battle starts. Don't
+        // reapply the old minimum between those two events.
+        if (!game_state.roundActive || !game_state.checkModeTraining()) return;
+        auto& menu = ModMenu::instance();
+        const int minimum[2] = {menu.minimumWallDamage(0), menu.minimumWallDamage(1)};
+        if (minimum[0] < 0 && minimum[1] < 0) return;
         if (auto* engine = asw_engine::get())
         {
             for (int side = 0; side < 2; ++side)
             {
-                int damage = ModMenu::instance().minimumWallDamage(side);
+                int damage = minimum[side]; // FIELD setters take a mutable reference.
+                if (damage < 0) continue;
                 auto* player = engine->players[side].entity;
-                if (damage >= 0 && player)
-                {
-                    damage = (std::max)(damage, player->wall_damage);
+                // A new Random roll can be lower than the last one. Start it
+                // exactly once, before gameplay. Preserve hits after that.
+                if (player && ((fresh & (1u << side)) || player->wall_damage < damage))
                     player->wall_damage = damage;
-                }
             }
         }
     };
-    applyMinimumWallDamage();
+    applyMinimumWallDamage(fresh_wall_damage);
     {
         perf::Scope game(perf::GAME);
         g_fight_skipped = false;
+        fx_hold::release();
         g_fight_tick++;
+        recolor_test::fightRan();
         orig_UpdateBattle(GameState, DeltaTime);
     }
     // The game can lower the counters during its update.
-    applyMinimumWallDamage();
+    applyMinimumWallDamage(0);
     if (game_state.checkModeTraining())
     {
         perf::Scope timed(perf::COLORS);
@@ -927,6 +979,7 @@ static void dropKeysOutsideFight()
             else COMBO_LOG("hide all HUD: not used in online matches");
         }
         keybindings.resetButtons();
+        keybindings.forgetPadChords();
         // Only when the overlay draws out here (an online fight, the online version
         // window): never while the game is still starting up.
         if (g_any_fight || imgui_overlay::onlinePickerOpen())
@@ -985,7 +1038,7 @@ void hook_UpdateSystem(uintptr_t System)
                   " system updates without a battle update");
       was_fight = g_any_fight;
     }
-    if (!g_any_fight) recolor_test::battleGone();  // effect colors go back once there's no fight of any kind
+    if (!g_any_fight) { recolor_test::battleGone(); if (GetTickCount64() - g_any_battle_update > 3000) fx_hold::release(); }  // effect colors go back once there's no fight of any kind
     if (const int mode = game_state.currentMode(); mode >= 0 && mode != 8) { box_editor::outsideTraining(); shot_tools::off(); recolor_test::outsideTraining(); if (mode != 0x17) recolor_test::soloCameraOff(); recordings::streamStop(); combo_trials::streamRestore(false); }  // (the menus too: never a Script & boxes edit while the next fight loads; 8 is training)
     // Saved recolors on the menus' models (character select), only with no fight at all.
     if (!g_any_fight) recolor_test::menuUpdate(false);
@@ -996,10 +1049,10 @@ void hook_UpdateSystem(uintptr_t System)
     // function at +0x60. Hooked once, as soon as the first controller exists.
     if (!orig_KeyJustPressed && orig_KeyConfigLookup && System)
     {
-        if (auto* controller = *reinterpret_cast<void**>(System + 0x1F8))
+        if (auto* controller = *reinterpret_cast<void**>(System + gamepos::system::battle_key))
         {
             auto** vtable = *reinterpret_cast<const void***>(controller);
-            orig_KeyJustPressed = reinterpret_cast<funcKeyJustPressed_t>(vtable_hook(vtable, 0x60 / 8, reinterpret_cast<const void*>(&hook_KeyJustPressed)));
+            orig_KeyJustPressed = reinterpret_cast<funcKeyJustPressed_t>(vtable_hook(vtable, gamepos::key_controller::vt_just_pressed / 8, reinterpret_cast<const void*>(&hook_KeyJustPressed)));
         }
     }
 }
@@ -1027,7 +1080,7 @@ void hook_WorldTick(void* world, int type, float dt)
 {
     orig_WorldTick(world, type, dt);
     static bool was_down = false;
-    const bool down = g_experiments_on && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) && (GetAsyncKeyState('K') & 0x8000);
+    const bool down = g_experiments_on && BindWatcherI::desktopInputEnabled() && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) && (GetAsyncKeyState('K') & 0x8000);
     if (down && !was_down)
     {
         DWORD pid = 0;
@@ -1106,9 +1159,7 @@ void installTimelineHooks(bool at_startup)
     g_timeline_hooks_tried = true;
     try
     {
-        const uintptr_t counter = sigscan::get().scan(
-            "\x48\x8B\x05\x00\x00\x00\x00\x48\xFF\xC0\x48\x89\x05\x00\x00\x00\x00\x48\x83\xF8\x06",
-            "xxx????xxxxxx????xxxx");
+        const uintptr_t counter = sigscan::get().scan(PAT_FRAME_COUNTER);
         g_frame_counter = static_cast<uint64_t*>(get_rip_relative(counter + 3));
         if (get_rip_relative(counter + 13) != static_cast<void*>(g_frame_counter))
         {
@@ -1116,9 +1167,7 @@ void installTimelineHooks(bool at_startup)
             COMBO_LOG("timeline: the frame counter doesn't look right, jumps are off");
             return;
         }
-        const uint64_t tick = sigscan::get().scan(
-            "\x48\x8B\xC4\x55\x53\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8D\xA8\x38\xFE\xFF\xFF\x48\x81\xEC\x88\x02\x00\x00\x0F\x29\x70\xA8\x48\x8B\xF9",
-            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+        const uint64_t tick = sigscan::get().scan(PAT_WORLD_TICK);
         g_world_tick_detour = new PLH::x64Detour(tick, reinterpret_cast<uint64_t>(&hook_WorldTick), reinterpret_cast<uint64_t*>(&orig_WorldTick));
         if (!g_world_tick_detour->hook())
         {
@@ -1135,9 +1184,7 @@ void installTimelineHooks(bool at_startup)
         }
         try
         {
-            const uint64_t ctor = sigscan::get().scan(
-                "\x48\x89\x5C\x24\x08\x48\x89\x6C\x24\x10\x48\x89\x74\x24\x18\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x83\xEC\x20\x45\x33\xF6\x48\x63\xEA\x4C\x8B\xF9\x4C\x8D\x61\x48",
-                "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+            const uint64_t ctor = sigscan::get().scan(PAT_ROLLBACK_CTOR);
             g_rollback_ctor_detour = new PLH::x64Detour(ctor, reinterpret_cast<uint64_t>(&hook_RollbackCtor), reinterpret_cast<uint64_t*>(&orig_RollbackCtor));
             if (!g_rollback_ctor_detour->hook())
             {
@@ -1201,10 +1248,11 @@ public:
     StriveFrameData()
         : CppUserModBase()
     {
-        ModName = STR("Strive Frame Data");
-        ModVersion = STR("1.05");
-        ModDescription = STR("A tool to display frame advantage.");
-        ModAuthors = STR("pbozai, Sevoi");
+        constexpr std::string_view version{update_check::kVersion};
+        ModName = STR("StriveLabs");
+        ModVersion.assign(version.begin(), version.end());
+        ModDescription = STR("Training, replay and editing tools for Guilty Gear Strive.");
+        ModAuthors = STR("ENVYFGC, pbozai, Sevoi");
         UpdateBattle_Detour = nullptr;
         MatchStart_Detour = nullptr;
         // Do not change this unless you want to target a UE4SS version
@@ -1228,8 +1276,31 @@ public:
         std::string failed;
         try
         {
+#if defined(STRIVELABS_MOTION_SELF_TEST)
+            // Explicit headless self-test only. Keep the normal update gate,
+            // menu, input, graphics and fight hooks out of this test process.
+            if (motionCheckRequested()) {
+                auto dir=Program->get_working_directory();
+                if (update_check::decideWaiting(dir)) return;
+                auto report=std::filesystem::path(dir)/"StriveLabs_project_checks"/("motion-"+std::to_string(GetCurrentProcessId()));
+                std::filesystem::create_directories(report);
+                ComboLog::instance().init(report);
+                log_started=true;
+                COMBO_LOG("motion self-test: headless start");
+                pak_mount::probe(dir);
+                box_editor::motionCheck(std::filesystem::path(dir)/"StriveLabs_scripts"/"db"/"GGSTRonRemake.ron");
+                // The shipped UE4SS runtime only exports the two-argument callback.
+                RC::Unreal::Hook::RegisterEngineTickPostCallback(
+                    [](RC::Unreal::UEngine*, float){
+                        static bool once=false;
+                        if(!once){once=true;box_editor::motionNative();}
+                    });
+                return;
+            }
+#endif
+
             start();
-            g_mod_ready.store(true, std::memory_order_release);
+            if (!update_check::waiting()) g_mod_ready.store(true, std::memory_order_release);
             return;
         }
         catch (const std::exception& e)
@@ -1246,51 +1317,82 @@ public:
             catch (...) {}
         }
         COMBO_LOG("StriveLabs off: its start-up stopped (" + failed + "). The game runs without the mod.");
+        COMBO_LOG(patternReport());
         Output::send<LogLevel::Error>(STR("StriveLabs off: its start-up stopped. See combo_log.txt.\n"));
     }
 
     bool log_started = false;
 
+    static bool gameWindowUp()
+    {
+        bool up = false;
+        EnumWindows([](HWND w, LPARAM p) -> BOOL {
+            DWORD pid = 0;
+            wchar_t cls[32] = {};
+            GetWindowThreadProcessId(w, &pid);
+            if (pid != GetCurrentProcessId() || !IsWindowVisible(w) || !GetClassNameW(w, cls, 32) || wcscmp(cls, L"UnrealWindow") != 0) return TRUE;
+            *reinterpret_cast<bool*>(p) = true;
+            return FALSE;
+        }, reinterpret_cast<LPARAM>(&up));
+        return up;
+    }
+
+    static std::string patternReport()
+    {
+        std::string line = "start-up: " + std::to_string(sigscan::searched()) + " pattern searches";
+        const std::vector<std::string> miss = sigscan::missing();
+        if (miss.empty()) return line + ", all found";
+        line += ", " + std::to_string(miss.size()) + " not found:";
+        for (const std::string& m : miss) line += " " + m;
+        return line;
+    }
+
     void start()
     {
-        const uint64_t UpdateBattle_Addr = sigscan::get().scan(
-            "\x40\x53\x57\x41\x54\x41\x55\x48\x81\xEC\x88\x00\x00\x00", "xxxxxxxxxxxxxx");
+        if (update_check::decideWaiting(UE4SSProgram::get_program().get_working_directory()))
+        {
+            ComboLog::instance().init(UE4SSProgram::get_program().get_working_directory());
+            log_started = true;
+            char stamp[16];
+            snprintf(stamp, sizeof(stamp), "%08X", update_check::gameStamp());
+            COMBO_LOG(std::string("StriveLabs is waiting: the game (build ") + stamp + ") was updated after this StriveLabs was made. Nothing is hooked. Ctrl+F5 in the game runs it anyway from the next start. A file ue4ss/StriveLabs_run_anyway.txt holding " + stamp + " does the same.");
+            update_check::start();
+            std::thread([] {
+                const ULONGLONG from = GetTickCount64();
+                while (!gameWindowUp() && GetTickCount64() - from < 30000) Sleep(250);
+                Sleep(3000);
+                imgui_overlay::installWaiting();
+            }).detach();
+            return;
+        }
+        const uint64_t UpdateBattle_Addr = sigscan::get().scan(PAT_UPDATE_BATTLE);
         UpdateBattle_Detour = new PLH::x64Detour(UpdateBattle_Addr, reinterpret_cast<uint64_t>(&hook_UpdateBattle),
                                                  reinterpret_cast<uint64_t*>(&orig_UpdateBattle));
         UpdateBattle_Detour->hook();
 
         // https://github.com/TheLettuceClub/StriveSAMMI/blob/7292cc225bd4de2b389e92b227c1b2793609c4e1/GGSTSammi/src/dllmain.cpp#L435
-        const uint64_t MatchStart_Addr = sigscan::get().scan(
-            "\x48\x89\x5c\x24\x10\x55\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8d\x6c\x24\xf0\x48\x81\xec\x10\x01\x00\x00\x0f\x29\xb4\x24",
-            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+        const uint64_t MatchStart_Addr = sigscan::get().scan(PAT_MATCH_START);
         MatchStart_Detour = new PLH::x64Detour(MatchStart_Addr, reinterpret_cast<uint64_t>(&hook_MatchStart),
                                                reinterpret_cast<uint64_t*>(&orig_MatchStart));
         MatchStart_Detour->hook();
 
-        const uint64_t UpdateBattleInput_Addr = sigscan::get().scan(
-            "\x0F\xB7\x41\x02\x44\x0F\xB7\xD2", "xxxxxxxx");
+        const uint64_t UpdateBattleInput_Addr = sigscan::get().scan(PAT_UPDATE_BATTLE_INPUT);
         UpdateBattleInput_Detour = new PLH::x64Detour(UpdateBattleInput_Addr,
                                                       reinterpret_cast<uint64_t>(&hook_UpdateBattleInput),
                                                       reinterpret_cast<uint64_t*>(&orig_UpdateBattleInput));
         UpdateBattleInput_Detour->hook();
 
-        const uint64_t UpdateSystem_Addr = sigscan::get().scan(
-            "\x48\x89\x5C\x24\x00\x48\x89\x74\x24\x00\x57\x48\x83\xEC\x00\x33\xDB\x48\x8B\xF1\x8B\xFB",
-            "xxxx?xxxx?xxxx?xxxxxxx");
+        const uint64_t UpdateSystem_Addr = sigscan::get().scan(PAT_UPDATE_SYSTEM);
         UpdateSystem_Detour = new PLH::x64Detour(UpdateSystem_Addr, reinterpret_cast<uint64_t>(&hook_UpdateSystem),
                                                  reinterpret_cast<uint64_t*>(&orig_UpdateSystem));
         UpdateSystem_Detour->hook();
 
-        const uint64_t UpdateReplay_Addr = sigscan::get().scan(
-            "\x40\x53\x41\x56\x48\x83\xEC\x68\x45\x32\xF6",
-            "xxxxxxxxxxx");
+        const uint64_t UpdateReplay_Addr = sigscan::get().scan(PAT_UPDATE_REPLAY);
         UpdateReplay_Detour = new PLH::x64Detour(UpdateReplay_Addr, reinterpret_cast<uint64_t>(&hook_UpdateReplay),
                                                  reinterpret_cast<uint64_t*>(&orig_UpdateReplay));
         UpdateReplay_Detour->hook();
 
-        const uint64_t UpdateOnPreTick_Addr = sigscan::get().scan(
-            "\xE8\x00\x00\x00\x00\x33\xED\xC6\x86",
-            "x????xxxx") - 0x45;
+        const uint64_t UpdateOnPreTick_Addr = sigscan::get().scan(PAT_UPDATE_ON_PRE_TICK) - 0x45;
         UpdateOnPreTick_Detour = new PLH::x64Detour(UpdateOnPreTick_Addr, reinterpret_cast<uint64_t>(&hook_UpdateOnPreTick),
                                                  reinterpret_cast<uint64_t*>(&orig_UpdateOnPreTick));
         UpdateOnPreTick_Detour->hook();
@@ -1304,9 +1406,7 @@ public:
         bool training_hook = false;
         try
         {
-            const uint64_t KeyConfigLookup_Addr = sigscan::get().scan(
-                "\x48\x89\x6C\x24\x20\x56\x57\x41\x57\x48\x83\xEC\x60\x48\x8B\x05\x00\x00\x00\x00\x48\x33\xC4\x48\x89\x44\x24\x58\x8B\x05\x00\x00\x00\x00\x8B\xE9\x4C\x63\xFA\x85\xC9\x74\x06",
-                "xxxxxxxxxxxxxxxx????xxxxxxxxxx????xxxxxxxxx");
+            const uint64_t KeyConfigLookup_Addr = sigscan::get().scan(PAT_KEY_CONFIG_LOOKUP);
             KeyConfigLookup_Detour = new PLH::x64Detour(KeyConfigLookup_Addr, reinterpret_cast<uint64_t>(&hook_KeyConfigLookup),
                                                         reinterpret_cast<uint64_t*>(&orig_KeyConfigLookup));
             training_hook = KeyConfigLookup_Detour->hook();
@@ -1316,9 +1416,7 @@ public:
         bool online_guard = false;
         try
         {
-            const uint64_t OnlineUsersDone_Addr = sigscan::get().scan(
-                "\x40\x55\x56\x41\x56\x41\x57\x48\x8D\xAC\x24\x38\xF0\xFF\xFF\xB8\xC8\x10\x00\x00\xE8\x00\x00\x00\x00\x48\x2B\xE0\x48\x8B\x05\x00\x00\x00\x00\x48\x33\xC4\x48\x89\x85\xB0\x0F\x00\x00\x48\x63\xF2\x4D\x8B\xF9\x4C\x8B\xF1\x45\x84\xC0\x0F\x84\xE3\x01\x00\x00\x41\x83\x79\x08\x00\x7F\x0B\x41\x83\x79\x18\x01\x0F\x8E\xD1\x01\x00\x00\x4C\x8B\x09\x48\x89\x9C\x24\x00\x11\x00\x00\x48\x89\xBC\x24\xC0\x10\x00\x00\x33\xFF\x41\x8B\x81\xA0\x0D\x00\x00\x41\x3B\x81\xCC\x0D\x00\x00\x74\x57\x49\x63\x91\xE0\x0D\x00\x00\x4D\x8D\x81\xD0\x0D\x00\x00\x49\x8B\x48\x08\x48\xFF\xCA\x48\x23\xD6\x48\x85\xC9\x4C\x0F\x45\xC1\x41\x8B\x04\x90",
-                "xxxxxxxxxxxxxxxxxxxxx????xxxxxx????xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+            const uint64_t OnlineUsersDone_Addr = sigscan::get().scan(PAT_ONLINE_USERS_DONE);
             OnlineUsersDone_Detour = new PLH::x64Detour(OnlineUsersDone_Addr, reinterpret_cast<uint64_t>(&hook_OnlineUsersDone),
                                                         reinterpret_cast<uint64_t*>(&orig_OnlineUsersDone));
             online_guard = OnlineUsersDone_Detour->hook();
@@ -1334,6 +1432,9 @@ public:
         ComboLog::instance().init(working_dir);
         log_started = true;
         COMBO_LOG("StriveLabs loaded");
+        if (!BindWatcherI::desktopInputEnabled())
+            COMBO_LOG("Offscreen input disabled. Keyboard listener and controller polling skipped.");
+        if (update_check::gamePatchedSince()) COMBO_LOG("the game is newer than this StriveLabs was tested on; it runs because Ctrl+F5 was chosen for this game build");
         if (!training_hook) COMBO_LOG("training binds: button config lookup not found");
         COMBO_LOG(online_guard ? "online: Epic user list guard on" : "online: Epic user list guard not found, the game's own crash after a sign-out stays");
         COMBO_LOG(bbscript::scriptReaderAvailable() ? "countdown: script reader ready" : "countdown: script reader not found, recovery countdown off");
@@ -1342,12 +1443,26 @@ public:
         combo_online::init();
         crash_log::install(working_dir);  // first hard fault -> combo_log.txt + StriveLabs_crash.dmp, for user reports
         select_memory::init(working_dir);
-        recolor_test::init(working_dir);
+        // Keep all automatic color reads, migrations and mounts in a separate
+        // profile when comparing a game update against stock colors.
+        std::filesystem::path color_dir = working_dir;
+        std::wistringstream args(GetCommandLineW());
+        for (std::wstring arg; args >> arg; ) {
+            if (arg != L"-SLIsolatedColors") continue;
+            color_dir /= "StriveLabs_Isolated";
+            COMBO_LOG("color editor: using isolated profile");
+            break;
+        }
+        recolor_test::init(color_dir);
         box_editor::init(working_dir);
-        recolor_share::init(working_dir);
+        recolor_share::init(color_dir);
         installExperiments(working_dir);
         pak_mount::probe(working_dir);  // (finds and checks the engine's pak mount and logs it; mounts nothing)
         ReplayManager::instance().logStatus();
+        COMBO_LOG(patternReport());
+        COMBO_LOG(std::string("start-up: Combo Trials ") + (combo_trials::available() ? "on" : "off") + ", Combo Search " + (combo_online::available() ? "on" : "off") +
+                  ", online version handshake " + (handshake::ready() ? "on" : "off") + ", script reader " + (bbscript::scriptReaderAvailable() ? "on" : "off") +
+                  ", pak mount " + (pak_mount::found() ? "on" : "off"));
     }
 };
 

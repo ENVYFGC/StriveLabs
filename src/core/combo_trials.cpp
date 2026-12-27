@@ -1,4 +1,6 @@
 #include "combo_trials.h"
+#include <sstream>
+namespace select_memory { bool trainingPicks(int (&p)[2][8]); }
 #include "combo_online.h"
 #include "combo_log.h"
 #include "handshake.h"
@@ -25,6 +27,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include "offsets.h"
 
 // Found in the running game (training mode, Combo Maker and their save data):
 //  - Training's Combo Recipe is one native object. It holds the steps the game
@@ -50,23 +53,23 @@ namespace {
   // Puts Starting Position, Player Side and Starting Range from the settings into
   // training's state (a reset alone doesn't redo Player Side). Same object.
   Refresh_t g_pos_side = nullptr;
-  constexpr size_t tResetRequest = 0x1EBA;  // byte: training resets positions next frame
+  constexpr size_t tResetRequest = gamepos::recipe::reset_request;  // byte: training resets positions next frame
 
   // Combo Maker lists in the save data: 10 of your own, 100 kept from searches.
   struct ListDef { uintptr_t offset; int slots; };
-  constexpr ListDef kLists[] = {{0x1758CE0, 10}, {0x17926C0, 100}, {0x1C12C40, 500}};
+  constexpr ListDef kLists[] = {{gamepos::save::combo_list_own, 10}, {gamepos::save::combo_list_kept, 100}, {gamepos::save::combo_list_created, 500}};
   constexpr int kCreatedList = 2;
-  constexpr size_t kBlock = 0x5C30;
+  constexpr size_t kBlock = gamepos::combo_block::size;
   constexpr uint8_t kNexusBit = 2;
   constexpr int kMaxSteps = 64, kPanelRows = 32;
 
   // In a Combo Maker block
-  constexpr size_t kNumber = 0x08, kCreator = 0x2A, kTitle = 0x86, kVersion = 0xF0, kChara = 0xF4,
-                   kNexus = 0x10C, kDummyNexus = 0x10D, kMatchCond = 0x148, kMatchName = 0x248, kShowName = 0xA48, kShowCond = 0x1288;
+  constexpr size_t kNumber = gamepos::combo_block::number, kCreator = gamepos::combo_block::creator, kTitle = gamepos::combo_block::title, kVersion = gamepos::combo_block::version, kChara = gamepos::combo_block::chara,
+                   kNexus = gamepos::combo_block::nexus, kDummyNexus = gamepos::combo_block::dummy_nexus, kMatchCond = gamepos::combo_block::match_cond, kMatchName = gamepos::combo_block::match_name, kShowName = gamepos::combo_block::show_name, kShowCond = gamepos::combo_block::show_cond;
   // In the recipe object
-  constexpr size_t rMatchName = 0x2558, rMatchCond = 0x2568, rShowName = 0x2578, rProgress = 0x2588,
-                   rFlag = 0x2598, rShowCond = 0x25A8, rDone = 0x25B8, rStamp = 0x25C8, rSeparator = 0x25D0,
-                   rVersion = 0x25D8;
+  constexpr size_t rMatchName = gamepos::recipe::match_name, rMatchCond = gamepos::recipe::match_cond, rShowName = gamepos::recipe::show_name, rProgress = gamepos::recipe::progress,
+                   rFlag = gamepos::recipe::flag, rShowCond = gamepos::recipe::show_cond, rDone = gamepos::recipe::done, rStamp = gamepos::recipe::stamp, rSeparator = gamepos::recipe::separator,
+                   rVersion = gamepos::recipe::version;
 
   template <class T> T& at(uintptr_t a) { return *reinterpret_cast<T*>(a); }
 
@@ -74,10 +77,10 @@ namespace {
   // keeps its start settings in. These stay the player's own while a combo is tried:
   // menu and display choices, the recording slot, and the two that turn the Combo
   // Recipe display and its checking on.
-  constexpr size_t kSettings = 0x282D4, kComboSettings = 0x12C8;
+  constexpr size_t kSettings = gamepos::save::training_settings, kComboSettings = gamepos::combo_block::settings;
   // The dummy's per-character block: its counter-attack settings and recordings. A
   // combo keeps the one for its dummy character; training keeps one per character.
-  constexpr size_t kDummyBlocks = 0x66D930, kComboDummy = 0x29F0, kDummySize = 0x3240, kDummyChara = 0xF8;
+  constexpr size_t kDummyBlocks = gamepos::save::dummy_blocks, kComboDummy = gamepos::combo_block::dummy, kDummySize = gamepos::save::dummy_block_size, kDummyChara = gamepos::combo_block::dummy_chara;
   constexpr int kKeepIds[] = {0x17, 0x18, 0x19, 0x1C, 0x1D, 0x1E, 0x23, 0x24, 0x2F, 0x30, 0x3B, 0x56, 0x57};
   bool kept(int id) { return std::find(std::begin(kKeepIds), std::end(kKeepIds), id) != std::end(kKeepIds); }
 
@@ -98,7 +101,7 @@ namespace {
   // The loaded combo's recording, at block +0x14C8 like a training slot: chara, facing
   // (1 = left), frame count, start, then one input word per frame from the reset on,
   // screen directions. The system keys (training's reset/record/playback) are left out.
-  constexpr size_t kRecDir = 0x14CC, kRecFrames = 0x14D0, kRecFlags = 0x14D8;
+  constexpr size_t kRecDir = gamepos::combo_block::rec_dir, kRecFrames = gamepos::combo_block::rec_frames, kRecFlags = gamepos::combo_block::rec_flags;
   constexpr int kRecMax = 2700;
   std::vector<uint16_t> g_demo;
   bool g_demo_left = false, g_watch_flip = false;
@@ -125,8 +128,9 @@ namespace {
   StreamBackup g_stream_bk;
   int32_t g_stream_prev[2] = {};
   bool g_stream_setup = false, g_stream_pending = false;
+  int g_stream_count = 0;
   std::filesystem::path g_stream_file;
-  bool streamId(int id) { return id == kStreamIds[0] || id == kStreamIds[1]; }
+  bool streamId(int id) { return id == kStreamIds[0] || (g_stream_count == 2 && id == kStreamIds[1]); }
 
   void saveStreamFile() {
     std::ofstream f(g_stream_file, std::ios::binary | std::ios::trunc);
@@ -205,17 +209,17 @@ namespace {
   std::atomic<int> g_online_version{0}, g_online_in_use{0};
   bool g_was_in_lobby = false;
   unsigned long long g_lobby_since = 0;  // when the lobby was first seen, 0 = not in one
-  uint8_t gameMode() { return g_common && *g_common ? at<uint8_t>(*g_common + 0x2F0) : 0; }
-  int lobbyField() { return g_common && *g_common ? at<int32_t>(*g_common + 0xAE0) : 0; }
+  uint8_t gameMode() { return g_common && *g_common ? at<uint8_t>(*g_common + gamepos::common::mode) : 0; }
+  int lobbyField() { return g_common && *g_common ? at<int32_t>(*g_common + gamepos::common::lobby_field) : 0; }
   bool inOnlineLobby() {
     const int t = lobbyField();
-    return (t == 2 || t == 3) && at<int32_t>(*g_common + 0xB70) == 1;
+    return (t == 2 || t == 3) && at<int32_t>(*g_common + gamepos::common::lobby_flag) == 1;
   }
 
   int versionAsked() {
     const int v = orig_GetVersion();
     const int o = g_version_in_use.load(std::memory_order_relaxed);
-    if (o > 0 && g_common && *g_common && at<uint8_t>(*g_common + 0x2F0) == 8) {  // training
+    if (o > 0 && g_common && *g_common && at<uint8_t>(*g_common + gamepos::common::mode) == 8) {  // training
       static int logged = 0;
       if (logged != o) { logged = o; COMBO_LOG("combo trials: training runs on battle version " + std::to_string(o)); }
       return o;
@@ -244,19 +248,9 @@ namespace {
     }
     return c;
   }
-  constexpr uint8_t kFirst[] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,  // SOL .. GIO
-                                2, 2,                                     // ANJ, INO: from 1.01
-                                4, 5, 7, 8, 10,                           // GLD, JKO, COS, BKN, TST
-                                13, 14, 16, 17,                           // BGT, SIN, BED, ASK
-                                18, 20, 22, 23,                           // JHN, ELP, ABA, SLY
-                                26, 29, 31, 33,                           // DZY, VEN, UNI, LUC
-                                36,                                       // USG
-                                38,                                       // ABS
-                                40};                                      // KAO
-  constexpr const char* kFirstCodes[] = {"SOL", "KYK", "MAY", "AXL", "CHP", "POT", "FAU", "MLL", "ZAT", "RAM", "LEO", "NAG", "GIO",
-                                         "ANJ", "INO", "GLD", "JKO", "COS", "BKN", "TST", "BGT", "SIN", "BED", "ASK",
-                                         "JHN", "ELP", "ABA", "SLY", "DZY", "VEN", "UNI", "LUC", "USG", "ABS", "KAO"};
-  static_assert(std::size(kFirst) == std::size(kFirstCodes));
+  const auto& kFirst = gameinfo::chara_first;
+  const auto& kFirstCodes = gameinfo::chara_codes;
+  static_assert(gameinfo::chara_first.size() == gameinfo::chara_codes.size());
   int firstVersionOf(const std::string& code) {
     for (size_t i = 0; i < std::size(kFirstCodes); i++)
       if (code == kFirstCodes[i]) return kFirst[i];
@@ -265,9 +259,9 @@ namespace {
   bool nexusOn(const std::string& c) {
     if (!g_common || !*g_common) return false;
     for (int side = 0; side < 2; side++) {
-      const uintptr_t e = at<uintptr_t>(*g_common + 0x4D0 + static_cast<size_t>(side) * 8);
-      if (!e || !at<uint8_t>(e + 0x29)) continue;
-      const int chara = at<uint8_t>(e + 0x2A);
+      const uintptr_t e = at<uintptr_t>(*g_common + gamepos::common::side_entries + static_cast<size_t>(side) * 8);
+      if (!e || !at<uint8_t>(e + gamepos::side_entry::nexus)) continue;
+      const int chara = at<uint8_t>(e + gamepos::side_entry::chara);
       if (chara < static_cast<int>(std::size(kFirstCodes)) && c == kFirstCodes[chara]) return true;
     }
     return false;
@@ -507,10 +501,10 @@ namespace {
     // The fight's engine. The game's own getter (g_chara_base) is the same lookup but
     // reads through null when no fight is there, so it's done here with the check.
     if (!g_chara_owner || !*g_chara_owner || !g_chara_base) return -1;
-    const uint8_t side = at<uint8_t>(*g_chara_owner + 0x2F4) ^ (other_side ? 1 : 0);
+    const uint8_t side = at<uint8_t>(*g_chara_owner + gamepos::chara_owner::local_side) ^ (other_side ? 1 : 0);
     const uintptr_t b = reinterpret_cast<uintptr_t>(asw_engine::get());
     if (!b) return -1;
-    return at<uint8_t>(b + side * 0xAFF20 + 0x276D7E);
+    return at<uint8_t>(b + side * gamepos::engine::side_block_stride + gamepos::engine::side_block_chara);
   }
   int charaPlayed() { return charaAt(false); }
 
@@ -578,12 +572,12 @@ namespace {
     s.valid = true;
     s.opponent = charaAt(true);
     s.version = g_training_version.load();
-    s.stage = at<uint8_t>(gc + 0x370);
-    s.bgm = at<uint32_t>(gc + 0x37C);
+    s.stage = at<uint8_t>(gc + gamepos::common::stage);
+    s.bgm = at<uint32_t>(gc + gamepos::common::bgm);
     for (int i = 0; i < 2; i++)
-      if (const uintptr_t e = at<uintptr_t>(gc + 0x4D0 + static_cast<size_t>(i) * 8)) {
-        s.color[i] = at<uint8_t>(e + 0x2B);
-        s.nexus[i] = at<uint8_t>(e + 0x29) != 0;
+      if (const uintptr_t e = at<uintptr_t>(gc + gamepos::common::side_entries + static_cast<size_t>(i) * 8)) {
+        s.color[i] = at<uint8_t>(e + gamepos::side_entry::color);
+        s.nexus[i] = at<uint8_t>(e + gamepos::side_entry::nexus) != 0;
       }
     return s;
   }
@@ -753,29 +747,29 @@ namespace {
   }
 
   bool sideNexus(uintptr_t gc, int side) {
-    const uintptr_t e = at<uintptr_t>(gc + 0x4D0 + static_cast<size_t>(side & 1) * 8);
-    return e && at<uint8_t>(e + 0x29) != 0;
+    const uintptr_t e = at<uintptr_t>(gc + gamepos::common::side_entries + static_cast<size_t>(side & 1) * 8);
+    return e && at<uint8_t>(e + gamepos::side_entry::nexus) != 0;
   }
 
   bool reloadWith(int opponent) {
     if (!g_req_ctor || !g_side_fill || !g_submit || !g_common || !*g_common || gameMode() != 8) return false;
-    alignas(16) uint8_t req[0x100] = {};
+    alignas(16) uint8_t req[gamepos::fight_request::size] = {};
     g_req_ctor(req);
     uintptr_t gc = *g_common;
     struct { uintptr_t* gc; void* req; } ctx{&gc, req};
-    const int me = at<uint8_t>(gc + 0x2F4) & 1;
-    const uintptr_t entry = at<uintptr_t>(gc + 0x4D0 + static_cast<size_t>(me) * 8);
+    const int me = at<uint8_t>(gc + gamepos::common::local_side) & 1;
+    const uintptr_t entry = at<uintptr_t>(gc + gamepos::common::side_entries + static_cast<size_t>(me) * 8);
     if (!entry) return false;
-    const int mine = at<uint8_t>(entry + 0x2A);
+    const int mine = at<uint8_t>(entry + gamepos::side_entry::chara);
     g_side_fill(&ctx, me, mine, sideNexus(gc, me));
     g_side_fill(&ctx, me ^ 1, opponent, sideNexus(gc, me ^ 1));
     const uintptr_t r = reinterpret_cast<uintptr_t>(req);
-    int32_t& my_color = at<int32_t>(r + 0xC + static_cast<size_t>(me) * 0x48 + 4);
-    int32_t& their_color = at<int32_t>(r + 0xC + static_cast<size_t>(me ^ 1) * 0x48 + 4);
+    int32_t& my_color = at<int32_t>(r + gamepos::fight_request::sides + static_cast<size_t>(me) * gamepos::fight_request::side_stride + gamepos::fight_request::member_color);
+    int32_t& their_color = at<int32_t>(r + gamepos::fight_request::sides + static_cast<size_t>(me ^ 1) * gamepos::fight_request::side_stride + gamepos::fight_request::member_color);
     if (opponent == mine && their_color == my_color) their_color = my_color == 0 ? 1 : 0;
     at<int32_t>(r + 8) = 0x25;
     const bool queued = g_submit(req);
-    if (void* text = at<void*>(r + 0xA8)) (*RC::Unreal::GMalloc)->Free(text);
+    if (void* text = at<void*>(r + gamepos::fight_request::text)) (*RC::Unreal::GMalloc)->Free(text);
     COMBO_LOG("combo trials: training reload asked with opponent " + std::to_string(opponent) + (queued ? "" : ": the game refused it"));
     return queued;
   }
@@ -791,8 +785,8 @@ namespace {
     if (orig_GetVersion && gameMode() != 0x1A && made_on > orig_GetVersion()) return L"That combo was made on a newer version of the game";
     if (g_owns && (!g_owns(mine) || !g_owns(opp))) return L"That combo needs a character you don't own";
     const uintptr_t gc = *g_common;
-    const int me = at<uint8_t>(gc + 0x2F4) & 1;
-    const uintptr_t slots[2] = {at<uintptr_t>(gc + 0x4D0), at<uintptr_t>(gc + 0x4D8)};
+    const int me = at<uint8_t>(gc + gamepos::common::local_side) & 1;
+    const uintptr_t slots[2] = {at<uintptr_t>(gc + gamepos::common::side_entries), at<uintptr_t>(gc + gamepos::common::side_entries + 8)};
     if (!slots[0] || !slots[1]) return L"The fight isn't ready, press Try again";
     const Before now = nowSetup();
     g_stock = true;
@@ -810,38 +804,38 @@ namespace {
     } else {
       g_cm_select(st, list, idx, false);
     }
-    alignas(16) uint8_t req[0x100] = {};
+    alignas(16) uint8_t req[gamepos::fight_request::size] = {};
     g_req_ctor(req);
     const uintptr_t r = reinterpret_cast<uintptr_t>(req);
-    const int32_t nobody = at<int32_t>(r + 0xC + 0x18);
+    const int32_t nobody = at<int32_t>(r + gamepos::fight_request::sides + gamepos::fight_request::member_stride);
     at<int32_t>(r + 8) = 0x25;
-    at<int32_t>(r + 0xA0) = at<int32_t>(b + 0xFC);
-    at<int32_t>(r + 0x9C) = g_cm_bgm(mine, opp);
+    at<int32_t>(r + gamepos::fight_request::stage) = at<int32_t>(b + gamepos::combo_block::stage);
+    at<int32_t>(r + gamepos::fight_request::bgm) = g_cm_bgm(mine, opp);
     const int my_color = now.color[me];
     for (int side = 0; side < 2; side++) {
-      const uintptr_t slot = r + 0xC + static_cast<size_t>(side) * 0x48;
+      const uintptr_t slot = r + gamepos::fight_request::sides + static_cast<size_t>(side) * gamepos::fight_request::side_stride;
       const bool player = side == me;
       at<int32_t>(slot) = player ? mine : opp;
       at<int32_t>(slot + 4) = player ? my_color : (mine == opp && my_color == 0 ? 1 : 0);
       at<int32_t>(slot + 8) = 0;
       at<int32_t>(slot + 0xC) = 0;
       at<int32_t>(slot + 0x10) = 2;
-      at<uint8_t>(slot + 0x14) = at<uint8_t>(b + (player ? kNexus : kDummyNexus)) ? kNexusBit : 0;
+      at<uint8_t>(slot + gamepos::fight_request::member_flags) = at<uint8_t>(b + (player ? kNexus : kDummyNexus)) ? kNexusBit : 0;
       for (int extra = 1; extra < 3; extra++) {
-        const uintptr_t x = slot + static_cast<size_t>(extra) * 0x18;
+        const uintptr_t x = slot + static_cast<size_t>(extra) * gamepos::fight_request::member_stride;
         at<int32_t>(x) = nobody;
         at<int32_t>(x + 4) = 0;
         at<int32_t>(x + 8) = 0;
         at<int32_t>(x + 0xC) = 0;
         at<int32_t>(x + 0x10) = 2;
-        at<uint8_t>(x + 0x14) = 0;
+        at<uint8_t>(x + gamepos::fight_request::member_flags) = 0;
       }
-      for (size_t off : {0x30, 0x44, 0x58}) at<uint8_t>(slots[side] + off) = 0;
+      for (size_t off : {gamepos::side_entry::flags_0, gamepos::side_entry::flags_1, gamepos::side_entry::flags_2}) at<uint8_t>(slots[side] + off) = 0;
     }
     const bool queued = g_submit(req);
-    if (void* text = at<void*>(r + 0xA8)) (*RC::Unreal::GMalloc)->Free(text);
+    if (void* text = at<void*>(r + gamepos::fight_request::text)) (*RC::Unreal::GMalloc)->Free(text);
     COMBO_LOG("combo trials: try: the game's own Combo Recipe fight asked for No." + std::to_string(at<int32_t>(b + kNumber)) + ": " + charaCode(mine) + " against " + charaCode(opp) +
-              ", made on battle version " + std::to_string(made_on) + ", stage " + std::to_string(at<int32_t>(b + 0xFC)) + ", " + (list < 0 ? std::string("from the temp block") : "list " + std::to_string(list) + " slot " + std::to_string(idx)) +
+              ", made on battle version " + std::to_string(made_on) + ", stage " + std::to_string(at<int32_t>(b + gamepos::combo_block::stage)) + ", " + (list < 0 ? std::string("from the temp block") : "list " + std::to_string(list) + " slot " + std::to_string(idx)) +
               ", player side " + std::to_string(me) + ", " + std::to_string(shadowed) + " mod pak files set aside, game mode was " + std::to_string(gameMode()) + (queued ? "" : ": the game refused it"));
     if (!queued) {
       if (!g_native) { g_stock = false; stockOff(); }
@@ -860,34 +854,34 @@ namespace {
     return {};
   }
 
-  bool backToTraining(const Before& was) {
+  bool backToTraining(const Before& was,int saved=-1) {
     if (!g_req_ctor || !g_side_fill || !g_submit || !g_common || !*g_common) return false;
-    alignas(16) uint8_t req[0x100] = {};
+    alignas(16) uint8_t req[gamepos::fight_request::size] = {};
     g_req_ctor(req);
     uintptr_t gc = *g_common;
     struct { uintptr_t* gc; void* req; } ctx{&gc, req};
-    const int me = at<uint8_t>(gc + 0x2F4) & 1;
-    const uintptr_t entry = at<uintptr_t>(gc + 0x4D0 + static_cast<size_t>(me) * 8);
+    const int me = at<uint8_t>(gc + gamepos::common::local_side) & 1;
+    const uintptr_t entry = at<uintptr_t>(gc + gamepos::common::side_entries + static_cast<size_t>(me) * 8);
     if (!entry) return false;
-    const int mine = at<uint8_t>(entry + 0x2A);
+    const int mine = saved>=0?saved:at<uint8_t>(entry + gamepos::side_entry::chara);
     const int opponent = was.valid && dummyValid(was.opponent) ? was.opponent : charaAt(true);
     g_side_fill(&ctx, me, mine, was.valid ? was.nexus[me] : sideNexus(gc, me));
     g_side_fill(&ctx, me ^ 1, opponent, was.valid ? was.nexus[me ^ 1] : sideNexus(gc, me ^ 1));
     const uintptr_t r = reinterpret_cast<uintptr_t>(req);
     {
-      const int32_t my_color = at<int32_t>(r + 0xC + static_cast<size_t>(me) * 0x48 + 4);
-      int32_t& their_color = at<int32_t>(r + 0xC + static_cast<size_t>(me ^ 1) * 0x48 + 4);
+      const int32_t my_color = at<int32_t>(r + gamepos::fight_request::sides + static_cast<size_t>(me) * gamepos::fight_request::side_stride + gamepos::fight_request::member_color);
+      int32_t& their_color = at<int32_t>(r + gamepos::fight_request::sides + static_cast<size_t>(me ^ 1) * gamepos::fight_request::side_stride + gamepos::fight_request::member_color);
       if (opponent == mine && their_color == my_color) their_color = my_color == 0 ? 1 : 0;
     }
     if (was.valid && !(opponent == mine && was.color[0] == was.color[1])) {
-      at<int32_t>(r + 0xC + static_cast<size_t>(me) * 0x48 + 4) = was.color[me];
-      at<int32_t>(r + 0xC + static_cast<size_t>(me ^ 1) * 0x48 + 4) = was.color[me ^ 1];
-      at<int32_t>(r + 0xA0) = was.stage;
-      at<int32_t>(r + 0x9C) = static_cast<int32_t>(was.bgm);
+      at<int32_t>(r + gamepos::fight_request::sides + static_cast<size_t>(me) * gamepos::fight_request::side_stride + gamepos::fight_request::member_color) = was.color[me];
+      at<int32_t>(r + gamepos::fight_request::sides + static_cast<size_t>(me ^ 1) * gamepos::fight_request::side_stride + gamepos::fight_request::member_color) = was.color[me ^ 1];
+      at<int32_t>(r + gamepos::fight_request::stage) = was.stage;
+      at<int32_t>(r + gamepos::fight_request::bgm) = static_cast<int32_t>(was.bgm);
     }
     at<int32_t>(r + 8) = 0x25;
     const bool queued = g_submit(req);
-    if (void* text = at<void*>(r + 0xA8)) (*RC::Unreal::GMalloc)->Free(text);
+    if (void* text = at<void*>(r + gamepos::fight_request::text)) (*RC::Unreal::GMalloc)->Free(text);
     COMBO_LOG("combo trials: back to training asked with opponent " + std::to_string(opponent) + (queued ? "" : ": the game refused it"));
     if (queued) modeLater(8);
     return queued;
@@ -970,9 +964,9 @@ std::wstring record(int& version) {
   if (const int oldest = oldestVersion(); oldest > 0 && v < oldest) return L"One of the two fighters wasn't in the game on that version";
   if (v < today && (sideNexus(*g_common, 0) || sideNexus(*g_common, 1))) return L"Nexus isn't on old versions: record on the current version, or pick Classic";
   uintptr_t gc = *g_common;
-  const int me = at<uint8_t>(gc + 0x2F4) & 1;
-  const uintptr_t entry = at<uintptr_t>(gc + 0x4D0 + static_cast<size_t>(me) * 8);
-  if (!entry || !at<uintptr_t>(gc + 0x4D0 + static_cast<size_t>(me ^ 1) * 8)) return L"The fight isn't ready, press Record again";
+  const int me = at<uint8_t>(gc + gamepos::common::local_side) & 1;
+  const uintptr_t entry = at<uintptr_t>(gc + gamepos::common::side_entries + static_cast<size_t>(me) * 8);
+  if (!entry || !at<uintptr_t>(gc + gamepos::common::side_entries + static_cast<size_t>(me ^ 1) * 8)) return L"The fight isn't ready, press Record again";
   void* st = g_cm_state();
   if (!st) return L"The game's Combo Maker state wasn't found";
   const Before now = nowSetup();
@@ -982,20 +976,20 @@ std::wstring record(int& version) {
   at<uint32_t>(s) &= ~0x1A0u;
   at<int32_t>(s + 4) = 0;
   at<int32_t>(s + 0x14) = v;
-  alignas(16) uint8_t req[0x100] = {};
+  alignas(16) uint8_t req[gamepos::fight_request::size] = {};
   g_req_ctor(req);
   struct { uintptr_t* gc; void* req; } ctx{&gc, req};
-  g_side_fill(&ctx, me, at<uint8_t>(entry + 0x2A), sideNexus(gc, me));
+  g_side_fill(&ctx, me, at<uint8_t>(entry + gamepos::side_entry::chara), sideNexus(gc, me));
   g_side_fill(&ctx, me ^ 1, opp, sideNexus(gc, me ^ 1));
   const uintptr_t r = reinterpret_cast<uintptr_t>(req);
   {
-    const int32_t my_color = at<int32_t>(r + 0xC + static_cast<size_t>(me) * 0x48 + 4);
-    int32_t& their_color = at<int32_t>(r + 0xC + static_cast<size_t>(me ^ 1) * 0x48 + 4);
+    const int32_t my_color = at<int32_t>(r + gamepos::fight_request::sides + static_cast<size_t>(me) * gamepos::fight_request::side_stride + gamepos::fight_request::member_color);
+    int32_t& their_color = at<int32_t>(r + gamepos::fight_request::sides + static_cast<size_t>(me ^ 1) * gamepos::fight_request::side_stride + gamepos::fight_request::member_color);
     if (opp == mine && their_color == my_color) their_color = my_color == 0 ? 1 : 0;
   }
   at<int32_t>(r + 8) = 0x25;
   const bool queued = g_submit(req);
-  if (void* text = at<void*>(r + 0xA8)) (*RC::Unreal::GMalloc)->Free(text);
+  if (void* text = at<void*>(r + gamepos::fight_request::text)) (*RC::Unreal::GMalloc)->Free(text);
   COMBO_LOG("combo trials: record: the game's own Combo Maker recording asked for " + charaCode(mine) + " against " + charaCode(opp) + " on battle version " + std::to_string(v) +
             " (the game's current is " + std::to_string(today) + "), " + std::to_string(shadowed) + " mod pak files set aside" + (queued ? "" : ": the game refused it"));
   if (!queued) {
@@ -1019,20 +1013,118 @@ bool recording() { return g_create && nativeFight(); }
 
 bool nativeFight() { return g_native && g_common && *g_common && gameMode() == 0x1A && asw_engine::get(); }
 
+// Optional local Training launch. GGSTheater (ENVYFGC), replay_player.cpp,
+// documents the two boot indicators. Never change sign-in or server results.
+// Enable only for a single explicitly requested launch, before reaching menu.
+static void quickTrainingTick() {
+  static bool enabled=[] {
+    std::wistringstream args(GetCommandLineW());
+    std::wstring token;
+    while(args>>token) if(token==L"-SLQuickTraining") return true;
+    return false;
+  }();
+  if(!enabled || !g_common || !*g_common) return;
+  static const auto start=GetTickCount64();
+  const auto elapsed=GetTickCount64()-start;
+  static int last=-1;
+  static ULONGLONG since=0;
+  static bool sawTitle=false,profile=false,logo=false;
+  const auto m=gameMode();
+  if(m!=last) {
+    last=m;since=elapsed;
+    COMBO_LOG("quick training: mode "+std::to_string(m)+" at "+std::to_string(elapsed)+" ms");
+  }
+  // One press at a time on this process's title window only. There is
+  // no synthetic input on the menu or during a fight.
+  static HWND pending=nullptr;
+  static ULONGLONG pressed=0;
+  static int attempts=0;
+  if(pending && (elapsed-pressed>=100 || (m!=31 && m!=1))) {
+    DWORD pid=0;GetWindowThreadProcessId(pending,&pid);
+    if(pid==GetCurrentProcessId()) PostMessageW(pending,WM_KEYUP,VK_RETURN,0xC01C0001);
+    pending=nullptr;
+  }
+  if((m==31 || m==1) && !pending && elapsed-since>2500 && elapsed-pressed>1700 && attempts<5) {
+    HWND game=nullptr;
+    EnumWindows([](HWND hwnd,LPARAM data)->BOOL {
+      DWORD pid=0;wchar_t name[32]{};
+      GetWindowThreadProcessId(hwnd,&pid);
+      if(pid!=GetCurrentProcessId() || !IsWindowVisible(hwnd) || !GetClassNameW(hwnd,name,32) ||
+         wcscmp(name,L"UnrealWindow")!=0) return TRUE;
+      *reinterpret_cast<HWND*>(data)=hwnd;
+      return FALSE;
+    },reinterpret_cast<LPARAM>(&game));
+    if(game && PostMessageW(game,WM_KEYDOWN,VK_RETURN,0x001C0001)) {
+      ++attempts;pending=game;pressed=elapsed;
+      COMBO_LOG("quick training: title press at "+std::to_string(elapsed)+" ms");
+    }
+  }
+  if(elapsed>90000 || asw_engine::get() || g_native || g_mode_want>=0 || inOnlineLobby()) {enabled=false;return;}
+  if(m==31 || m==1) sawTitle=true;
+  if(m==31 || m==1) {
+    static auto field=[](const char* bytes,const char* mask,int offset)->unsigned {
+      try {
+        auto p=sigscan::get().scan(bytes,mask)+offset;
+        if(get_rip_relative(p+3)!=g_common)return 0;
+        const unsigned n=at<unsigned>(p+9);
+        if(n<=0x400 || n>=0x1000000) return 0;
+        MEMORY_BASIC_INFORMATION b{};
+        if(!VirtualQuery(reinterpret_cast<void*>(*g_common+n),&b,sizeof b) ||
+           b.State!=MEM_COMMIT || b.Protect!=PAGE_READWRITE) return 0;
+        return n;
+      } catch(...) {return 0;}
+    };
+    static const unsigned logos=field("\x48\x8B\x05\0\0\0\0\xC6\x80\0\0\0\0\x01\xC7\x83\0\0\x00\x00\x05\x00\x00\x00\xC6\x83",
+      "xxx????xx????xxx??xxxxxxxx",0);
+    if(!logo && logos && !at<uint8_t>(*g_common+logos)) {
+      at<uint8_t>(*g_common+logos)=1;logo=true;COMBO_LOG("quick training: logo skip active");
+    }
+    if(m==31 && !profile) {
+      static const unsigned sync=field("\xB8\x1D\0\0\0\x75\x05\xB8\x14\0\0\0\x89\x46\x10\x48\x8B\x05\0\0\0\0\xC6\x80\0\0\0\0\x01\xC6\x86\x98\0\0\0\x01",
+        "xxxxxxxxxxxxxxxxxx????xx????xxxxxxxx",15);
+      if(sync && sync!=logos && !at<uint8_t>(*g_common+sync)) {
+        at<uint8_t>(*g_common+sync)=1;profile=true;COMBO_LOG("quick training: launch R-Code sync skipped");
+      }
+      static bool reported=false;
+      if(!reported) {reported=true;COMBO_LOG("quick training: profile and logo fields resolved "+std::to_string(sync!=0)+","+std::to_string(logos!=0));}
+    }
+    return;
+  }
+  if(!sawTitle || m!=14 || elapsed-since<2200) return;
+  enabled=false;
+  COMBO_LOG("quick training: main menu at "+std::to_string(elapsed)+" ms, lobby field "+std::to_string(lobbyField()));
+  if(lobbyField()!=5 || !g_owns || !nativeReady())return;
+  const auto gc=*g_common;
+  if(at<uint8_t>(gc+gamepos::common::local_side)!=0 ||
+     !at<uintptr_t>(gc+gamepos::common::side_entries) || !at<uintptr_t>(gc+gamepos::common::side_entries+8))return;
+  int picks[2][8]{};
+  if(!select_memory::trainingPicks(picks))return;
+  Before setup;
+  for(int i=0;i<2;++i) {
+    auto v=picks[i];
+    if(!dummyValid(v[0]) || !g_owns(v[0]) || v[1]>31 || v[2] || v[3] || v[6] || v[7])return;
+    setup.color[i]=uint8_t(v[1]);
+  }
+  setup.opponent=picks[1][0];setup.stage=uint8_t(picks[0][4]);setup.bgm=uint32_t(picks[0][5]);setup.valid=true;
+  COMBO_LOG("quick training: requesting saved matchup");
+  backToTraining(setup,picks[0][0]);
+}
+
 void nativeTick() {
+  quickTrainingTick();
   cmnNexusTick();
   if (g_mode_want >= 0 && g_common && *g_common) {
     const uintptr_t gc = *g_common;
     if (!asw_engine::get()) {
-      const uint8_t now = at<uint8_t>(gc + 0x2F0);
+      const uint8_t now = at<uint8_t>(gc + gamepos::common::mode);
       if (now != g_mode_want) {
-        at<uint8_t>(gc + 0x2F2) = now;
-        at<uint8_t>(gc + 0x2F0) = static_cast<uint8_t>(g_mode_want);
+        at<uint8_t>(gc + gamepos::common::mode_before) = now;
+        at<uint8_t>(gc + gamepos::common::mode) = static_cast<uint8_t>(g_mode_want);
       }
       COMBO_LOG("combo trials: between the fights, game mode " + std::to_string(now) + " -> " + std::to_string(g_mode_want) + ", " + std::to_string(GetTickCount64() - g_mode_at) + " ms after the request");
       g_mode_want = -1;
     } else if (GetTickCount64() - g_mode_at > 30000) {
-      COMBO_LOG("combo trials: the running fight never ended, game mode left at " + std::to_string(at<uint8_t>(gc + 0x2F0)));
+      COMBO_LOG("combo trials: the running fight never ended, game mode left at " + std::to_string(at<uint8_t>(gc + gamepos::common::mode)));
       g_mode_want = -1;
     }
   }
@@ -1094,11 +1186,9 @@ void init(const std::filesystem::path& dir) {
   }
   try {
     auto& sc = sigscan::get();
-    g_req_ctor = reinterpret_cast<ReqCtor_t>(sc.scan("\x48\x89\x5C\x24\x08\x57\x48\x83\xEC\x20\x48\x8D\x41\x0C\x33\xFF\xC6\x40\x14\x00\x48\x8D\x50\x48", "xxxxxxxxxxxxxxxxxxxxxxxx"));
-    g_side_fill = reinterpret_cast<SideFill_t>(sc.scan("\x48\x89\x5C\x24\x08\x48\x89\x6C\x24\x10\x56\x57\x41\x54\x41\x56\x41\x57\x48\x83\xEC\x20\x4C\x8B\xF1\x48\x63\xEA\x48\x8B\x09\x45\x8B\xE0\x45\x33\xC0\x8B\xD5\x45\x0F\xB6\xF9", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
-    g_submit = reinterpret_cast<Submit_t>(sc.scan(
-        "\x40\x53\x48\x83\xEC\x20\x80\x3D\x00\x00\x00\x00\x00\x48\x8B\xD9\x74\x3D\xE8\x00\x00\x00\x00\x84\xC0\x75\x34\x48\x8B\xD3\x48\x8D\x0D\x00\x00\x00\x00\xE8\x00\x00\x00\x00\x33\xC0\x33\xD2\xB1\x01\x89\x05\x00\x00\x00\x00\x89\x05\x00\x00\x00\x00",
-        "xxxxxxxx????xxxxxxx????xxxxxxxxxx????x????xxxxxxxx????xx????"));
+    g_req_ctor = reinterpret_cast<ReqCtor_t>(sc.scan(PAT_TRIAL_REQUEST_CTOR));
+    g_side_fill = reinterpret_cast<SideFill_t>(sc.scan(PAT_TRIAL_SIDE_FILL));
+    g_submit = reinterpret_cast<Submit_t>(sc.scan(PAT_TRIAL_SUBMIT));
   } catch (...) {
     g_req_ctor = nullptr;
     g_side_fill = nullptr;
@@ -1106,21 +1196,21 @@ void init(const std::filesystem::path& dir) {
   }
   try {
     auto& sc = sigscan::get();
-    const uintptr_t a = sc.scan("\x48\x8B\x1D\x00\x00\x00\x00\xE8\x00\x00\x00\x00\x48\x8B\xC8\x45\x33\xC9\x45\x33\xC0\x33\xD2\xE8\x00\x00\x00\x00\x48\x8D\x93\xE0\x8C\x75\x01", "xxx????x????xxxxxxxxxxxx????xxxxxxx");
-    const uintptr_t t = sc.scan("\xE8\x00\x00\x00\x00\x48\x8B\xC8\xE8\x00\x00\x00\x00\x48\x8B\xC8\x48\x8B\xF8\xE8\x00\x00\x00\x00\xC6\x07\x01", "x????xxxx????xxxxxxx????xxx");
+    const uintptr_t a = sc.scan(PAT_COMBO_MAKER_STATE_SITE);
+    const uintptr_t t = sc.scan(PAT_COMBO_MAKER_TEMP_SITE);
     if (a && t) {
       g_cm_state = reinterpret_cast<Getter_t>(reinterpret_cast<uintptr_t>(get_rip_relative(a + 8)));
       g_cm_select = reinterpret_cast<Select_t>(reinterpret_cast<uintptr_t>(get_rip_relative(a + 0x18)));
       g_cm_temp = reinterpret_cast<Getter_t>(reinterpret_cast<uintptr_t>(get_rip_relative(t + 9)));
     }
-    g_cm_bgm = reinterpret_cast<Bgm_t>(sc.scan("\x40\x53\x48\x83\xEC\x30\x8B\xD9\x83\xF9\x01\x75\x7C\x83\xFA\x15\x0F\x84\x00\x00\x00\x00\x48\x8B", "xxxxxxxxxxxxxxxxxx????xx"));
+    g_cm_bgm = reinterpret_cast<Bgm_t>(sc.scan(PAT_COMBO_MAKER_BGM));
   } catch (...) {
     g_cm_state = g_cm_temp = nullptr;
     g_cm_select = nullptr;
     g_cm_bgm = nullptr;
   }
   try {
-    g_owns = reinterpret_cast<Owns_t>(sigscan::get().scan("\x40\x53\x48\x83\xEC\x20\x8B\xD9\x83\xF9\x00\x75\x08\x32\xC0\x48\x83\xC4\x20\x5B\xC3", "xxxxxxxxxx?xxxxxxxxxx"));
+    g_owns = reinterpret_cast<Owns_t>(sigscan::get().scan(PAT_CHARA_OWNED));
   } catch (...) {
     g_owns = nullptr;
   }
@@ -1134,28 +1224,20 @@ void init(const std::filesystem::path& dir) {
   }
   g_stream_file = dir / "StriveLabs_stream_settings.bin";
   try {
-    const uintptr_t s = sigscan::get().scan("\x48\x8B\x3D\x00\x00\x00\x00\x48\x81\xC7\xE0\x8C\x75\x01", "xxx????xxxxxxx");
+    const uintptr_t s = sigscan::get().scan(PAT_SAVE_ROOT);
     g_save_root = static_cast<uintptr_t*>(get_rip_relative(s + 3));
-    const uintptr_t c = sigscan::get().scan(
-        "\x48\x8B\x05\x00\x00\x00\x00\x0F\xB6\x98\xF4\x02\x00\x00\xE8\x00\x00\x00\x00\x48\x69\xD3\x20\xFF\x0A\x00\x0F\xB6\x84\x02\x7E\x6D\x27\x00\x3B\x87\xF4\x00\x00\x00\x0F\x85\x00\x00\x00\x00\x48\x8D\x0D\x00\x00\x00\x00",
-        "xxx????xxxxxxxx????xxxxxxxxxxxxxxxxxxxxxxx????xxx????");
+    const uintptr_t c = sigscan::get().scan(PAT_CHARA_OWNER);
     g_chara_owner = static_cast<uintptr_t*>(get_rip_relative(c + 3));
     g_chara_base = reinterpret_cast<GetBase_t>(reinterpret_cast<uintptr_t>(get_rip_relative(c + 15)));
     g_recipe = reinterpret_cast<uintptr_t>(get_rip_relative(c + 0x31));
-    g_refresh = reinterpret_cast<Refresh_t>(sigscan::get().scan(
-        "\x40\x55\x53\x48\x8D\xAC\x24\x78\xFC\xFF\xFF\x48\x81\xEC\x88\x04\x00\x00\x48\x8B\x05\x00\x00\x00\x00\x48\x33\xC4\x48\x89\x85\x70\x03\x00\x00\x48\x8B\xD9\xE8\x00\x00\x00\x00",
-        "xxxxxxxxxxxxxxxxxxxxx????xxxxxxxxxxxxxx????"));
-    g_pos_side = reinterpret_cast<Refresh_t>(sigscan::get().scan(
-        "\x48\x89\x5C\x24\x10\x48\x89\x6C\x24\x18\x48\x89\x74\x24\x20\x57\x48\x81\xEC\x30\x04\x00\x00\x48\x8B\x05\x00\x00\x00\x00\x48\x33\xC4\x48\x89\x84\x24\x20\x04\x00\x00\x48\x8B\xD9\x40\x32\xFF\x48\x8D\x0D\x00\x00\x00\x00",
-        "xxxxxxxxxxxxxxxxxxxxxxxxxx????xxxxxxxxxxxxxxxxxxxx????"));
+    g_refresh = reinterpret_cast<Refresh_t>(sigscan::get().scan(PAT_TRAINING_REFRESH));
+    g_pos_side = reinterpret_cast<Refresh_t>(sigscan::get().scan(PAT_TRAINING_POS_SIDE));
   } catch (...) {
     g_refresh = nullptr;
   }
   COMBO_LOG(available() ? "combo trials: ready" : "combo trials: not found, page disabled");
   try {
-    const uintptr_t v = sigscan::get().scan(
-        "\x40\x53\x48\x83\xEC\x20\x48\x83\x3D\x00\x00\x00\x00\x00\xBB\x00\x00\x00\x00\x74\x20",
-        "xxxxxxxxx????xx?xxxxx");
+    const uintptr_t v = sigscan::get().scan(PAT_BATTLE_VERSION);
     g_common = static_cast<uintptr_t*>(get_rip_relative(v + 0x18));  // mov rax, [common] at +0x15
     g_version_fn = v;
     auto* d = new PLH::x64Detour(v, reinterpret_cast<uint64_t>(&hook_GetVersion), reinterpret_cast<uint64_t*>(&orig_GetVersion));
@@ -1165,10 +1247,8 @@ void init(const std::filesystem::path& dir) {
   }
   if (!orig_GetVersion) COMBO_LOG("combo trials: battle version hook not found, older versions off");
   try {
-    const uintptr_t a = sigscan::get().scan("\x40\xF6\xC7\x04\x74\x00\x8B\x3D\x00\x00\x00\x00\xE8\x00\x00\x00\x00\xB9\x78\x00\x00\x00\x83\xF8\x24\x0F\x42\xF9",
-                                            "xxxxx?xx????x????xxxxxxxxxxx");
-    const uintptr_t b = sigscan::get().scan("\x40\xF6\xC7\x01\x74\x00\x8B\x3D\x00\x00\x00\x00\xE8\x00\x00\x00\x00\xB9\x6E\x00\x00\x00\xEB",
-                                            "xxxxx?xx????x????xxxxxx");
+    const uintptr_t a = sigscan::get().scan(PAT_RISC_DAMAGE_A);
+    const uintptr_t b = sigscan::get().scan(PAT_RISC_DAMAGE_B);
     const auto called = [](uintptr_t call) {
       int32_t rel = 0;
       std::memcpy(&rel, reinterpret_cast<const void*>(call + 1), 4);
@@ -1212,9 +1292,7 @@ void init(const std::filesystem::path& dir) {
     std::fill(std::begin(g_risc407_from), std::end(g_risc407_from), nullptr);
   }
   try {
-    const uintptr_t p = sigscan::get().scan(
-        "\x48\x8B\xC4\x55\x53\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8D\x68\xB8\x48\x81\xEC\x08\x01\x00\x00\x0F\x29\x70\xA8\x0F\x29\x78\x98\x44\x0F\x29\x40\x88\x48\x8B\x05\x00\x00\x00\x00\x48\x33\xC4\x48\x89\x45\xC8\x48\x8B\x45\x70\x4C\x8D\x6C\x24\x78",
-        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx????xxxxxxxxxxxxxxxx");
+    const uintptr_t p = sigscan::get().scan(PAT_TRAINING_POSITION);
     auto* d = new PLH::x64Detour(p, reinterpret_cast<uint64_t>(&hook_Position), reinterpret_cast<uint64_t*>(&orig_Position));
     if (!d->hook()) orig_Position = nullptr;
   } catch (...) {
@@ -1283,9 +1361,9 @@ int onlineVersion() { return g_online_version; }
 void stepOnlineVersion(int dir) {
   // Off, then the newest older version down to 1 (1.00); the current version needs no pick.
   const int v = g_online_version;
-  int idx = v == 0 ? 0 : 40 - v;  // position in that list
-  idx = ((idx + (dir > 0 ? 1 : -1)) % 40 + 40) % 40;
-  setOnlineVersion(idx == 0 ? 0 : 40 - idx);
+  int idx = v == 0 ? 0 : gameinfo::newest_version - v;  // position in that list
+  idx = ((idx + (dir > 0 ? 1 : -1)) % gameinfo::newest_version + gameinfo::newest_version) % gameinfo::newest_version;
+  setOnlineVersion(idx == 0 ? 0 : gameinfo::newest_version - idx);
 }
 int onlineVersionUsed() { return g_online_in_use; }
 uintptr_t saveRoot() { return g_save_root && *g_save_root ? *g_save_root : 0; }
@@ -1296,7 +1374,7 @@ bool inTraining() { return gameMode() == 8; }
 int gameModeNow() { return g_common && *g_common ? gameMode() : -1; }
 bool onlineFight() { return gameMode() == 22; }
 int opponentChara() { return charaAt(true); }
-int localSide() { return g_chara_owner && *g_chara_owner ? at<uint8_t>(*g_chara_owner + 0x2F4) & 1 : 0; }
+int localSide() { return g_chara_owner && *g_chara_owner ? at<uint8_t>(*g_chara_owner + gamepos::chara_owner::local_side) & 1 : 0; }
 bool onlineVersionInUse() {
   const uint8_t m = gameMode();
   return orig_GetVersion && g_online_in_use > 0 && m != 8 && m != 23 && m != 0x1A;
@@ -1426,7 +1504,7 @@ void placeAsSet() {
 }
 
 static void recipeSlots(bool in_training) {
-  constexpr size_t kSlots = 0x7B7E10, kSlot = 0x888;
+  constexpr size_t kSlots = gamepos::save::recipe_slots, kSlot = gamepos::save::recipe_slot_size;
   constexpr int kCount = 30;
   static uint64_t seen[kCount] = {};
   static bool have = false;
@@ -1505,7 +1583,7 @@ void update(bool in_training) {
       if (putBackStream(sb)) {
         g_stream_bk = sb;
         g_stream_pending = true;
-        COMBO_LOG("stream to dummy: Round Call and Player Side from the last session put back");
+        COMBO_LOG("dummy playback: previous Training settings restored");
       }
       else { sf.close(); std::error_code ec; std::filesystem::remove(g_stream_file, ec); }
     }
@@ -1514,12 +1592,17 @@ void update(bool in_training) {
   if (!in_training) idle();
 }
 
-bool streamSetup(bool dummy_on_left) {
+bool streamSetup(bool dummy_on_left, bool use_round_call) {
   if (!available() || !*g_save_root || !inTraining()) return false;
   streamRestore(false);
   const uintptr_t settings = *g_save_root + kSettings;
   const int32_t want[2] = {dummy_on_left ? 1 : 0, 1};
-  for (int k = 0; k < 2; k++) {
+  // A position reset emits BATTLE_START even without the visible intro.
+  // Keep the original two-field crash backup format. The unused entry
+  // has own == set, so neither recovery nor Stop can change Round Call.
+  g_stream_bk = StreamBackup{};
+  g_stream_count = use_round_call ? 2 : 1;
+  for (int k = 0; k < g_stream_count; k++) {
     const int id = kStreamIds[k];
     int32_t& now = at<int32_t>(settings + id * 4);
     g_stream_prev[k] = now;
@@ -1531,7 +1614,8 @@ bool streamSetup(bool dummy_on_left) {
   g_stream_pending = false;
   saveStreamFile();
   placeAsSet();
-  COMBO_LOG(std::string("stream to dummy: Round Call on (was ") + std::to_string(g_stream_prev[1]) + "), Player Side " +
+  COMBO_LOG((use_round_call ? std::string("stream to dummy: Round Call on (was ") + std::to_string(g_stream_prev[1]) + "), Player Side "
+                            : std::string("mix: Round Call unchanged, Player Side ")) +
             std::to_string(want[0]) + " (was " + std::to_string(g_stream_prev[0]) + "), position reset asked");
   return true;
 }
@@ -1541,7 +1625,7 @@ void streamRestore(bool reset) {
   g_stream_setup = false;
   if (!g_save_root || !*g_save_root) return;
   const uintptr_t settings = *g_save_root + kSettings;
-  for (int k = 0; k < 2; k++) {
+  for (int k = 0; k < g_stream_count; k++) {
     const int id = kStreamIds[k];
     int32_t& now = at<int32_t>(settings + id * 4);
     if (now != g_stream_bk.set[k]) continue;
@@ -1549,7 +1633,7 @@ void streamRestore(bool reset) {
   }
   g_stream_pending = true;
   if (reset && available() && inTraining()) placeAsSet();
-  COMBO_LOG("stream to dummy: Round Call and Player Side put back");
+  COMBO_LOG(g_stream_count==2 ? "stream to dummy: restored playback settings" : "mix: stopped, Round Call unchanged");
 }
 
 // Out of training (main menu, character select, another mode): the trial ends, its

@@ -1,15 +1,27 @@
-This is where your recordings go. They're plain .txt files in Eddienput style.
+StriveLabs recordings
 
-In game, open F5 and go to Recordings:
-  Save Slot N into txt     saves that training slot in here
-  Browse / File Selection  picks a .txt
-  Player Side              which side it plays on (the dummy is usually 2P)
-  Load into Game's Slot N  puts the file into that training slot
+In Training, record up to five responses in Strive. Open F5 > Recordings,
+set Player side for the dummy and choose Mixtree recordings > Manage.
 
-Then play it with the game's own playback button. StriveLabs only fills the
-slot, the game does the playing.
+Play or share a mix
+  Choose Mix slots. Give at least two different takes a positive weight.
+  Zero skips a slot. Play slot mix starts practice immediately.
+  To share, enter a name and choose Export mix TXT. Send the single TXT
+  from this folder. Open mix TXT > Preview > Play mix starts a saved drill.
+  Play dummy, Play again and position reset each draw a new option.
+  The same option can come up twice. Stop mix ends the drill.
+  Mixtree playback leaves your slots and Round Call unchanged.
 
-How the files are written:
-  W<n> wait, X tap, [X] hold, ]X[ release, + same frame, # comment
-  Inputs are numpad 1 to 9, P K S H D, Dash, RC, FD and Respect.
-  A slot holds up to 2400 frames, which is 40 seconds.
+Save and restore all five slots
+  Choose All five slots > Save profile. Share the .slrec file in profiles.
+  Open profile > Preview shows which slots will change. Keep or clear
+  blank slots as needed. Undo load lasts until the next slot edit, another
+  load or leaving Training. Save a backup before replacing your takes.
+
+Play a single recording
+  Use Browse > Stream to dummy to run a fixed TXT from the start of each
+  round. Fixed streams temporarily enable Round Call. Stop restores it.
+  Bind Stream to dummy and Stop stream or mix under Controls.
+  Opening a weighted TXT this way starts a mix.
+
+See StriveLabs-README.txt in the download for notation and keybind presets.

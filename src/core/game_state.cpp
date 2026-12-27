@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 #include <cstdio>
+#include "offsets.h"
 
 using namespace RC;
 using namespace RC::Unreal;
@@ -64,7 +65,7 @@ GameState::GameState()
 
 void GameState::initialize()
 {
-    const uintptr_t GetGameMode_Addr = sigscan::get().scan("\x0F\xB6\x81\xF0\x02\x00\x00\xC3", "xxxxxxxx");
+    const uintptr_t GetGameMode_Addr = sigscan::get().scan(PAT_GET_GAME_MODE);
     orig_GetGameMode = reinterpret_cast<funcGetGameMode_t>(GetGameMode_Addr);
 }
 

@@ -5,6 +5,27 @@
 #include <mutex>
 
 #include <Windows.h>
+#include <shellapi.h>
+
+bool BindWatcherI::desktopInputEnabled() {
+  // Unreal accepts quoted and case-insensitive switches. A directory that
+  // merely contains the switch text must not change normal input behavior.
+  static const bool enabled = [] {
+    int count = 0;
+    auto args = CommandLineToArgvW(GetCommandLineW(), &count);
+    if (!args) return false;
+    bool interactive = true;
+    for (int i = 1; i < count; ++i) {
+      if (_wcsicmp(args[i], L"-RenderOffscreen") == 0) {
+        interactive = false;
+        break;
+      }
+    }
+    LocalFree(args);
+    return interactive;
+  }();
+  return enabled;
+}
 
 namespace recolor_test { bool setupRunning(); }
 
@@ -27,10 +48,12 @@ class BindWorker {
 
 public:
   BindWorker() {
-    isRunning = true;
+    isRunning = BindWatcherI::desktopInputEnabled();
+    if (!isRunning.load()) return;
     worker_thread = std::thread(&BindWorker::run, this);
   }
   ~BindWorker() {
+    if (!worker_thread.joinable()) return;
     isRunning = false;
     auto handle = GetThreadId(worker_thread.native_handle());
     PostThreadMessage(handle, WM_USER, 0, 0);
@@ -73,7 +96,17 @@ public:
     await_con.notify_all();
   }
 
-  void addToFilter(unsigned long code) { filter.set(code & 0xFF, true); }
+  void addToFilter(unsigned long code) {
+    std::lock_guard lock(state_mutex);
+    filter.set(code & 0xFF, true);
+  }
+  void replaceFilter(const int* codes, int count) {
+    std::bitset<0x100> next;
+    for (int i = 0; i < count; ++i) if (codes[i]) next.set(codes[i] & 0xFF);
+    std::lock_guard lock(state_mutex);
+    filter = next;
+    inputs.clear();  // a key pressed in the previous preset must not trigger its new action
+  }
   void setCaptureAll(bool on) { capture_all.store(on); }
   void setEscapeCapture(bool on) {
     if (on && !escCaptured()) esc_pressed.store(false);  // a new prompt starts clean
@@ -162,10 +195,15 @@ void BindWatcherI::addToFilter(unsigned long code) {
   BindWatcher::instance().addToFilter(code);
 }
 
+void BindWatcherI::replaceFilter(const int* codes, int count) {
+  BindWatcher::instance().replaceFilter(codes, count);
+}
+
 void BindWatcherI::setCaptureAll(bool on) {
   BindWatcher::instance().setCaptureAll(on);
 }
 
 std::vector<int> BindWatcherI::getInputs(bool await) {
+  if (!desktopInputEnabled()) return {};
   return BindWatcher::instance().getInputs(await);
 }

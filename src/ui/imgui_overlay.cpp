@@ -1,11 +1,20 @@
 #include "imgui_overlay.h"
+#include "editor_shortcuts.h"
 #include "menu.h"
 #include "replay_manager.h"
+#include "recordings.h"
 #include "combo_log.h"
 #include "keybinds.h"
+#include "bind_watcher.h"
 #include "combo_trials.h"
 #include "recolor_test.h"
 #include "box_editor.h"
+#include "move_transfer.h"
+#include "move_pose.h"
+#include "pose_guide.h"
+#include "animation_workspace.h"
+#include "mod_projects.h"
+#include "frame_pause.h"
 #include "shot_tools.h"
 #include "recolor_share.h"
 #include "update_check.h"
@@ -18,6 +27,7 @@
 #define NOMINMAX
 #endif
 #include <Windows.h>
+#include <shlobj.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <atomic>
@@ -102,7 +112,7 @@ namespace {
       if (mouse && io.WantCaptureMouse) return 0;
       const bool key = msg >= WM_KEYFIRST && msg <= WM_KEYLAST;
       const bool passes = msg == WM_KEYUP || msg == WM_SYSKEYUP || msg == WM_SYSKEYDOWN;
-      if (key && !passes && io.WantTextInput) return 0;
+      if (key && !passes && (io.WantTextInput || ModMenu::instance().fileWindowOpen())) return 0;
       if (msg == WM_KEYDOWN && recolor_test::freeCameraKeys() && !menu_ui::g_game_menu_open) {
         switch (wp) {
           case 'W': case 'A': case 'S': case 'D': case 'Q': case 'E': case 'R':
@@ -194,6 +204,7 @@ namespace {
     io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
 
     menu_ui::style();
+    menu_ui::register_window_units();
     menu_ui::load_fonts(static_cast<float>(desc.BufferDesc.Height));
     ImGui_ImplWin32_Init(g_hwnd);
     ImGui_ImplDX11_Init(g_device, g_context);
@@ -219,10 +230,12 @@ namespace {
   }
 
   void draw_ui() {
-    if (!perf::on) { menu_ui::draw(); return; }
+    menu_ui::layout_apply();
+    if (!perf::on) { menu_ui::draw(); menu_ui::layout_publish(); return; }
     const auto t0 = std::chrono::steady_clock::now();
     menu_ui::g_copy_ms = 0;
     menu_ui::draw();
+    menu_ui::layout_publish();
     perf::overlayFrame(menu_ui::g_copy_ms, perf::since(t0));
   }
 
@@ -431,14 +444,69 @@ namespace {
     int k = 0;
     for (int dy = -2; dy <= 2; dy++)
       for (int dx = -2; dx <= 2; dx++, k++) std::memcpy(px + k * 3, &buf[(static_cast<size_t>(cy + dy) * w + (cx + dx)) * 3], 3);
-    recolor_test::probeGrabbed(id, frame, px);
+    recolor_test::probeGrabbed(id, frame, px, buf, w, h);
   }
   bool is_unreal_window(IDXGISwapChain* swap) {  // the game's own window (not a splash, movie or overlay one)
     DXGI_SWAP_CHAIN_DESC desc{};
     wchar_t cls[32] = {};
     return SUCCEEDED(swap->GetDesc(&desc)) && desc.OutputWindow && GetClassNameW(desc.OutputWindow, cls, 32) && wcscmp(cls, L"UnrealWindow") == 0;
   }
+  std::atomic<bool> g_wait_mode{false};
+  HRESULT present_waiting(IDXGISwapChain* swap, UINT sync, UINT flags) {
+    static ULONGLONG shown_until = 0;
+    static bool f5_was = false;
+    static bool write_failed = false;
+    if (!g_running && !g_init_failed && (is_unreal_window(swap) || ++g_other_presents > 300)) {
+      std::lock_guard<std::mutex> once(g_frame_mutex);
+      if (!g_running && !g_init_failed) {
+        if (init(swap)) { g_running = true; COMBO_LOG("imgui: running (waiting notice)"); }
+        else { g_init_failed = true; COMBO_LOG("imgui: init failed, the waiting notice can't be shown"); }
+      }
+    }
+    if (!g_running || !g_rtv || !is_game_window(swap)) return g_present(swap, sync, flags);
+    const ULONGLONG now = GetTickCount64();
+    if (shown_until == 0) shown_until = now + 15000;
+    const bool f5 = BindWatcherI::desktopInputEnabled() && GetForegroundWindow() == g_hwnd && (GetAsyncKeyState(VK_F5) & 0x8000) != 0;
+    if (f5 && !f5_was) {
+      shown_until = now + 15000;
+      if (GetAsyncKeyState(VK_CONTROL) & 0x8000) {
+        if (update_check::runAnyway()) { shown_until = now + 6000; COMBO_LOG("waiting: Ctrl+F5, StriveLabs runs from the next game start"); }
+        else { write_failed = true; COMBO_LOG("waiting: Ctrl+F5, but ue4ss/StriveLabs_run_anyway.txt couldn't be written"); }
+      }
+    }
+    f5_was = f5;
+    if (now > shown_until) return g_present(swap, sync, flags);
+    std::unique_lock<std::mutex> frame(g_frame_mutex, std::try_to_lock);
+    if (!frame.owns_lock()) return g_present(swap, sync, flags);
+    {
+      std::lock_guard<std::recursive_mutex> in(g_input_mutex);
+      ImGui_ImplDX11_NewFrame();
+      ImGui_ImplWin32_NewFrame();
+      ImGui::NewFrame();
+    }
+    ImGui::GetIO().MouseDrawCursor = false;
+    ImGui::SetNextWindowPos(ImVec2(40.0f, 40.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(0.85f);
+    if (ImGui::Begin("##sl_waiting", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
+                                              ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing)) {
+      ImGui::TextUnformatted((std::string("Strive was updated after StriveLabs ") + update_check::kVersion + " was made. StriveLabs is off so it can't crash the game.").c_str());
+      const std::string newer = update_check::newer();
+      ImGui::TextUnformatted(newer.empty() ? "Look for a new StriveLabs: github.com/ENVYFGC/StriveLabs/releases"
+                                           : ("StriveLabs " + newer + " is out: github.com/ENVYFGC/StriveLabs/releases").c_str());
+      if (update_check::runAnywayChosen()) ImGui::TextUnformatted("StriveLabs will run from the next game start.");
+      else if (write_failed) ImGui::TextUnformatted("Ctrl+F5 couldn't write ue4ss/StriveLabs_run_anyway.txt.");
+      else ImGui::TextUnformatted("Ctrl+F5: use this StriveLabs anyway from the next game start. It may crash the game.");
+      ImGui::TextUnformatted("F5 shows this again.");
+    }
+    ImGui::End();
+    ImGui::Render();
+    g_context->OMSetRenderTargets(1, &g_rtv, nullptr);
+    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+    frame.unlock();
+    return g_present(swap, sync, flags);
+  }
   HRESULT __stdcall hook_present(IDXGISwapChain* swap, UINT sync, UINT flags) {
+    if (g_wait_mode) return present_waiting(swap, sync, flags);
     if (g_running && g_device && g_context && is_game_window(swap)) {
       std::unique_lock<std::mutex> up(g_frame_mutex, std::try_to_lock);
       if (up.owns_lock()) tex_upload::frame(g_device, g_context);
@@ -460,30 +528,37 @@ namespace {
     std::unique_lock<std::mutex> frame;
     if (g_running && g_rtv && is_game_window(swap)
         && (frame = std::unique_lock<std::mutex>(g_frame_mutex, std::try_to_lock)).owns_lock()) {
-      // A window size or the overlay font changed: rebuild the fonts, so text stays sharp
+      // ResizeBuffers may run repeatedly while dragging a border. Rebuild
+      // the atlas once the new drawable height settles. Ignore minimization.
+      DXGI_SWAP_CHAIN_DESC desc{};
+      swap->GetDesc(&desc);
+      const UINT height = desc.BufferDesc.Height;
+      static UINT last_height = 0;
+      static ULONGLONG height_at = 0;
+      const auto now = GetTickCount64();
+      if (height != last_height) { last_height = height; height_at = now; }
       bool rebuild = ModMenu::overlayFont() != menu_ui::loaded_font;
+      rebuild |= now - height_at >= 125 && std::fabs(float(height) - menu_ui::loaded_height) >= 1;
       for (int e = 0; e < menu_ui::E_COUNT; e++)
         rebuild |= std::fabs(ModMenu::uiScale(e) - menu_ui::loaded_scales[e]) > 0.001f;
       rebuild |= std::fabs(ModMenu::barTextScale() - menu_ui::loaded_bar_text) > 0.001f;
-      if (rebuild) {
+      if (rebuild && height >= 240 && desc.BufferDesc.Width >= 320) {
         ImGui_ImplDX11_InvalidateDeviceObjects();
         ImGui::GetIO().Fonts->Clear();
-        DXGI_SWAP_CHAIN_DESC desc{};
-        swap->GetDesc(&desc);
         menu_ui::load_fonts(static_cast<float>(desc.BufferDesc.Height));
         ImGui_ImplDX11_CreateDeviceObjects();
       }
       const bool hud_hidden = hud_hide::hidden();
       if (is_game_window(swap)) {  // Before our overlay draws
-        DXGI_SWAP_CHAIN_DESC desc{};
-        swap->GetDesc(&desc);
-        const bool text_input = (!hud_hidden || hud_hide::editors()) && ImGui::GetIO().WantTextInput;
+        const bool text_input = (!hud_hidden || hud_hide::editors()) &&
+                                (ImGui::GetIO().WantTextInput || ModMenu::instance().fileWindowOpen());
         if (text_input) menu_ui::g_typing_ms = GetTickCount64();
         recolor_test::overlayFrame(text_input, static_cast<int>(desc.BufferDesc.Width), static_cast<int>(desc.BufferDesc.Height));
         scan_capture(swap);
         probe_capture(swap);
       }
       if (hud_hidden && !hud_hide::editors() && !recolor_test::soloCamera()) {
+        ModMenu::instance().setFileWindowOpen(false);
         frame.unlock();
         return g_present(swap, sync, flags);
       }
@@ -518,25 +593,49 @@ namespace imgui_overlay {
   bool running() { return g_running; }
 
   void setFrameBar(const FrameBarView& view) {
-    auto to_utf8 = [](const std::wstring& w) {
+    auto to_utf8 = [](const std::wstring& w, std::string& u) {
       const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-      std::string u(static_cast<size_t>(n), '\0');
-      WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), u.data(), n, nullptr, nullptr);
-      return u;
+      u.resize(static_cast<size_t>(n));
+      if (n) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), u.data(), n, nullptr, nullptr);
     };
     std::lock_guard<std::mutex> lock(menu_ui::b_mutex);
+    // Both representations are published together. Cells and the visibility
+    // timestamp still refresh on every draw, even with unchanged stats.
+    for (int i = 0; i < 2; ++i)
+      if (menu_ui::b_view.info[i] != view.info[i]) to_utf8(view.info[i], menu_ui::b_info[i]);
     menu_ui::b_view = view;
-    menu_ui::b_info[0] = to_utf8(view.info[0]);
-    menu_ui::b_info[1] = to_utf8(view.info[1]);
     menu_ui::b_time = GetTickCount64();
   }
 
+  void hideFrameBar() { std::lock_guard<std::mutex> lock(menu_ui::b_mutex); menu_ui::b_time = 0; }
+  void resetWindow(Window which) { menu_ui::window_resets.fetch_or(1u << static_cast<unsigned>(which)); }
   void resetWindows() { menu_ui::g_layout_gen++; }
+  bool windowLayout(std::vector<WinLayout>& out, bool& busy, bool& touched) {
+    std::lock_guard<std::mutex> lock(menu_ui::g_lay_m);
+    if (!menu_ui::g_lay_ready) return false;
+    out = menu_ui::g_lay_now;
+    busy = menu_ui::g_lay_busy;
+    touched = !busy && menu_ui::g_lay_touch_pub;
+    if (!busy) menu_ui::g_lay_touch_pub = false;
+    return true;
+  }
+  void applyWindowLayout(const std::vector<WinLayout>& to) {
+    std::lock_guard<std::mutex> lock(menu_ui::g_lay_m);
+    menu_ui::g_lay_to = to;
+    menu_ui::g_lay_pending = true;
+  }
 
   void setGameMenuOpen(bool open) { menu_ui::g_game_menu_open = open; }
   void setOnlinePicker(bool open) { menu_ui::g_online_picker = open; }
   bool onlinePickerOpen() { return menu_ui::g_online_picker; }
-  bool typing() { return GetTickCount64() - menu_ui::g_typing_ms.load() < 250; }
+  bool shortcutBlocked() {
+    if (menu_ui::g_game_menu_open || menu_ui::shortcut_modal || typing()) return true;
+    // XInput can also report the controller being used in another application.
+    DWORD owner = 0;
+    if (const HWND window = GetForegroundWindow()) GetWindowThreadProcessId(window, &owner);
+    return owner != GetCurrentProcessId();
+  }
+  bool typing() { return ModMenu::instance().fileWindowOpen() || GetTickCount64() - menu_ui::g_typing_ms.load() < 250; }
   void noteOnlineKey() { menu_ui::g_online_note_ms = GetTickCount64(); }
   void note(const std::string& text) {
     { std::lock_guard<std::mutex> lk(menu_ui::g_note_m); menu_ui::g_note = text; }
@@ -571,6 +670,7 @@ namespace imgui_overlay {
     menu_ui::t_time = GetTickCount64();
   }
 
+  bool installWaiting() { g_wait_mode = true; return install(); }
   bool install() {
     // A throwaway device and swap chain on a hidden window, only to read the
     // swap chain vtable that the game's own swap chain shares.

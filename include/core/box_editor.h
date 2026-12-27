@@ -6,6 +6,7 @@
 // Edits last for the game session, also with the window closed: kept over new training fights if asked; Reset and
 // Reset all put the game's values back.
 #pragma once
+#include "state_tools.h"
 #include <algorithm>
 #include <cctype>
 #include <climits>
@@ -17,6 +18,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -49,6 +51,40 @@ namespace box_editor {
     struct ArgView { int kind = 0, field = 0, value = 0; bool editable = false; std::string label, tip, value_name; std::string text; int size = 0; int tag = -1; };
     std::vector<ArgView> argv;
   };
+  // Some nested event handlers have endElse, an extra endIf, then
+  // endUpon. The extra closer cannot end the event. Restore indentation
+  // only when it displaced every sprite outside a complete state. Never
+  // change script bytes, offsets, the order of commands or the branch tests.
+  inline bool alignEventFrames(std::vector<InstrView>& rows) {
+    if(rows.size()<10 || rows.front().op!=0 || rows.back().op!=1 ||
+       rows[1].op!=21 || rows[1].depth!=1) return false;
+    size_t first=2;
+    while(first<rows.size() && rows[first].op!=2) ++first;
+    if(first>=rows.size() || rows[first].depth!=0 ||
+       rows[first-1].op!=22 || rows[first-1].depth!=0) return false;
+    size_t orphan=0,handler=0;
+    int sprites=0;
+    for(size_t i=2;i+1<rows.size();++i){
+      const auto& x=rows[i];
+      if(x.op==0 || x.op==1 || x.op==15 || x.op==16 || x.depth<0) return false;
+      if(x.op==2){
+        if(x.depth!=0) return false;
+        ++sprites;
+      }
+      if(i>=first)continue;
+      if(x.op==5 && x.depth==2 && rows[i-1].op==10 && rows[i-1].depth==3 &&
+         rows[i+1].op==22 && rows[i+1].depth==1){
+        if(orphan || !handler || x.offset-rows[i-1].offset!=4 ||
+           rows[i+1].offset-x.offset!=4)return false;
+        orphan=i;
+      }
+      if(!orphan && x.depth<=2)handler=x.op==21 && x.depth==2?i:0;
+      if(x.depth==0 && i+1!=first)return false;
+    }
+    if(!orphan || sprites<2)return false;
+    for(size_t i=orphan;i+1<rows.size();++i)++rows[i].depth;
+    return true;
+  }
   // A move as frames: its top-level sprite lines in order
   struct CellView {
     std::string sprite;
@@ -57,6 +93,35 @@ namespace box_editor {
     int hurts = -1, hits = -1;  // the sprite's boxes (-1: the box file wasn't found)
     int phase = 0;          // 0 startup, 1 active, 2 attack on without a hitbox, 3 recovery, 4 can act again
     bool held = false;      // shown until an event (a huge time)
+  };
+  // The collision label is not always the key shown by the body clip.
+  // Keep the original label for boxes, script commands and capture. The
+  // one image in a JONB record identifies an animation sample directly.
+  struct BodySamples {
+    bool loaded = false;
+    std::map<std::string, std::string> aliases;
+    static std::string target(const std::string& label, const uint8_t* rec, size_t size) {
+      // Only plain fighter samples within one clip. Duration variants,
+      // multiple layers, incomplete names and other assets are untouched.
+      if (!rec || size < 38 || std::memcmp(rec, "JONB", 4) || rec[4] != 1 || rec[5] ||
+          label.size() != 9 || label[6] != '_' ||
+          label.find_first_not_of("abcdefghijklmnopqrstuvwxyz") != 3 ||
+          label.find_first_not_of("0123456789", 3) != 6 ||
+          label.find_first_not_of("0123456789", 7) != std::string::npos ||
+          std::memcmp(rec + 6, label.data(), 7) || std::memcmp(rec + 15, ".jpg", 5) ||
+          rec[13] < '0' || rec[13] > '9' || rec[14] < '0' || rec[14] > '9') return {};
+      std::string key(reinterpret_cast<const char*>(rec + 6), 9);
+      return key == label ? std::string{} : key;
+    }
+    const std::string& resolve(const std::string& name) const {
+      // Never chase a second label. Consecutive labels can each point
+      // one key earlier, including distinct keys following a repeated one.
+      if (loaded && !aliases.empty()) {
+        auto at = aliases.find(name);
+        if (at != aliases.end()) return at->second;
+      }
+      return name;
+    }
   };
   struct FramesView {
     std::vector<CellView> cells;
@@ -72,9 +137,16 @@ namespace box_editor {
     bool launches = false;  // an attack angle: on hit the opponent floats, so on hit isn't the table's
     bool multi = false;     // more than one hit (or level): on block / on hit not worked out (the frame bar has them)
     bool has_adv = false;
+    BodySamples bodySamples;
     int on_block = 0, on_hit = 0;  // (has_adv) the table's blockstun / standing hitstun for the first level, minus active - 1 + recovery
   };
   struct ObjView { const void* id = nullptr; std::string sprite, state; };  // an object of the fighter's (a projectile...)
+  struct ExScript {
+    std::string name;
+    bool routine = false;
+    std::vector<std::pair<int,std::string>> tracks;  // command ID and exact BBScript channel
+  };
+  using ExDirectory = std::vector<ExScript>;
   struct SideView {
     bool present = false;
     std::vector<ObjView> objects;    // the fighter's objects out now
@@ -95,9 +167,11 @@ namespace box_editor {
     std::vector<std::string> states; // every move (state) in the fighter's script file, in its order
     std::vector<std::string> routines;  // its routines (RoundInit holds the move definitions: inputs, follow-ups), openable like moves
     std::vector<std::string> obj_states, obj_routines;
+    std::vector<std::string> new_keys,links;
     std::string obj_note;
     std::string selected;            // the move opened in the small panel ("" none)
     std::vector<InstrView> sel_script;
+    bool earlyContact = false;   // contact shows the next sprite before its script boundary
     int sel_current = -1;            // its running line while it's the move playing, else -1
     FramesView sel_frames;           // its frames
     // the game's battle versions of the opened move: each group of versions with the same script
@@ -105,7 +179,11 @@ namespace box_editor {
     std::vector<VersionView> sel_versions;
     std::string sel_loaded;          // the version loaded into it ("" the game's own)
     std::string sel_file;
+    enum class Playback { Original, Preparing, Ready, Unconfirmed };
+    Playback playback = Playback::Original;
     int sel_kind = 0;
+    std::string move_owner;  // fighter on this side, including while inspecting a projectile
+    int move_version = -1;
     std::vector<uint8_t> sel_code;
     std::vector<char> sel_added;
     int sel_paste_id = 0;
@@ -113,6 +191,7 @@ namespace box_editor {
     struct UnitView { std::string key; bool found = false; std::vector<InstrView> script; std::vector<uint8_t> code; std::vector<char> added; int paste_id = 0; };
     std::vector<UnitView> inl;
     std::string note;                // why something couldn't be read
+    std::shared_ptr<const ExDirectory> ex_scripts; // base fighter script, shared by consecutive UI snapshots
   };
   struct View {
     bool open = false;
@@ -131,19 +210,25 @@ namespace box_editor {
   };
 
   void init(const std::filesystem::path& ue4ss_dir);
+  void openForAnimation();
   void toggle();          // Ctrl+Alt+B, or the window's close box
   bool isOpen();
+  void beforeAdvance();   // detach temporary poses before a Training frame runs
   void tick();            // game thread, in a training fight
   void setOldHurtboxes(bool on);
   void outsideTraining(); // game thread, each battle update outside training: the game's own boxes go back
-  View view();
+  std::shared_ptr<const View> viewSnapshot();  // keep the handle while reading the frame
+  View view();  // independent copy for callers that need one
   void showObject(int side, const void* id);  // one of the side's objects instead of the fighter (nullptr: the fighter)
   void selectState(int side, const std::string& name);  // the move shown in the small panel ("" closes it)
   void setInline(int side, const std::vector<std::string>& keys);
   void exportState(int side);  // the opened move as .bbs, into StriveLabs_scripts/<CHR>/
   void exportMove(int side, const std::string& name);  // a move, routine or object state by its list name
   void exportWholeFile(int side, bool objects);
+  void exportCommonFile(int side);
   void exportBoxes(int side);  // the sprite's boxes as COL JSON
+  void linkState(int side,const std::string& chr,const std::string& move,int offset,const std::string& key,const std::vector<uint8_t>& before);
+  void newState(int side,const std::string& chr,const std::string& key,const std::string& text,bool copy);
   void exportPak(int side);
   const char* kindName(int kind);  // "Hurtbox", "Hitbox"...
   // Box edits (the UI asks, the game thread writes). index is into SideView::boxes; sprite says which one it was
@@ -302,6 +387,17 @@ namespace box_editor::ops {
     db.by_name.emplace("tensionGainReduce", 309);
     db.by_name.emplace("riscGainPercent", 1329);
     db.ends.clear();
+    // The shipped catalog marks endMove but omits the block marker
+    // on the two-string Stylish slot. Its end otherwise closes the
+    // enclosing upon/if early and drops later sprites from the framebar.
+    auto slot=db.instr.find(1442),endMove=db.instr.find(1410);
+    if(slot!=db.instr.end() && endMove!=db.instr.end() &&
+       slot->second.name=="beginStylishComboSlot" && slot->second.size==68 &&
+       slot->second.block>=0 && endMove->second.name=="endMove" &&
+       endMove->second.size==4 && endMove->second.block<0){
+      slot->second.block=1;
+      db.ends.emplace(1442,1410);
+    }
     for (const auto& [o, in] : db.instr) {
       if (in.block <= 0 || in.name.empty() || o == 0 || o == 15 || o == 77 || o == 78) continue;
       std::vector<std::string> cands;
@@ -508,6 +604,27 @@ namespace box_editor::ops {
       if (blk > 0) depth++;
     }
     return out;
+  }
+  // CMNEF's shared states and routines use different lookup tables. Reject
+  // missing, misidentified or truncated units before touching a previous export.
+  template<class Read>
+  inline std::string commonText(const Ctx& c,const std::vector<std::string>& states,
+    const std::vector<std::string>& routines,Read fetch,std::string& text){
+    text.clear();
+    if(!c.db || !c.sizes || states.empty() || routines.empty())return "CMNEF or the instruction database is not ready.";
+    std::string result;
+    for(bool shared:{false,true})for(const auto& name:(shared?routines:states)){
+      auto code=fetch(shared,name);
+      auto fail=[&](){return "Cannot read CMNEF "+name+". Previous export unchanged.";};
+      if(name.empty() || code.size()<40 || rd(code.data())!=(shared?15:0) ||
+         cstr(code.data()+4,32)!=name)return fail();
+      auto lines=lineStarts(c,code);
+      if(lines.size()<2 || lines.back()+4!=code.size() ||
+         rd(code.data()+lines.back())!=(shared?16:1))return fail();
+      result+=textOf(c,code);
+      if(result.size()>64u*1024u*1024u)return "CMNEF text is too large.";
+    }
+    text=std::move(result);return {};
   }
   inline bool assembleRange(const Ctx& c, const std::string& text, int from, int to, Bytes& out, std::string& err, std::vector<int>* lines = nullptr) {
     if (!c.sizes || !c.db || c.db->instr.empty()) { err = "no instruction database"; return false; }

@@ -28,6 +28,7 @@ target(projectName)
     add_files("src/core/sigscan.cpp")
     add_files("src/render/tension_overlay.cpp")
     add_files("src/recordings/recordings.cpp")
+    add_files("src/recordings/training_slots.cpp")
     add_files("src/ui/imgui_overlay.cpp")
     add_files("src/core/crash_log.cpp")
     add_files("src/core/select_memory.cpp")
@@ -49,6 +50,7 @@ target(projectName)
     add_files("src/core/script_pak.cpp")
     add_files("src/core/hud_hide.cpp")
     add_files("src/core/shot_tools.cpp")
+    add_files("src/core/fx_hold.cpp")
 
     -- Dear ImGui (MIT, third_party/imgui/LICENSE.txt), drawn through a DirectX 11 Present hook
     add_includedirs("third_party/imgui")
@@ -57,13 +59,13 @@ target(projectName)
               "third_party/imgui/backends/imgui_impl_dx11.cpp", "third_party/imgui/backends/imgui_impl_win32.cpp")
     add_syslinks("d3d11", "dxgi", "d3dcompiler", "windowscodecs")
 
-    add_syslinks("ole32", "user32", "comdlg32", "winhttp", "bcrypt")
+    add_syslinks("ole32", "user32", "shell32", "uuid", "winhttp", "bcrypt")
     add_packages("zlib")
 
     -- Keep local folder paths out of the release DLL: the debug record only names
     -- the .pdb file, and no_source_paths.h compiles out the asserts that embed
     -- header paths
-    add_cxflags("/Z7-", "/Zo-", {force = true})
+    add_cxflags("/Z7", "/Zo-", {force = true})
     add_shflags("/PDBALTPATH:%_PDB%", {force = true})
     add_cxflags("/FIno_source_paths.h", {force = true})
     add_cxflags("/bigobj", {force = true})  -- (the color editor is one large file)

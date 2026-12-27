@@ -36,7 +36,8 @@ enum ModifierType {
   MT_CrossUp = 0x8,
   MT_CleanHit = 0x10,
   MT_Perfect = 0x20,  // a move that started on the first frame it could
-  MT_Connect = 0x40   // the active frame on which the move connected (hit or block)
+  MT_Connect = 0x40,  // the active frame on which the move connected (hit or block)
+  MT_Guard = 0x80
 };
 inline ModifierType operator|(ModifierType a, ModifierType b) { return (ModifierType)((int)a | (int)b);}
 inline ModifierType operator&(ModifierType a, ModifierType b) { return (ModifierType)((int)a & (int)b);}
@@ -83,6 +84,7 @@ public:
   int trunc_time = 0;
   bool active_stall = true;
   bool can_cancel = false;
+  bool guard = false;
   bool show_crossup = false;
   bool cut_short = false;  // a burst or a Roman Cancel: cuts stun or recovery short
   int left = -1;           // countdown: frames of stun or recovery left, -1 if unknown
@@ -124,6 +126,9 @@ struct FrameInfo {
 
 struct MoveStats {
   int startup = 0;
+  int guard_frames = 0;
+  int gap_base = 0;
+  bool gap_guard = false;
   std::vector<std::pair<int, int>> actives{{0, 0}};
   int hit_on = 0;  // which active frame connected first (0 = none)
   bool hit_timed = false;  // that hit left stun of a set length (not an OTG or launch)

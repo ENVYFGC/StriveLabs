@@ -1,11 +1,19 @@
 #include "recordings.h"
-#include "sigscan.h"
 
 #include <algorithm>
+#include <atomic>
+#include <charconv>
+#include <chrono>
+#include <cstdio>
+#include <cwctype>
+#include <locale>
+#include <random>
+#include <string_view>
 #include <cctype>
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include "offsets.h"
 
 namespace recordings {
 namespace {
@@ -68,11 +76,12 @@ bool symbolBits(const std::string& sym, int32_t side, uint16_t& out, bool& is_di
   if (up == "K") { out = IF_K;    return true; }
   if (up == "S") { out = IF_S;    return true; }
   if (up == "H") { out = IF_H;    return true; }
+  if (up == "HS") { out = IF_H;   return true; }
   if (up == "D") { out = IF_Dust; return true; }
   if (up == "DASH")    { out = IF_Dash;    return true; }
   if (up == "RC")      { out = IF_RC;      return true; }
   if (up == "FD")      { out = IF_FD;      return true; }
-  if (up == "RESPECT") { out = IF_Respect; return true; }
+  if (up == "RESPECT" || up == "T") { out = IF_Respect; return true; }
   return false;
 }
 
@@ -92,7 +101,7 @@ std::string lower(std::string s) {
 
 // Run of identical frames -> notation, as a delta from the previous frame.
 // A transition token costs one frame, hence the (run_len - 1) wait.
-std::string emitRun(uint16_t prev, uint16_t cur, size_t run_len, int32_t side) {
+std::string emitRun(uint16_t prev, uint16_t cur, size_t run_len, int32_t side, bool use_t=false) {
   std::vector<std::string> parts;
 
   const char pd = dirDigit(prev, side);
@@ -105,8 +114,9 @@ std::string emitRun(uint16_t prev, uint16_t cur, size_t run_len, int32_t side) {
   for (const auto& b : kButtons) {
     const bool was = (prev & b.bit) != 0;
     const bool now = (cur  & b.bit) != 0;
-    if (now && !was) parts.push_back(std::string("[") + b.name + "]");
-    if (was && !now) parts.push_back(std::string("]") + b.name + "[");
+    const auto name=use_t && b.bit==IF_Respect ? "T" : b.name;
+    if (now && !was) parts.push_back(std::string("[") + name + "]");
+    if (was && !now) parts.push_back(std::string("]") + name + "[");
   }
 
   std::string out;
@@ -122,7 +132,7 @@ std::string emitRun(uint16_t prev, uint16_t cur, size_t run_len, int32_t side) {
   return out;
 }
 
-std::string framesToNotation(const uint16_t* flags, int32_t n, int32_t side) {
+std::string framesToNotation(const uint16_t* flags, int32_t n, int32_t side, bool use_t=false) {
   if (n <= 0) return {};
   std::string out;
   uint16_t prev = 0;
@@ -131,7 +141,7 @@ std::string framesToNotation(const uint16_t* flags, int32_t n, int32_t side) {
     const uint16_t v = flags[i] & IF_Any;
     int32_t j = i + 1;
     while (j < n && (flags[j] & IF_Any) == v) j++;
-    out += emitRun(prev, v, static_cast<size_t>(j - i), side);
+    out += emitRun(prev, v, static_cast<size_t>(j - i), side, use_t);
     if (++tokens_on_line >= 6) { out += "\n"; tokens_on_line = 0; } else out += " ";
     prev = v; i = j;
   }
@@ -142,7 +152,7 @@ std::string framesToNotation(const uint16_t* flags, int32_t n, int32_t side) {
 
 std::string slotToNotation(const MemorySlot& slot) {
   const int32_t n = slot.max_time;
-  if (n <= 4) return {};
+  if (n <= 4 || n > static_cast<int32_t>(kFlagBuffer)) return {};
 
   std::string out;
   uint16_t prev = 0;
@@ -169,163 +179,11 @@ std::string slotToNotation(const MemorySlot& slot) {
 
 }  // namespace
 
-// The slot array is found by resolving the game's own accessor, not by
-// scanning memory for the struct shape -- scanning cannot tell the live array
-// apart from the ~11 identical spare copies of the save data the game keeps.
-// Tail of GGST's slot getter:
-//   48 8B 05 ?? ?? ?? ??   mov rax,[rip+disp]   ; save data
-//   48 05 D4 84 02 00      add rax,0x284D4      ; training slots
-// The "add rax,284D4" half is what makes the pattern unique.
-
-MemorySlot* findSlots() {
-  static uintptr_t* s_static = nullptr;
-  static bool s_tried = false;
-
-  if (!s_static && !s_tried) {
-    s_tried = true;
-    uintptr_t hit = 0;
-    try {  // the scan throws on a miss, so a pattern lost to a patch means no slots, not a crash
-      hit = sigscan::get().scan(
-          "\x48\x8B\x05\x00\x00\x00\x00\x48\x05\xD4\x84\x02\x00",
-          "xxx????xxxxxx");
-    } catch (...) {}
-    if (hit) {
-      const int32_t disp = *reinterpret_cast<const int32_t*>(hit + 3);
-      s_static = reinterpret_cast<uintptr_t*>(hit + 7 + disp);
-    }
-  }
-  if (!s_static) return nullptr;
-
-  // Re-read each call; the save data moves between sessions.
-  const uintptr_t save_data = *s_static;
-  if (!save_data) return nullptr;
-  return reinterpret_cast<MemorySlot*>(save_data + kTrainingSlotOffset);
-}
-
 // ---- parsing ---------------------------------------------------------------
 
-ParseResult parseText(const std::string& text, int32_t side) {
-  ParseResult r;
-
-  std::vector<std::string> lines;
-  {
-    std::istringstream in(text);
-    std::string raw;
-    while (std::getline(in, raw)) {
-      auto s = stripComment(raw);
-      if (!s.empty()) lines.push_back(s);
-    }
-  }
-  if (!lines.empty()) {
-    const auto l = lower(lines.front());
-    if (l.size() > 5 && l.compare(l.size() - 5, 5, ".json") == 0)
-      lines.erase(lines.begin());
-  }
-
-  // Expand loops. Mixups are refused rather than collapsed to one option: a
-  // slot holds a single fixed sequence, so picking one would silently
-  // misrepresent the file.
-  std::vector<std::string> flat;
-  for (size_t i = 0; i < lines.size(); i++) {
-    const auto l = lower(lines[i]);
-    if (l.rfind("startmix", 0) == 0) {
-      r.error = L"mixups are not supported - a slot holds one fixed sequence";
-      return r;
-    }
-    if (l.rfind("startloop", 0) == 0) {
-      int reps = 0;
-      std::istringstream ls(lines[i].substr(9));
-      ls >> reps;
-      if (reps <= 0) { r.error = L"startloop needs a positive count"; return r; }
-
-      std::vector<std::string> body;
-      int depth = 1;
-      for (i++; i < lines.size(); i++) {
-        const auto b = lower(lines[i]);
-        if (b.rfind("startloop", 0) == 0) depth++;
-        else if (b.rfind("endloop", 0) == 0 && --depth == 0) break;
-        body.push_back(lines[i]);
-      }
-      if (depth != 0) { r.error = L"startloop without endloop"; return r; }
-      if (reps > static_cast<int>(kMaxFrames) || flat.size() + body.size() * static_cast<size_t>(reps) > 8 * static_cast<size_t>(kMaxFrames)) { r.error = L"too long - max 2400 frames (40s)"; return r; }
-      for (int n = 0; n < reps; n++)
-        flat.insert(flat.end(), body.begin(), body.end());
-      continue;
-    }
-    if (l.rfind("endloop", 0) == 0) { r.error = L"endloop without startloop"; return r; }
-    flat.push_back(lines[i]);
-  }
-
-  // Tokenise. Every bare token costs one frame; W<n> costs n.
-  uint16_t held = 0;
-  for (const auto& line : flat) {
-    std::istringstream ts(line);
-    std::string tok;
-    while (ts >> tok) {
-      if ((tok[0] == 'W' || tok[0] == 'w') && tok.size() > 1 &&
-          std::all_of(tok.begin() + 1, tok.end(),
-                      [](unsigned char c) { return std::isdigit(c) != 0; })) {
-        const int n = tok.size() > 6 ? static_cast<int>(kMaxFrames) + 1 : std::atoi(tok.c_str() + 1);
-        if (r.frames.size() + static_cast<size_t>(n) > static_cast<size_t>(kMaxFrames)) { r.error = L"too long - max 2400 frames (40s)"; return r; }
-        for (int k = 0; k < n; k++) r.frames.push_back(held);
-        continue;
-      }
-
-      uint16_t frame = held;
-      size_t start = 0;
-      while (start <= tok.size()) {
-        const auto plus = tok.find('+', start);
-        std::string part = tok.substr(start, plus == std::string::npos
-                                                 ? std::string::npos
-                                                 : plus - start);
-        if (!part.empty()) {
-          uint16_t bits = 0;
-          bool is_dir = false;
-          if (part.size() >= 3 && part.front() == '[' && part.back() == ']') {
-            if (!symbolBits(part.substr(1, part.size() - 2), side, bits, is_dir)) {
-              r.error = L"unknown symbol in hold"; return r;
-            }
-            if (is_dir) held &= ~static_cast<uint16_t>(0xF);
-            held |= bits;
-            frame = held;
-          } else if (part.size() >= 3 && part.front() == ']' && part.back() == '[') {
-            if (!symbolBits(part.substr(1, part.size() - 2), side, bits, is_dir)) {
-              r.error = L"unknown symbol in release"; return r;
-            }
-            held &= ~bits;
-            frame = held;
-          } else {
-            if (!symbolBits(part, side, bits, is_dir)) {
-              r.error = L"unknown symbol"; return r;
-            }
-            frame |= bits;                  // tap: this frame only
-          }
-        }
-        if (plus == std::string::npos) break;
-        start = plus + 1;
-      }
-      r.frames.push_back(frame);
-    }
-  }
-
-  if (r.frames.size() <= 4)
-    r.error = L"too short - the game treats <=4 frames as an empty slot";
-  else if (r.frames.size() > kMaxFrames)
-    r.error = L"too long - max 2400 frames (40s)";
-  return r;
-}
-
-ParseResult parseFile(const std::filesystem::path& path, int32_t side) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) {
-    ParseResult r;
-    r.error = L"could not open file";
-    return r;
-  }
-  std::ostringstream ss;
-  ss << in.rdbuf();
-  return parseText(ss.str(), side);
-}
+#include "notation.inc"
+#include "profiles.inc"
+#include "mix_files.inc"
 
 // ---- writing ---------------------------------------------------------------
 
@@ -412,7 +270,7 @@ std::string suggestName(int slot_index) {
   auto* slots = findSlots();
   if (!slots) return {};
   const MemorySlot& slot = slots[slot_index];
-  if (slot.max_time <= 4) return {};
+  if (slot.max_time <= 4 || slot.max_time > static_cast<int32_t>(kFlagBuffer)) return {};
 
   // Frame count, then the first few distinct inputs. Filename-safe only.
   constexpr int kMaxTokens = 4;
@@ -458,37 +316,76 @@ namespace {
   size_t                g_stream_pos = 0;
   bool                  g_stream_on  = false;
   bool                  g_stream_armed = false;
+  std::shared_ptr<const MixProgram> g_stream_mix;
+  bool                  g_stream_played = false;
+  enum class MixState { Off, Ready, Playing, Finished };
+  std::atomic<MixState> g_mix_state{MixState::Off};
 }
 
-void streamArm(std::vector<uint16_t> frames) {
+void streamArm(std::vector<uint16_t> frames, std::shared_ptr<const MixProgram> mix) {
   g_stream = std::move(frames);
   g_stream_pos = 0;
   g_stream_on = false;
   g_stream_armed = !g_stream.empty();
+  g_stream_mix = std::move(mix);
+  g_stream_played = false;
+  g_mix_state.store(streamMix()?MixState::Ready:MixState::Off,std::memory_order_relaxed);
+}
+
+bool streamMix() { return g_stream_armed && bool(g_stream_mix); }
+
+std::string mixProgressText() {
+  switch(g_mix_state.load(std::memory_order_relaxed)){
+    case MixState::Ready: return "Mix ready";
+    case MixState::Playing: return "Mix playing";
+    case MixState::Finished: return "Mix finished";
+    default: return {};
+  }
+}
+
+bool streamPlayMix() {
+  if (!streamMix()) return false;
+  streamOnRoundStart();
+  return true;
 }
 
 void streamOnRoundStart() {
   if (!g_stream_armed) return;
+  // The first route is already sampled by parseFile. Its buffer has room
+  // for the longest route, including alternatives on later rounds.
+  if (g_stream_mix && g_stream_played)
+    notation::sample(*g_stream_mix, g_stream, notation::generator());
+  g_stream_played = true;
   g_stream_pos = 0;
   g_stream_on = true;      // stays armed so it re-syncs on every round reset
+  if(g_stream_mix)g_mix_state.store(MixState::Playing,std::memory_order_relaxed);
 }
 
 bool streamArmed() { return g_stream_armed; }
 
 void streamStart(std::vector<uint16_t> frames) {
-  g_stream = std::move(frames);
-  g_stream_pos = 0;
+  streamArm(std::move(frames));
+  g_stream_armed = false;
   g_stream_on = !g_stream.empty();
 }
 
-void streamStop() { g_stream_on = false; g_stream_armed = false; g_stream_pos = 0; g_stream.clear(); }
+void streamStop() {
+  g_stream_on = g_stream_armed = g_stream_played = false;
+  g_stream_pos = 0;
+  g_stream.clear();
+  g_stream_mix.reset();
+  g_mix_state.store(MixState::Off,std::memory_order_relaxed);
+}
 bool streamActive() { return g_stream_on; }
 size_t streamPos() { return g_stream_pos; }
 size_t streamLen() { return g_stream.size(); }
 
 uint16_t streamNext() {
   if (!g_stream_on || g_stream_pos >= g_stream.size()) { g_stream_on = false; return 0; }
-  return g_stream[g_stream_pos++];
+  const auto word=g_stream[g_stream_pos++];
+  if(g_stream_mix && g_stream_pos==g_stream.size())
+    g_mix_state.store(MixState::Finished,std::memory_order_relaxed);
+  return word;
 }
 
 // ---- files -----------------------------------------------------------------
@@ -497,11 +394,11 @@ std::vector<std::filesystem::path> scanDir(const std::filesystem::path& dir) {
   std::vector<std::filesystem::path> out;
   std::error_code ec;
   if (!std::filesystem::is_directory(dir, ec)) return out;
-  for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
-    if (ec) break;
-    if (!e.is_regular_file(ec)) continue;
-    auto ext = lower(e.path().extension().string());
-    if (ext == ".txt") out.push_back(e.path());
+  for (std::filesystem::directory_iterator it(dir,ec), end; !ec && it!=end; it.increment(ec)) {
+    std::error_code type_error;
+    if (!it->is_regular_file(type_error)) continue;
+    const auto ext = it->path().extension().wstring();
+    if (_wcsicmp(ext.c_str(),L".txt")==0) out.push_back(it->path());
   }
   std::sort(out.begin(), out.end());
   return out;

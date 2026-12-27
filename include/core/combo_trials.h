@@ -49,7 +49,9 @@ namespace combo_trials {
   // Game thread: your character's input for this frame while watching, mirrored when you
   // face the other way than its maker did. False when not watching.
   bool watchNext(bool facing_left, uint16_t& flags);
-  bool streamSetup(bool dummy_on_left);
+  // Ordinary TXT playback uses the classic countdown. A mix follows the
+  // user's Round Call setting and only borrows Player Side.
+  bool streamSetup(bool dummy_on_left, bool use_round_call = true);
   void streamRestore(bool reset);
   // Game thread, every battle update: puts settings back when training is left, or
   // after a crash or quit during a trial (from the file).

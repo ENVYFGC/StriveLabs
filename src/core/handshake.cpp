@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include "offsets.h"
 
 // How it fits the game's netcode: each tick the game reads the local pad, turns it into
 // an input word (the converter hooked here, at the three places that read the local
@@ -37,10 +38,10 @@ namespace {
   // 32 bits (16 symbols, high first), then its CRC-8 (4 symbols). It goes after the version's pattern.
   constexpr int kShareSymbols = 24;
 
-  // Engine: GameFrame +0x3E7C; bit 0 of +0x330 set once players can act; inputs at
-  // +0x3868, 0x7E apart, P1's at [0], P2's at [3]. Battle state (+0xC50 of the game
-  // state): round number at +0x118.
-  int frameOf(uintptr_t e) { return *reinterpret_cast<int*>(e + 0x3E84); }
+  // Engine: GameFrame; a bit 0 set once players can act; inputs, 0x7E apart, P1's at [0],
+  // P2's at [3]. Battle state (of the game state): round number. Positions: gamepos::engine,
+  // gamepos::game_state and gamepos::state in offsets.h.
+  int frameOf(uintptr_t e) { return *reinterpret_cast<int*>(e + gamepos::engine::frame); }
 
   struct Fight {
     uintptr_t engine = 0;
@@ -120,7 +121,7 @@ namespace {
     if ((g.send_from < 0 && g.share_from < 0) || !g.engine) return r;
     const uintptr_t ret = reinterpret_cast<uintptr_t>(_ReturnAddress());
     if (ret != g_local_sites[0] && ret != g_local_sites[1] && ret != g_local_sites[2]) return r;
-    if (*reinterpret_cast<uint32_t*>(g.engine + 0x330) & 1) return r;  // once players can act there's never a pattern, whatever's left of it
+    if (*reinterpret_cast<uint32_t*>(g.engine + gamepos::engine::can_act) & 1) return r;  // once players can act there's never a pattern, whatever's left of it
     const int now = frameOf(g.engine);
     if (g.share_from >= 0 && now >= g.share_from && (now - g.share_from) / kHold < kShareSymbols) {  // the share pattern uses the same directions
       const int s = g.share[(now - g.share_from) / kHold];
@@ -144,19 +145,12 @@ namespace {
 void install() {
   try {
     auto& s = sigscan::get();
-    const uintptr_t a = s.scan("\xE8\x00\x00\x00\x00\x0F\xB7\xD0\x49\x63\x86\xE0\x00\x00\x00\x48\x83\xC0\x24\x49\x8D\x0C\x86",
-                               "x????xxxxxxxxxxxxxxxxxx");
-    const uintptr_t b = s.scan("\xE8\x00\x00\x00\x00\x0F\xB7\xD0\xEB\x19\x0F\xB6\x89\xF3\x02\x00\x00\x45\x33\xC0",
-                               "x????xxxxxxxxxxxxxxx");
-    const uintptr_t c = s.scan("\xE8\x00\x00\x00\x00\x0F\xB7\xD0\xEB\x03\x41\x8B\xD5\x48\x8D\x4D\x40\xE8",
-                               "x????xxxxxxxxxxxxx");
+    const uintptr_t a = s.scan(PAT_HANDSHAKE_LOCAL_SITE_A);
+    const uintptr_t b = s.scan(PAT_HANDSHAKE_LOCAL_SITE_B);
+    const uintptr_t c = s.scan(PAT_HANDSHAKE_LOCAL_SITE_C);
     g_local_sites[0] = a + 5; g_local_sites[1] = b + 5; g_local_sites[2] = c + 5;
-    g_abort = reinterpret_cast<Abort_t>(s.scan(
-        "\x48\x89\x5C\x24\x08\x57\x48\x83\xEC\x20\x8B\xF9\xE8\x00\x00\x00\x00\x48\x8D\x4C\x24\x38",
-        "xxxxxxxxxxxxx????xxxxx"));
-    const uintptr_t conv = s.scan(
-        "\x89\x54\x24\x00\x89\x4C\x24\x00\x53\x55\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x83\xEC\x00\x8B\xFA",
-        "xxx?xxx?xxxxxxxxxxxxxxx?xx");
+    g_abort = reinterpret_cast<Abort_t>(s.scan(PAT_ONLINE_ABORT));
+    const uintptr_t conv = s.scan(PAT_TO_REC_FLAG);
     auto* d = new PLH::x64Detour(conv, reinterpret_cast<uint64_t>(&hook_ToRecFlag), reinterpret_cast<uint64_t*>(&orig_ToRecFlag));
     if (!d->hook()) orig_ToRecFlag = nullptr;
   } catch (...) {
@@ -172,9 +166,9 @@ namespace {
   // opponent's is read when the round starts. Nothing is ever aborted. No pattern just means no sharing.
   void shareUpdate(void* game_state, uintptr_t e, int frame) {
     if (g.share_done || !orig_ToRecFlag || !combo_trials::onlineFight() || !recolor_share::sharing()) return;
-    const uintptr_t state = *reinterpret_cast<uintptr_t*>(reinterpret_cast<uintptr_t>(game_state) + 0xC50);
-    if (!state || *reinterpret_cast<int*>(state + 0x118) != 1) return;  // round 1 only
-    const bool can_act = (*reinterpret_cast<uint32_t*>(e + 0x330) & 1) != 0;
+    const uintptr_t state = *reinterpret_cast<uintptr_t*>(reinterpret_cast<uintptr_t>(game_state) + gamepos::game_state::state);
+    if (!state || *reinterpret_cast<int*>(state + gamepos::state::phase) != 1) return;  // round 1 only
+    const bool can_act = (*reinterpret_cast<uint32_t*>(e + gamepos::engine::can_act) & 1) != 0;
     if (g.share_from < 0) {
       if (can_act) { g.share_done = true; COMBO_LOG("share: the round started before our pattern went out (intro skipped?)"); return; }
       int start = kStartFrame;
@@ -221,9 +215,9 @@ void update(void* game_state) {
     if (g_abort) g_abort(kInvalidMatch);
     return;
   }
-  const uintptr_t state = *reinterpret_cast<uintptr_t*>(reinterpret_cast<uintptr_t>(game_state) + 0xC50);
-  if (!state || *reinterpret_cast<int*>(state + 0x118) != 1) return;  // round 1 only
-  const bool can_act = (*reinterpret_cast<uint32_t*>(e + 0x330) & 1) != 0;
+  const uintptr_t state = *reinterpret_cast<uintptr_t*>(reinterpret_cast<uintptr_t>(game_state) + gamepos::game_state::state);
+  if (!state || *reinterpret_cast<int*>(state + gamepos::state::phase) != 1) return;  // round 1 only
+  const bool can_act = (*reinterpret_cast<uint32_t*>(e + gamepos::engine::can_act) & 1) != 0;
   if (g.send_from < 0) {
     if (can_act) {  // the intro ended before the pattern went out: never play unchecked
       g.decided = true;
@@ -259,7 +253,7 @@ void onBattleInput(const void* analyzer, uint32_t recflag) {
   const bool share = !g.share_done && g.share_from >= 0;
   if (!g.engine || (!version && !share)) return;
   const int opp = 1 - combo_trials::localSide();
-  if (reinterpret_cast<uintptr_t>(analyzer) != g.engine + 0x3868 + static_cast<uintptr_t>(opp) * 3 * 0x7E) return;
+  if (reinterpret_cast<uintptr_t>(analyzer) != g.engine + gamepos::engine::inputs + static_cast<uintptr_t>(opp) * 3 * gamepos::engine::input_size) return;
   const int frame = frameOf(g.engine);
   if (frame < 0) return;
   g_opp[frame & 4095] = static_cast<uint8_t>(sym(recflag));

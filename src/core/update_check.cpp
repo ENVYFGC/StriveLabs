@@ -4,6 +4,7 @@
 #include <shellapi.h>
 #include <objbase.h>
 #include <atomic>
+#include <fstream>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -76,17 +77,51 @@ namespace update_check {
   }
   std::string newer() { std::lock_guard<std::mutex> lk(g_m); return g_newer; }
   const char* releasesUrl() { return "https://github.com/ENVYFGC/StriveLabs/releases/latest"; }
-  bool gamePatchedSince() {
-    constexpr uint32_t kNewestTested = 0x6B0EAF06;  // the Steam build linked 2026-12-01 (Ver. 2.04)
-    static const bool patched = [] {
+  uint32_t gameStamp() {
+    static const uint32_t stamp = []() -> uint32_t {
       const auto* base = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
-      if (!base) return false;
+      if (!base) return 0;
       const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-      if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+      if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
       const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-      if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
-      return nt->FileHeader.TimeDateStamp > kNewestTested + 7u * 24 * 3600;
+      if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+      return nt->FileHeader.TimeDateStamp;
     }();
-    return patched;
+    return stamp;
+  }
+  bool gamePatchedSince() {
+    constexpr uint32_t kNewestTested = 0x6B227BFD;  // Steam build 27491703 (Ver. 2.05)
+    if (!GetModuleHandleA("GGST-Win64-Shipping.exe")) return false;
+    return gameStamp() > kNewestTested + 7u * 24 * 3600;
+  }
+  namespace {
+    std::filesystem::path g_anyway_file;
+    std::atomic<bool> g_waiting{false}, g_anyway{false};
+  }
+  bool decideWaiting(const std::filesystem::path& dir) {
+    g_anyway_file = dir / "StriveLabs_run_anyway.txt";
+    if (!gamePatchedSince()) return false;
+    uint32_t allowed = 0;
+    {
+      std::ifstream in(g_anyway_file);
+      std::string text;
+      if (in && (in >> text)) { try { allowed = static_cast<uint32_t>(std::stoul(text, nullptr, 16)); } catch (...) {} }
+    }
+    g_waiting = allowed != gameStamp();
+    return g_waiting;
+  }
+  bool waiting() { return g_waiting; }
+  bool runAnywayChosen() { return g_anyway; }
+  bool runAnyway() {
+    if (g_anyway_file.empty()) return false;
+    if (g_anyway) return true;
+    char text[16];
+    snprintf(text, sizeof(text), "%08X", gameStamp());
+    std::ofstream out(g_anyway_file, std::ios::trunc);
+    out << text << "\n";
+    out.flush();
+    if (!out) return false;
+    g_anyway = true;
+    return true;
   }
 }

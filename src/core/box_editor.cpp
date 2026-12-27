@@ -2,6 +2,19 @@
 // draws. The fighters' boxes and scripts are the game's own loaded data (COL_<CHR> and BBS_<CHR>: the entity's box
 // pointer and script pointers point into them); edits are written straight into them.
 #include "box_editor.h"
+#include "editor_view.h"
+#include "move_transfer.h"
+#include "move_pose.h"
+#include "pose_smear.h"
+#include "pose_follow.h"
+#include "leg_bake.h"
+#include "weapon_pose.h"
+#include "machine_pose.h"
+#include "pose_guide.h"
+#include "mod_projects.h"
+#include "sol_rules.h"
+#include "frame_pause.h"
+#include "timeline.h"
 
 #include <polyhook2/Detour/x64Detour.hpp>
 #include "arcsys.h"
@@ -16,7 +29,13 @@
 #include "sigscan.h"
 
 #include <Unreal/UObject.hpp>
+#include <Unreal/UnrealInitializer.hpp>
+#include <sstream>
+#include <Unreal/UAssetRegistry.hpp>
+#include <Unreal/UAssetRegistryHelpers.hpp>
+#include <Unreal/CoreUObject/UObject/Class.hpp>
 #include <Unreal/UObjectGlobals.hpp>
+#include <Unreal/FMemory.hpp>
 
 #include <Windows.h>
 #include <psapi.h>
@@ -34,15 +53,19 @@
 #include <sstream>
 #include <tuple>
 #include <unordered_map>
+#include "offsets.h"
 
 namespace bbscript { extern short* instruction_sizes; }
 std::string battleVersionName(int index);
 
+namespace box_editor { namespace {
+  static void readLegSource(unsigned id,const std::string& fighter,pose_guide::Sample& sample);
+} }
+#include "pose_capture.inc"
 namespace box_editor {
 namespace {
   std::filesystem::path g_dir;  // ue4ss/StriveLabs_scripts
-  std::mutex g_m;               // guards g_view
-  View g_view;
+  editor_view::Store<View> g_view;
   std::atomic<bool> g_open{false};
   std::atomic<unsigned long long> g_ticked{0};  // when a training fight last ran it (it only counts as open then)
   std::atomic<int> g_export_state{-1}, g_export_boxes{-1};  // a side to export, from the UI
@@ -50,6 +73,7 @@ namespace {
   std::mutex g_export_m;
   std::string g_export_name[2];
   const char* const kWholeFighter = "<whole fighter file>";
+  const char* const kWholeCommon = "<whole CMNEF file>";
   const char* const kWholeObjects = "<whole object file>";
 
   // ---- the instruction database (BBScriptDX's GGSTRonRemake.ron and idNameWithDescription.json) ----
@@ -176,6 +200,7 @@ namespace {
     std::vector<std::string> names; std::vector<const uint8_t*> starts;
     std::vector<std::string> routines; std::vector<const uint8_t*> rstarts;  // beginSubroutine blocks, by walking the code
     const uint8_t* code = nullptr;
+    std::shared_ptr<const ExDirectory> ex_scripts;
   };
   States g_states[2];
   template <class F> void walkCode(const uint8_t* p, F&& f) {
@@ -203,7 +228,7 @@ namespace {
       p += size;
     }
   }
-  void readStatesAt(const uint8_t* buf, States& st) {
+  void readStatesAt(const uint8_t* buf, States& st, bool fighter = false) {
     st = States{};
     if (!readable(buf, 4)) return;
     const uint32_t count = *reinterpret_cast<const uint32_t*>(buf);
@@ -215,10 +240,13 @@ namespace {
       st.names.push_back(cstr(buf + 4 + k * 36, 32));
       st.starts.push_back(code + *reinterpret_cast<const uint32_t*>(buf + 4 + k * 36 + 32));
     }
+    pose::ex::Index ex;
     walkCode(code, [&](const uint8_t* p, int op, int size) {
+      if (fighter) ex.observe(p,op,size);
       if ((op == 8 || op == 15 || op == 77 || op == 78) && size >= 36) { st.routines.push_back(cstr(p + 4, 32) + (op == 77 ? " (pre)" : op == 78 ? " (post)" : "")); st.rstarts.push_back(p); }
       return true;
     });
+    if (fighter) st.ex_scripts=std::make_shared<const ExDirectory>(std::move(ex.files));
   }
   const uint8_t* fileOf(const asw_entity* e) {
     return e && e->bbs_file && readable(e->bbs_file, 8) ? *reinterpret_cast<const uint8_t* const*>(e->bbs_file) : nullptr;
@@ -226,7 +254,14 @@ namespace {
   void readStates(asw_entity* e, States& st) {
     st = States{};
     if (!e->bbs_file || !readable(e->bbs_file, 8)) return;
-    readStatesAt(*reinterpret_cast<const uint8_t* const*>(e->bbs_file), st);
+    readStatesAt(*reinterpret_cast<const uint8_t* const*>(e->bbs_file), st, true);
+    if(st.names.size()==225 && std::find(st.names.begin(),st.names.end(),"Gviper")!=st.names.end() &&
+       readable(st.buf,11240-52) && i32(st.buf+8192-52)==4 && i32(st.buf+11228-52)==4){
+      auto value=[&](size_t p){return std::to_string(i32(st.buf+p-52+4))+"/"+std::to_string(i32(st.buf+p-52+8));};
+      static std::string previous;
+      auto message="Sol boss 225 states incl Gviper, RoundInit "+value(8192)+", CPUEstimate "+value(11228);
+      if(message!=previous){previous=message;COMBO_LOG(message);}
+    }
   }
   struct Sel { std::string name; const uint8_t* start = nullptr; Cache c; std::vector<uint8_t> code; const uint8_t* code_at = nullptr; unsigned long long gen = 0; ULONGLONG read = 0; };
   Sel g_sel_cache[2];
@@ -303,6 +338,7 @@ namespace {
       if (op == 1 || op == 16) break;  // endState, endSubroutine
       at += size;
     }
+    if(c.note.empty())alignEventFrames(c.script);
   }
   void writeFile(const std::filesystem::path& f, const std::string& text, std::string& status) {
     std::error_code ec;
@@ -416,7 +452,7 @@ namespace {
   // records, 0x50 editor blocks, 0x134 records; the box counts by kind; those records; then the boxes in kind order.
   // 19 kinds since 5.00, 18 before; checked against every entry of SOL's file and its 4.09 file) ----
   struct ColSprite { hitbox* boxes = nullptr; int counts[19] = {}; const uint8_t* rec = nullptr; uint32_t rec_size = 0, counts_at = 0; };
-  struct Col { const uint8_t* base = nullptr; size_t size = 0; std::map<std::string, ColSprite> sprites; };
+  struct Col { const uint8_t* base = nullptr; size_t size = 0; std::map<std::string, ColSprite> sprites; BodySamples bodySamples; };
   std::vector<Col> g_cols;  // (dropped with a new fight: the files are loaded again)
   uint32_t u32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
   uint16_t u16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
@@ -436,6 +472,7 @@ namespace {
     c.base = base;
     c.size = total;
     int bad = 0;
+    bool unique = true;
     for (uint32_t i = 0; i < count; i++) {
       const uint8_t* ent = base + 0x20 + static_cast<size_t>(i) * (name_len + 16);  // (a row: the name, then 16 bytes)
       const uint32_t off = u32(ent + name_len + 4), size = u32(ent + name_len + 8);
@@ -457,7 +494,18 @@ namespace {
       s.rec = j;
       s.rec_size = size;
       s.counts_at = static_cast<uint32_t>(layers - j);
-      c.sprites[cstr(ent, static_cast<int>(name_len))] = s;
+      auto name = cstr(ent, static_cast<int>(name_len));
+      if (!c.sprites.insert_or_assign(name, s).second) unique = false;
+    }
+    // Read only records that passed every size and count check above.
+    // Save the small set of exceptions once, without retaining new pointers
+    // into a match or changing any collision label.
+    if (unique) {
+      c.bodySamples.loaded = true;
+      for (const auto& [label, sprite] : c.sprites) {
+        auto key = BodySamples::target(label, sprite.rec, sprite.rec_size);
+        if (!key.empty() && c.sprites.count(key)) c.bodySamples.aliases.emplace(label, key);
+      }
     }
     if (c.sprites.empty()) { g_col_why = "none of its " + std::to_string(count) + " entries could be read"; return false; }
     if (bad) COMBO_LOG("script & boxes: " + std::to_string(bad) + " of " + std::to_string(count) + " box file entries couldn't be read (left out)");
@@ -774,14 +822,26 @@ namespace {
       if (n != g_sedits.end() && n->second.now.size() == ed.sig.size()) ed.sig_alt = n->second.now;
     }
   }
-  struct SReq { enum T { Frames, Level, Reset, Arg, Version, Replace, ResetLine, Name, Insert, Copy, Remove, Tag, Paste, File } t = Frames; int side = -1; std::string state; int offset = 0, value = 0, field = 0; std::string folder, text; };
+  struct SReq { enum T { Frames, Level, Reset, Arg, Version, Replace, ResetLine, Name, Insert, Copy, Remove, Tag, Paste, File, Transfer, PoseEdit, AuthorState, ExRotation } t = Frames; int side = -1; std::string state; int offset = 0, value = 0, field = 0; std::string folder, text; transfer::Plan plan; pose::Plan posePlan; pose::ex::Request exRotation; };
   std::mutex g_sreq_m;
   std::vector<SReq> g_sreqs;
   void sask(SReq r) { std::lock_guard<std::mutex> lk(g_sreq_m); g_sreqs.push_back(std::move(r)); }
   std::string sideChr(asw_entity* e) {
-    if (!e) return {};
-    const char* sn = e->get_sprite_name();
-    return chrOf(std::string(sn, strnlen(sn, 32)));
+    if(!e)return {};
+    const char* sn=e->get_sprite_name();
+    const std::string sprite(sn,strnlen(sn,32));
+    if(sprite!="null")return chrOf(sprite);
+    // A hidden sprite (e.g. Faust's Scarecrow) has no character prefix.
+    // Only the two current Training fighters have a verified slot. Never
+    // assign a projectile or an old entity to the previous sprite's owner.
+    if(!combo_trials::trainingMode())return {};
+    const auto* engine=asw_engine::get();
+    if(!engine)return {};
+    for(int i=0;i<2;++i)if(engine->players[i].entity==e){
+      const int id=i==combo_trials::localSide()?combo_trials::playerChara():combo_trials::opponentChara();
+      return combo_trials::charaCode(id);
+    }
+    return {};
   }
   static_assert(sizeof(hitbox) == 20, "a box record is 20 bytes");
   constexpr int kOldBoxesVersion = 35;
@@ -1112,10 +1172,15 @@ namespace {
     if (g_shapes_dirty || g_cols.size() != g_shape_cols || (moves && synced_gen != g_code_gen)) { synced_gen = g_code_gen; shapesSync(engine, ents); }
     else if (!g_shape_copies.empty()) shapesRepoint(engine);
   }
+  const uint8_t* liveStartIn(const uint8_t* file, const std::string& name);
+  bool newUnit(const std::string& chr, const std::string& state);
+  bool newRoutine(const std::string& chr, const std::string& state);
+  const uint8_t* newCode(const std::string& chr, const std::string& state);
+  bool newHeld(const std::string& chr, const std::string& state);
   const uint8_t* stateStart(const States& st, const std::string& name) {
     for (size_t k = 0; k < st.names.size(); k++) if (st.names[k] == name) return st.starts[k];
     for (size_t k = 0; k < st.routines.size(); k++) if (st.routines[k] == name) return st.rstarts[k];
-    return nullptr;
+    return liveStartIn(st.buf, name);
   }
   bool isObj(const std::string& n) { return n.rfind(kObjectPrefix, 0) == 0; }
   bool isShared(const std::string& n) { return n.rfind(kSharedPrefix, 0) == 0; }
@@ -1157,13 +1222,7 @@ namespace {
   std::map<std::string, std::vector<uint8_t>> g_ef_table;
   constexpr char kNexusSuffix[] = "_STYLISH";
   std::string efName(const std::string& chr, const std::string& ver) { return "BBS_" + chr + "EF" + (ver.empty() ? std::string() : "_" + ver); }
-  bool verOf(const std::string& name, const std::string& base, std::string& ver) {
-    if (name == base || name == base + kNexusSuffix) { ver.clear(); return true; }
-    if (name.size() != base.size() + 4 || name.compare(0, base.size(), base) != 0 || name[base.size()] != '_') return false;
-    for (size_t k = base.size() + 1; k < name.size(); k++) if (name[k] < '0' || name[k] > '9') return false;
-    ver = name.substr(base.size() + 1);
-    return true;
-  }
+  #include "preview_script.inc"
   ptrdiff_t efVersion(const std::string& chr, asw_entity* const ents[2], const std::vector<RC::Unreal::UObject*>& objs, EfFiles& ef) {
     const std::string own = "BBS_" + chr;
     std::string v;
@@ -1195,22 +1254,6 @@ namespace {
       ef.ver_known = true;
     }
     return nexus_off;
-  }
-  bool onNexus(asw_entity* e) {
-    const uint8_t* file = fileOf(e);
-    const std::string chr = sideChr(e);
-    if (!file || chr.empty()) return false;
-    const std::string name = "BBS_" + chr + kNexusSuffix;
-    std::vector<RC::Unreal::UObject*> objs;
-    RC::Unreal::UObjectGlobals::FindAllOf(STR("REDBBSData"), objs);
-    for (RC::Unreal::UObject* o : objs) {
-      if (!o || narrowName(o->GetName()) != name) continue;
-      const uint8_t* b = reinterpret_cast<const uint8_t*>(o);
-      if (!readable(b + 0x28, 0xA0 - 0x28)) continue;
-      for (size_t off = 0x28; off + 8 <= 0xA0; off += 8)
-        if (*reinterpret_cast<const uint8_t* const*>(b + off) == file) return true;
-    }
-    return false;
   }
   std::string scriptObjectNames(const std::vector<RC::Unreal::UObject*>& objs) {
     std::string list;
@@ -1262,12 +1305,13 @@ namespace {
     g_ef_added = true;
     return true;
   }
-  void findEf(const std::string& chr, asw_entity* const ents[2]) {
+  void findEf(const std::string& chr, asw_entity* const ents[2], ScriptObjects& objs) {
     EfFiles& ef = g_ef[chr];
     ef.tries++;
     ef.last = GetTickCount64();
-    std::vector<RC::Unreal::UObject*> objs;
-    RC::Unreal::UObjectGlobals::FindAllOf(STR("REDBBSData"), objs);
+    if (objs.empty()) RC::Unreal::UObjectGlobals::FindAllOf(STR("REDBBSData"), objs);
+    for (int i = 0; i < 2; ++i)
+      if (ents[i] && sideChr(ents[i]) == chr) previewNexus(i, ents[i], &objs);
     const ptrdiff_t holder = efVersion(chr, ents, objs, ef);
     const std::string efn = efName(chr, ef.ver);
     const std::string efn_nexus = ef.ver.empty() ? efn + kNexusSuffix : std::string();
@@ -1316,11 +1360,12 @@ namespace {
                 ", the fighter's file " + h + ") [" + scriptObjectNames(objs) + "]");
     }
   }
-  void wantEf(const std::string& chr, asw_entity* const ents[2]) {
+  void wantEf(const std::string& chr, asw_entity* const ents[2], ScriptObjects* batch = nullptr) {
     if (chr.empty() || chr == "CMN" || !inFightChr(chr, ents)) return;
     EfFiles& ef = g_ef[chr];
     if (!ef.files.empty() || (ef.tries && GetTickCount64() - ef.last < (ef.tries < 10 ? 1500u : 10000u))) return;
-    findEf(chr, ents);
+    ScriptObjects local;
+    findEf(chr, ents, batch ? *batch : local);
   }
   const uint8_t* efStart(const std::string& chr, const std::string& name) {
     auto it = g_ef.find(chr);
@@ -1508,6 +1553,12 @@ namespace {
   bool copyHeld(const std::string& chr, const std::string& name, Swap& sw);
   std::string g_swap_no;
   std::map<const uint8_t*, std::vector<std::pair<uint8_t*, size_t>>> g_swap_mem;  // our blocks, by the script they're near (kept: a fighter may still run one)
+  bool oursAt(const uint8_t* file, const uint8_t* p) {
+    const auto mem = g_swap_mem.find(file);
+    if (mem == g_swap_mem.end()) return false;
+    for (const auto& [b, n] : mem->second) if (p >= b && p < b + n + 64) return true;
+    return false;
+  }
   struct NearArena { uint8_t* p; size_t size, used, committed; bool kept = false; };
   struct NearFound { uint8_t* p = nullptr; size_t size = 0; uintptr_t at = 0; bool failed = false; double ms = 0; };
   struct NearSearch { const uint8_t* code = nullptr; uintptr_t at = 0; size_t want = 0; bool going = false, failed = false, no_commit = false, said = false, none = false; double spent = 0, waited = 0; int steps = 0; std::future<NearFound> job; };
@@ -2433,7 +2484,7 @@ namespace {
     const std::vector<uint32_t> ours = oursOn(c.arr);
     for (int j = 0; j < c.n; j++) {
       const uint32_t v = u32(c.arr + static_cast<size_t>(j) * 24 + 0x10);
-      if (std::find(ours.begin(), ours.end(), v) != ours.end()) continue;
+      if (std::find(ours.begin(), ours.end(), v) != ours.end() || oursAt(c.file, c.code + v)) continue;
       const bool at = v + 4 <= len->second && ops::unitBegin(i32(c.code + v));
       const bool after = v >= 36 && v - 36 + 4 <= len->second && ops::unitBegin(i32(c.code + v - 36));
       if (at || after) continue;
@@ -2610,10 +2661,12 @@ namespace {
   }
   const uint8_t* moveStartOfKey(int side, const std::string& chr, const std::string& key) {
     const URef u = unitOf(chr, key);
+    if (newUnit(u.chr, u.state)) return isObj(u.state) ? efStart(u.chr, objName(u.state)) : side >= 0 && side < 2 ? stateStart(g_states[side], u.state) : nullptr;
     return moveStart(side, u.chr, u.state);
   }
   const uint8_t* moveStart(int side, const std::string& chr, const std::string& name) {
     if (isShared(name)) return sharedStart(sharedName(name));
+    if (const uint8_t* fresh = newCode(chr, name)) return fresh;
     if (const auto r = g_rswaps.find({chr, name}); r != g_rswaps.end())
       if (const uint8_t* p = loadedRoutineStart(r->second)) return p;
     if (const uint8_t* w = waitingCopy(chr, name)) return w;
@@ -2635,6 +2688,7 @@ namespace {
   bool routineKind(int kind) { return kind == kRoutine || kind == kObjRoutine || kind == kShared; }
   int unitKind(int side, const std::string& chr, const std::string& state) {
     if (isShared(state)) return kShared;
+    if (newUnit(chr, state)) return isObj(state) ? (newRoutine(chr, state) ? kObjRoutine : kObjState) : (newRoutine(chr, state) ? kRoutine : kMove);
     if (isObj(state)) {
       const auto it = g_ef.find(chr);
       if (it != g_ef.end()) {
@@ -2681,6 +2735,8 @@ namespace {
         for (const std::string& r : g_states[side].routines) { int o = 0; if (ops::baseName(r, o) == name) return true; }
       if (obj) if (auto it = g_ef.find(chr); it != g_ef.end()) for (const States& f : it->second.files) for (const std::string& r : f.routines) { int o = 0; if (ops::baseName(r, o) == name) return true; }
     }
+    if (!go && op != 2 && newUnit(chr, name) && newRoutine(chr, name) == call) return true;
+    if (!go && op != 2 && newUnit(chr, std::string(kObjectPrefix) + name) && newRoutine(chr, std::string(kObjectPrefix) + name) == call) return true;
     if (!go && !call && op != 2) {
       if (chr != "CMN" && side >= 0 && side < 2 && std::find(g_states[side].names.begin(), g_states[side].names.end(), name) != g_states[side].names.end()) return true;
       if (auto it = g_ef.find(chr); it != g_ef.end())
@@ -2809,8 +2865,15 @@ namespace {
     }
     if (last) paste_id = g_last_paste.id;
   }
+  void commitNew(const SReq& r, const std::string& chr, std::vector<uint8_t> out, const std::string& done, bool by_hand = true);
   void commitUnit(const SReq& r, const std::string& chr, UnitCode& u, std::vector<uint8_t> out, std::string done, const std::vector<ops::Splice>& sp, asw_entity* const ents[2]) {
     done += shapeNote(u.code, out);
+    if (newUnit(chr, r.state)) {
+      commitNew(r, chr, std::move(out), done);
+      if ((r.t == SReq::Insert || r.t == SReq::Copy || r.t == SReq::Paste) && sp.size() == 1 && sp[0].cut == 0 && !sp[0].add.empty() && g_smsg == done)
+        g_last_paste = LastPaste{chr, r.state, sp[0].at, sp[0].at + sp[0].add.size(), ++g_paste_ids};
+      return;
+    }
     bool ok = true;
     std::string wait;
     bool on_risc = false;
@@ -2857,6 +2920,22 @@ namespace {
       pr.line = true;
       pr.on_copy = u.on_copy;
       ok = putSwap(r.side, chr, r.state, std::move(sw), ents, "a line edit", pr);
+      if(ok && r.t==SReq::PoseEdit && r.value==0 && !isObj(r.state) && r.posePlan.state==r.state){
+        const auto& plan=r.posePlan;
+        std::vector<pose::Pose> rows;
+        if(pose::preview(plan,rows).empty()){
+          int frame=1,reported=0;
+          for(int i=0;i<plan.draft.stop;++i){
+            int start=frame;frame+=plan.duration[i];
+            if(i<plan.draft.first || rows[i-plan.draft.first]==plan.original[i])continue;
+            if(++reported>24)continue;
+            COMBO_LOG("pose applied: "+chr+" "+r.state+" F"+std::to_string(start)+"-"+std::to_string(frame-1)+
+              " "+ops::cstr(plan.before.data()+plan.sprites[i]+4,32)+" Y/Z/X "+
+              pose::describeAngles(plan.original[i])+" -> "+pose::describeAngles(rows[i-plan.draft.first]));
+          }
+          if(reported>24)COMBO_LOG("pose applied: "+std::to_string(reported-24)+" further sprites");
+        }
+      }
       if (!ok) {
         refuse(r, chr, "Couldn't apply the change: " + (g_swap_no.empty() ? std::string("see combo_log.txt.") : g_swap_no));
         if (had && !g_swaps.count({chr, r.state})) {
@@ -2913,6 +2992,1821 @@ namespace {
     g_sel_cache[r.side] = Sel{};
   }
   std::vector<uint8_t> todayBytes(int side, const std::string& chr, const std::string& state, int kind);
+  // Check the whole fighter script as well as active swaps. An effect object
+  // shared by two moves must not change when editing just one of them.
+  bool sharedVisual(int side,const std::string& chr,const std::string& owner,const std::string& target) {
+    const auto c=ctx();
+    const auto creates=[&](const uint8_t* ptr,int op,int size) {
+      return size>=36 && std::strncmp(reinterpret_cast<const char*>(ptr+4),target.c_str(),32)==0 &&
+             ops::nameOf(c,op).rfind("createObject",0)==0;
+    };
+    auto usedElsewhere=[&](const States& states,bool fighter) {
+      bool other=true,found=false;
+      walkCode(states.code,[&](const uint8_t* ptr,int op,int size) {
+        if(op==0 || op==8 || op==15 || op==77 || op==78)
+          other=!fighter || op!=0 || size<36 || cstr(ptr+4,32)!=owner;
+        if(other && creates(ptr,op,size)) found=true;
+        return !found;
+      });
+      return found;
+    };
+    if(usedElsewhere(g_states[side],true)) return true;
+    auto ef=g_ef.find(chr);
+    if(ef==g_ef.end() || ef->second.files.empty() || usedElsewhere(ef->second.files.front(),false)) return true;
+    for(const auto& [key,sw]:g_swaps) if(key.first==chr && key.second!=owner)
+      for(auto at:ops::lineStarts(c,sw.code)) {
+        const auto ptr=sw.code.data()+at;int op=ops::rd(ptr);
+        if(creates(ptr,op,ops::sizeOf(c,op))) return true;
+      }
+    return false;
+  }
+
+  // One reversible edit in the Training animation only. Never retain the
+  // address of the clip or its data between frames. Re-resolve for undo.
+  // File lookup ignores case. Runtime object paths can use a different
+  // spelling. Accept the package's own name only for the exact same asset.
+  std::string animationCase(const bake::Package& package,const std::string& expected) {
+    auto lower=[](char c){return c>='A' && c<='Z'?char(c+32):c;};
+    for(const auto& name:package.names)
+      if(name.s.size()==expected.size() && std::equal(name.s.begin(),name.s.end(),expected.begin(),
+          [&](char a,char b){return lower(a)==lower(b);}))return name.s;
+    return expected;
+  }
+  struct TrainingLeg {
+    unsigned capture=0;
+    int side=-1;
+    pose::Plan previewPlan;
+    std::map<std::string,std::vector<weapon_pose::BorrowedKey>> borrowed;
+    std::string borrowedSprite;
+    std::wstring path;
+    bake::Bytes before,after;
+    std::vector<size_t> keys;
+    bake::Bytes trackMap;
+    int frame=-1,project=0;
+    uint8_t* find(const bake::Bytes& reference,bool log=true) const {
+      using namespace RC::Unreal;
+      auto* clip=UObjectGlobals::StaticFindObject<UObject*>(nullptr,nullptr,path.c_str());
+      if(!clip || !clip->GetClassPrivate() || narrowName(clip->GetClassPrivate()->GetName())!="AnimSequence") {
+        if(log)COMBO_LOG("training leg: animation not loaded "+narrowName(path));
+        return nullptr;
+      }
+      const int bytes=clip->GetClassPrivate()->GetPropertiesSize();
+      auto* base=reinterpret_cast<const uint8_t*>(clip);
+      if(bytes<64 || bytes>16384 || !readable(base,bytes)) return nullptr;
+      // The cooked compression tables and key stream are a single byte
+      // array. Confirm its length and entire contents, including timing.
+      uint8_t* match=nullptr;
+      // UE4.25 FCompressedAnimSequence starts with the track map and
+      // curve names. TMaybeMappedArray has two extra allocator fields.
+      // Accept heap data only. Do not edit a memory mapped asset.
+      struct MapArray {const uint8_t* data; int num,capacity;};
+      struct Buffer { uint8_t* data; void* handle; void* region; int num,capacity; };
+      static_assert(sizeof(MapArray)==16 && sizeof(Buffer)==32);
+      for(int at=40;at<=bytes-64;at+=8) {
+        MapArray map{};Buffer buf{};
+        std::memcpy(&map,base+at,sizeof(map));
+        std::memcpy(&buf,base+at+32,sizeof(buf));
+        if(buf.num<=0 || buf.num>buf.capacity || buf.capacity>128*1024*1024 ||
+           size_t(buf.num)!=reference.size() || buf.handle || buf.region ||
+           map.num<=0 || map.num>map.capacity || size_t(map.num)*4!=trackMap.size() ||
+           !readable(map.data,trackMap.size()) || std::memcmp(map.data,trackMap.data(),trackMap.size())) continue;
+        uint8_t* data=buf.data;
+        MEMORY_BASIC_INFORMATION region{};
+        if(!data || !VirtualQuery(data,&region,sizeof(region)) || region.Type!=MEM_PRIVATE ||
+           region.Protect!=PAGE_READWRITE || region.State!=MEM_COMMIT ||
+           uintptr_t(data)-uintptr_t(region.BaseAddress)+reference.size()>region.RegionSize ||
+           !writable(data,reference.size()) || std::memcmp(data,reference.data(),reference.size()))continue;
+        if(match && match!=data)return nullptr;
+        match=data;
+      }
+      if(log) COMBO_LOG("training leg: "+narrowName(clip->GetName())+" stream="+
+        std::to_string(reference.size())+" matched="+std::to_string(bool(match)));
+      return match;
+    }
+    void write(uint8_t* data,const bake::Bytes& source) const {
+      for(auto at:keys) std::memcpy(data+at,source.data()+at,12);
+    }
+  };
+  TrainingLeg legTrial;
+  using MachinePreview=machine_pose::Preview<TrainingLeg>;
+  MachinePreview machineTrial;
+  bool readAnimationFiles(const std::string& name,bake::Bytes& a,bake::Bytes& b){
+    auto w=L"../../../"+std::wstring(name.begin(),name.end());
+    return pak_mount::readFile(w+L".uasset",a) && pak_mount::readFile(w+L".uexp",b);
+  }
+  struct PausedMachine {
+    MachinePreview preview;
+    std::array<machine_pose::Source,2> assets;
+    bool put(const std::string& sprite,const pose_guide::Sample& base,const pose::Pose& target){
+      if(!preview.release())return false;
+      preview={};
+      std::string clip;int time=0;
+      if(!pak_mount::found() || !weapon_pose::parseSprite(pose::bodySprite(sprite),"bed",clip,time))return false;
+      std::array<std::vector<leg_bake::Edit>,2> parts;
+      static_assert(pose::count<=std::size(weapon_pose::machineBones));
+      for(int i=0;i<pose::count;++i)if(target[i]!=base.applied[i]){
+        const auto& bone=weapon_pose::machineBones[i];
+        if(bone.slot<0 || !base.joints[i].ok || base.applied[i]!=pose::Angles{})return false;
+        parts[bone.slot].push_back({bone.name,time,target[i]});
+      }
+      for(int part=0;part<2;++part)if(!parts[part].empty()){
+        auto& src=assets[part];
+        if((src.slot!=part || src.stem!=clip) && !src.load(clip,part,readAnimationFiles,animationCase).empty())return false;
+        if(!preview.add(src,parts[part],true).empty())return false;
+      }
+      return preview.show(time/5) && preview.active>=0;
+    }
+    static bool matches(const pose_guide::Sample& base,const pose_guide::Sample& now,const pose::Pose& target){
+      namespace pg=pose_guide;
+      const auto goal=pg::rotate(base,target);
+      if(pg::unchangedControls(base,now,target))return false;
+      for(int j=0;j<pose::count;++j)if(base.applied[j]!=target[j]){
+        const auto& actual=now.joints[j];
+        pg::V q;float w;
+        if(!goal[j].ok || !actual.ok || goal[j].reflected!=actual.reflected ||
+           !pg::gripTurn(actual,goal[j],q,w) || !q.finite() || q.length()>.0175f)return false;
+      }
+      return true;
+    }
+  };
+  std::atomic<bool> legActive{false},legUndo{false};
+  std::atomic<unsigned> legSave{0};
+  // UI publishes a single desired pose. The Training thread owns every
+  // animation buffer and applies only changes since the last painted pose.
+  struct StillRequest {
+    unsigned capture=0;
+    int frame=-1;
+    pose::Pose playing{},wanted{};
+    ULONGLONG time=0;
+  };
+  std::mutex stillMutex;
+  StillRequest desiredStill;
+  // Hold only a verified frame from this exact paused actor. Applying or
+  // undoing changes replaces the script table entry while the running
+  // instruction still points at the previous code until the next playback.
+  struct FrozenCell {
+    const void *actor=nullptr,*first=nullptr,*next=nullptr;
+    std::string owner,state,sprite;
+    int frame=-1,start=-1,dur=0,elapsed=-1;
+  };
+  FrozenCell frozenCell[2];
+  std::atomic<int> stillState{0}; // 0 inactive, 1 matching clip, -1 guide only, -2 unchanged body
+  struct StillPose {
+    unsigned capture=0;
+    int frame=-1,project=-1,key=-1,pairedKey=-1;
+    bool paired=false;
+    std::string sprite;
+    bake::Bytes source;
+    std::vector<std::string> bones;
+    TrainingLeg clip;
+    std::unique_ptr<PausedMachine> machine;
+    pose::Pose last{},playing{};
+    ULONGLONG checkAt=0;
+    bool read(const std::string& fighter,const std::string& capturedSprite,std::vector<int>* parents=nullptr) {
+      auto spriteName=pose::bodySprite(capturedSprite);
+      if(fighter.size()!=3 || fighter.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")!=std::string::npos)return false;
+      auto sep=spriteName.rfind('_');
+      auto lower=fighter;
+      for(auto& c:lower)if(c>='A' && c<='Z')c+='a'-'A';
+      if(spriteName.rfind(lower,0)!=0 || sep==std::string::npos || sep<4 || sep>24 ||
+         spriteName.size()<=sep+1 || spriteName.size()>sep+4 ||
+         spriteName.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")!=std::string::npos ||
+         spriteName.find_first_not_of("0123456789",sep+1)!=std::string::npos)return false;
+      key=0;
+      for(size_t i=sep+1;i<spriteName.size();++i)key=key*10+spriteName[i]-'0';
+      const auto name=spriteName.substr(0,sep)+"_body01";
+      const auto root=std::string("Chara/")+fighter+"/Costume01/";
+      const auto asset=root+"Animation/Default/body/"+name;
+
+      auto pair=[](const std::string& path,bake::Bytes& a,bake::Bytes& b) {
+        auto w=L"../../../RED/Content/"+std::wstring(path.begin(),path.end());
+        return pak_mount::readFile(w+L".uasset",a) && pak_mount::readFile(w+L".uexp",b);
+      };
+      bake::Bytes a,b;std::string err;
+      bake::Package sk,anim;
+      bool loaded=pak_mount::found() && (pair(root+"Mesh/"+lower+"_body_Skeleton",a,b) ||
+        pair(root+"Mesh/"+lower+"/"+lower+"_body_Skeleton",a,b)) &&
+        sk.parse(a,b,err) && leg_bake::skeleton(sk,bones,parents) && pair(asset,a,source) &&
+        anim.parse(a,source,err) && anim.nameIndex(lower+"_body_Skeleton",false)>=0;
+      if(!loaded)return false;
+      const auto full=animationCase(anim,"/Game/"+asset)+"."+name;
+      clip.path.assign(full.begin(),full.end());
+      return true;
+    }
+    void restore() {
+      if(machine && !machine->preview.release())COMBO_LOG("paused machine: clip changed, skipped");
+      if(!clip.keys.empty()) {
+        auto* p=clip.find(clip.after,false);
+        if(p)clip.write(p,clip.before);
+        COMBO_LOG("paused pose: "+sprite+(p && !std::memcmp(p,clip.before.data(),clip.before.size())?" restored":" clip changed, skipped"));
+      }
+      *this=StillPose{};
+    }
+    // Blended sprite variants can evaluate only part of a rotation.
+    // Correct a single temporary key from the measured local residual.
+    // Never transfer the correction into the draft or into the export.
+    int settling=0,corrections=0;
+    float lastResidual=10.f;
+    bool verifyStill(const pose_guide::Sample& base,const pose_guide::Sample& actual){
+      namespace pg=pose_guide;
+      if(!settling || --settling>0)return true;
+      const auto guide=pg::rotate(base,last);
+      if(base.shadowBody || paired){
+        if(base.shadowBody && !actual.shadowBody)return false;
+        for(int j=0;j<pose::count;j++)if(last[j]!=playing[j]){
+          const auto& now=actual.joints[j];
+          pg::V q;float w;
+          if(!guide[j].ok || !now.ok || now.reflected!=guide[j].reflected ||
+             (now.p-guide[j].p).length()>.25f*base.scale ||
+             !pg::gripTurn(now,guide[j],q,w) || !q.finite() || q.length()>.012f)return false;
+        }
+        return true;
+      }
+      int joint=-1;float error=0;
+      for(int j=0;j<pose::count;j++)if(last[j]!=playing[j]){
+        if(!guide[j].ok || !actual.joints[j].ok)return false;
+        if(joint>=0)return false;
+        joint=j;
+      }
+      if(joint<0 || clip.keys.size()!=1 || playing[joint]!=pose::Angles{})return false;
+      const auto& now=actual.joints[joint];
+      const auto& want=guide[joint];
+      if(now.reflected!=want.reflected || (now.p-want.p).length()>.1f)return false;
+      pg::V q;float w;
+      if(!pg::gripTurn(now,want,q,w))return false;
+      if(w<0){w=-w;q=q*-1.f;}
+      error=q.length();
+      if(!std::isfinite(error))return false;
+      // An apparently small angular error is visible at the end of a
+      // long forearm. Refine a blended still before declaring it settled.
+      const float tolerance=(!pg::isLeg(joint) && base.blend.weight) ? .0003f : .003f;
+      if(error<tolerance)return true;
+      if(error>.45f || ++corrections>10 || error>=lastResidual*.97f)return false;
+      lastResidual=error;
+      // The animation system attenuates a temporary source key by the
+      // other sprite's weight. Compensate only for measured upper-body
+      // residuals. Keep each iteration and the total correction bounded.
+      if(!pg::isLeg(joint) && base.blend.weight>0 && base.blend.weight<1000){
+        const float fraction=1.f-base.blend.fraction();
+        const float gain=std::clamp(.87f/fraction,1.f,2.7f);
+        const float step=(std::min)(.26f,std::asin(error)*gain);
+        q=q*(std::sin(step)/error);
+        w=std::cos(step);
+      }
+      // Re-express the measured world-space rotation in the key's local
+      // frame using the same axis convention and handedness as rotate().
+      const auto at=clip.keys[0];
+      if(at>clip.after.size() || clip.after.size()-at<12)return false;
+      pg::V prev{},rest{};
+      std::memcpy(&prev,clip.after.data()+at,12);std::memcpy(&rest,clip.before.data()+at,12);
+      const leg_bake::Q local{-q.dot(now.spin(2)),-q.dot(now.spin(0)),q.dot(now.spin(1)),w};
+      auto corrected=weapon_pose::unit(leg_bake::mul(weapon_pose::quat(prev),local));
+      auto diff=leg_bake::mul(weapon_pose::inv(weapon_pose::quat(rest)),corrected);
+      pg::V next=weapon_pose::xyz(corrected);
+      if(!next.finite() || next.dot(next)>1.00001f || std::fabs(diff.w)<.7071)return false;
+      auto* ptr=clip.find(clip.after,false);
+      if(!ptr)return false;
+      std::memcpy(clip.after.data()+at,&next,12);clip.write(ptr,clip.after);
+      if(std::memcmp(ptr,clip.after.data(),clip.after.size())){
+        clip.write(ptr,clip.before);return false;
+      }
+      settling=2;return true;
+    }
+
+    bool put(const pose::Pose& target) {
+      std::vector<leg_bake::Edit> edits;
+      for(int i=0;i<pose::count;++i) if(target[i]!=playing[i])
+        edits.push_back({"G_"+std::string(pose::bones[i]),key*5,target[i],playing[i]});
+      // Interpolating two rotations with the same local change produces
+      // the change after interpolation. Both samples must be in this one
+      // verified stream. Clip restoration covers the union of their keys.
+      const auto current=edits.size();
+      if(pairedKey>=0 && pairedKey!=key){
+        for(int i=0;i<pose::count;++i)if(!pose_guide::isLeg(i) && target[i]!=playing[i])
+          edits.push_back({"G_"+std::string(pose::bones[i]),pairedKey*5,target[i],playing[i]});
+      }
+      paired=edits.size()>current;
+      auto result=source;
+      leg_bake::Stream stream;
+      auto error=leg_bake::apply(result,bones,edits,&stream,true,paired);
+      if(paired && !error.empty()){
+        edits.resize(current);paired=false;
+        result=source;stream={};
+        error=leg_bake::apply(result,bones,edits,&stream,true);
+      }
+      if(!error.empty() || stream.keys.empty() || stream.first>=stream.end || stream.end>result.size()){
+        if(stillState.load()!=-1)COMBO_LOG("paused pose: "+sprite+" "+error);
+        return false;
+      }
+      bool initial=clip.before.empty();
+      if(initial) {
+        int n=leg_bake::read(source,source.size()-20);
+        if(n<4 || n>32768 || !stream.map || stream.map+size_t(n)+12>stream.first)return false;
+        clip.trackMap.assign(source.begin()+stream.map,source.begin()+stream.map+n);
+        clip.before.assign(source.begin()+stream.first,source.begin()+stream.end);
+        clip.after=clip.before;
+      }
+      std::vector<size_t> keys;
+      auto changed=clip.before;
+      for(auto at:stream.keys) {
+        if(at<stream.first || at+12>stream.end)return false;
+        keys.push_back(at-stream.first);
+        std::memcpy(changed.data()+keys.back(),result.data()+at,12);
+      }
+      if(changed.size()!=stream.end-stream.first || std::memcmp(changed.data(),result.data()+stream.first,changed.size()))return false;
+      auto* p=clip.find(clip.after,initial);
+      if(!p){if(initial)source.clear();return false;}
+      // Only previously or currently selected rotation keys are touched.
+      clip.write(p,clip.before);
+      clip.keys.swap(keys);clip.after.swap(changed);
+      clip.write(p,clip.after);
+      if(std::memcmp(p,clip.after.data(),clip.after.size())) {clip.write(p,clip.before);return false;}
+      if(initial)COMBO_LOG("paused pose: "+sprite+" F"+std::to_string(frame+1)+" active");
+      last=target;corrections=0;lastResidual=10.f;
+      settling=0;
+      return true;
+    }
+  } still;
+  // Express a mounted local key in the captured joint's parent basis.
+  // A uniform sign reversal cancels between parent and child.
+  static pose_guide::V legAxis(weapon_pose::Q key,int mirror,int i){
+    return pose_guide::keyAxis(key,mirror,i);
+  }
+  constexpr int anyLegMirror=-2;
+  // Accept a baked leg key only when blending both mounted keys reproduces
+  // this joint's observed local orientation. Camera motion has no effect.
+  static bool fitLegSource(const pose_guide::Joint& joint,const pose_guide::Joint& basis,
+      weapon_pose::Q a,weapon_pose::Q b,double weight,pose_guide::Joint& out,int requiredMirror=anyLegMirror,
+      pose_guide::LegPair* keys=nullptr,unsigned* orientations=nullptr){
+    namespace pg=pose_guide;
+    if(!joint.ok || !basis.ok || joint.reflected!=basis.reflected || weight<=0 || weight>=1000)return false;
+    const double x=1.-weight*.001,y=weight*.001*(a.x*b.x+a.y*b.y+a.z*b.z+a.w*b.w<0?-1.:1.);
+    const auto q=weapon_pose::unit({x*a.x+y*b.x,x*a.y+y*b.y,x*a.z+y*b.z,x*a.w+y*b.w});
+    pg::Joint found{};
+    // A declared script weight can use any unambiguous orientation. For an
+    // inferred weight every measured joint must support the same reflection.
+    const float tolerance=requiredMirror==anyLegMirror ? .001f : .00008f;
+    bool ambiguous=false;
+    unsigned matches=0;
+    int chosen=anyLegMirror;
+    for(int mirror=-1;mirror<3;mirror++){
+      if(requiredMirror!=anyLegMirror && requiredMirror!=mirror)continue;
+      bool match=true;
+      pg::Joint source{};
+      for(int i=0;i<3;i++){
+        auto v=legAxis(q,mirror,i);
+        const auto predicted=basis.axis[0]*v.x+basis.axis[1]*v.y+basis.axis[2]*v.z;
+        source.axis[i]=legAxis(a,mirror,i);
+        if(!source.axis[i].finite() || !predicted.finite() || !joint.axis[i].finite() ||
+           (predicted-joint.axis[i]).length()>tolerance){match=false;break;}
+      }
+      if(!match)continue;
+      matches|=1u<<(mirror+1);chosen=mirror;
+      if(found.ok)for(int i=0;i<3;i++)
+        if((source.axis[i]-found.axis[i]).length()>tolerance)ambiguous=true;
+      found=source;found.ok=true;found.reflected=joint.reflected;
+    }
+    if(orientations)*orientations=matches;
+    if(!found.ok || ambiguous)return false;
+    if(keys && !(matches&(matches-1)))*keys={a,b,chosen};
+    out=found;return true;
+  }
+  using LegKeys=std::array<weapon_pose::Q,6>;
+  // For normalized quaternion interpolation the distances from the measured
+  // rotation matrix to the two endpoint matrices are proportional to t and
+  // 1-t. Fit one weight across both legs. Confirm every local rotation before
+  // changing the guide. Stationary or ambiguous captures keep the old path.
+  static void inferLegBlend(pose_guide::Sample& sample,const LegKeys& from,const LegKeys& to){
+    namespace pg=pose_guide;
+    // Squared distances between rotation matrices. Require at least two
+    // changing joints and enough total motion to resolve a thousandth.
+    constexpr float minJointSpan=.01f*.01f,minCombinedSpan=.04f*.04f;
+    int accepted=0;
+    float measured=0;
+    std::array<pg::Joint,6> verified{};
+    std::array<pg::LegPair,6> pairs{};
+    for(int mirror=-1;mirror<3;mirror++){
+      float numerator=0,denominator=0;
+      int moving=0;
+      for(int j=8;j<pg::legEnd;j++){
+        const auto& joint=sample.joints[j];
+        const auto& parent=sample.joints[pg::parent[j]];
+        if(!joint.ok || !parent.ok || joint.reflected!=parent.reflected)return;
+        float da=0,db=0,span=0;
+        for(int k=0;k<3;k++){
+          const auto v=joint.axis[k];
+          const pg::V observed{v.dot(parent.axis[0]),v.dot(parent.axis[1]),v.dot(parent.axis[2])};
+          const auto a=legAxis(from[j-8],mirror,k),b=legAxis(to[j-8],mirror,k);
+          if(!observed.finite() || !a.finite() || !b.finite())return;
+          da+=(a-observed).dot(a-observed);db+=(b-observed).dot(b-observed);
+          span+=(a-b).dot(a-b);
+        }
+        if(span<minJointSpan)continue;
+        ++moving;
+        const float left=std::sqrt(da),total=left+std::sqrt(db);
+        numerator+=left*total;denominator+=total*total;
+      }
+      if(moving<2 || denominator<minCombinedSpan || !std::isfinite(denominator))continue;
+      // Check the unrounded fit against all six rotations. Rounding first
+      // can reject a moving pose by more than the orientation tolerance.
+      const float fraction=numerator/denominator;
+      if(!(fraction>0.f && fraction<1.f))continue;
+      const int weight=int(std::lround(1000.f*fraction));
+      if(weight<=0 || weight>=1000)continue;
+      std::array<pg::Joint,6> source{};
+      std::array<pg::LegPair,6> keys{};
+      int j=8;
+      for(;j<pg::legEnd;j++)
+        if(!fitLegSource(sample.joints[j],sample.joints[pg::parent[j]],from[j-8],
+                         to[j-8],1000.*fraction,source[j-8],mirror,&keys[j-8]))break;
+      if(j<pg::legEnd)continue;
+      if(accepted)return;
+      accepted=weight;measured=fraction;verified=source;pairs=keys;
+    }
+    if(accepted){
+      sample.blend.weight=accepted;
+      sample.blend.measured=measured;
+      sample.blend.source=verified;
+      sample.blend.keys=pairs;
+    }
+  }
+  static void declaredLegBlend(pose_guide::Sample& sample,const LegKeys& from,const LegKeys& to){
+    namespace pg=pose_guide;
+    // A knee rotating around a single axis can match two reflections.
+    // Use the other five joints only if all six agree on a unique basis.
+    unsigned common=15;
+    for(int j=8;j<pg::legEnd;++j){
+      unsigned candidates=0;
+      fitLegSource(sample.joints[j],sample.joints[pg::parent[j]],from[j-8],to[j-8],
+        sample.blend.weight,sample.blend.source[j-8],anyLegMirror,&sample.blend.keys[j-8],&candidates);
+      common&=candidates;
+    }
+    if(!common || (common&(common-1)))return;
+    int mirror=-1;
+    while(common>1){common>>=1;++mirror;}
+    for(int i=0;i<6;i++){
+      auto& source=sample.blend.source[i];
+      // Opposite angles can interpolate to identity. The endpoint then
+      // has no individual solution, but the chain can still determine it.
+      for(int k=0;k<3;k++)source.axis[k]=legAxis(from[i],mirror,k);
+      source.reflected=sample.joints[i+8].reflected;
+      source.ok=true;
+      sample.blend.keys[i]={from[i],to[i],mirror};
+    }
+  }
+  static void readLegSource(unsigned id,const std::string& fighter,pose_guide::Sample& sample){
+    namespace pg=pose_guide;
+    if(!id || sample.shadowBody || sample.provisional ||
+       fighter=="BED" || pose::testingLeg() || sample.sprite.empty() || sample.blend.next.empty())return;
+    // Game thread only. Keep no package data or pointers after the read.
+    struct Entry {
+      unsigned id=0;
+      std::string fighter,sprite,next;
+      LegKeys from{},to{};
+      bool ready=false;
+    };
+    static Entry last{};
+    if(last.id!=id || last.fighter!=fighter || last.sprite!=sample.sprite || last.next!=sample.blend.next){
+      last={id,fighter,sample.sprite,sample.blend.next};
+      auto read=[&](const std::string& sprite,LegKeys& keys){
+        StillPose src;
+        std::vector<int> parent;
+        if(!src.read(fighter,sprite,&parent) || parent.size()!=src.bones.size())return false;
+        weapon_pose::Layout layout;
+        const int t=src.key*5;
+        if(!layout.parse(src.source,int(src.bones.size())) || t<0 || t>=layout.endFrame)return false;
+        for(int j=8;j<pg::legEnd;++j){
+          auto it=std::find(src.bones.begin(),src.bones.end(),"G_"+std::string(pose::bones[j]));
+          if(it==src.bones.end())return false;
+          const int n=int(it-src.bones.begin()),p=parent[n];
+          if(p<0 || p>=int(parent.size()) || src.bones[p]!=(j<10?"G_pelvis":"G_"+std::string(pose::bones[pg::parent[j]])))return false;
+          weapon_pose::Channel rot;
+          if(!layout.channel(src.source,n,1,rot) || rot.values.empty())return false;
+          const auto v=rot.sample(t,true);
+          if(!v.finite() || v.dot(v)>1.00001f)return false;
+          keys[j-8]=weapon_pose::quat(v);
+        }
+        return true;
+      };
+      last.ready=read(sample.sprite,last.from) && read(sample.blend.next,last.to);
+    }
+    if(!last.ready)return;
+    if(!sample.blend.weight){
+      inferLegBlend(sample,last.from,last.to);
+      return;
+    }
+    declaredLegBlend(sample,last.from,last.to);
+  }
+  int stillLimb=0;
+  void findStreak(int side,const SideView& view,const pose_guide::Sample& sample) {
+    namespace pf=pose::follow;
+    auto p=pose::inspect(view,sample.frame);
+    if(!p.error.empty())return;
+    auto c=ctx();
+    const auto candidates=pf::spawns(c,p);
+    if(candidates.size()>8)return;
+    // During Hold fight the live effect identifies its own phase.
+    // Permanent edits still require the strict script and timing checks.
+    std::vector<std::string> names;
+    auto links=[&](const ops::Bytes& bytes,bool player) {
+      int cell=-1;
+      for(auto off:ops::lineStarts(c,bytes)) {
+        if(off+4>bytes.size())break;
+        const auto* ptr=bytes.data()+off;
+        int op=ops::rd(ptr);
+        if(player && op==2 && ++cell>p.draft.first)break;
+        if(ops::sizeOf(c,op)!=36 || off+36>bytes.size())continue;
+        auto instruction=ops::nameOf(c,op);
+        if(instruction!="linkParticle" && instruction!="linkParticleWithArg2")continue;
+        auto n=ops::cstr(ptr+4,32);
+        if(n.empty() || std::find(names.begin(),names.end(),n)!=names.end())continue;
+        names.push_back(n);
+        if(names.size()>64)break;
+      }
+    };
+    links(p.before,true);
+    for(const auto& spawn:candidates) {
+      if(spawn.index>p.draft.first)continue;
+      UnitCode obj;std::string why;
+      if(!unitNow(side,view.move_owner,"obj:"+spawn.name,obj,why) || obj.kind!=kObjState)continue;
+      links(obj.code,false);
+    }
+    if(!names.empty() && names.size()<=64)pf::bindStreak(sample,view.move_owner,names,stillLimb);
+  }
+  void clearStill() {
+    pose::follow::releaseStreak();
+    if(still.capture)still.restore();
+    stillState=0;
+  }
+  void driveStill(const View& v,asw_entity* const ents[2]) {
+    StillRequest req;
+    {std::lock_guard<std::mutex> guard(stillMutex);req=desiredStill;}
+    auto& timeline=Timeline::instance();
+    if(!req.capture || req.playing==req.wanted || legActive || !g_open || !timeline.isPaused() ||
+       timeline.canAdvanceFrame() || GetTickCount64()-req.time>300 || pose_guide::active()<0) {clearStill();return;}
+    const auto h=pose_guide::history();
+    int i=h.side;
+    if(h.id!=req.capture || i<0 || i>=2 || h.waiting || h.detached || h.unavailable || !ents[i] ||
+       previewNexus(i, ents[i]) || h.last!=req.frame || h.last<0 || h.last>=int(h.frames.size()) || !h.frames[h.last] || h.frames[h.last]->applied!=req.playing) {clearStill();return;}
+    const auto& s=v.side[i];
+    if(!s.present || s.object>=0 || s.state!=h.move || s.selected!=s.state || s.move_owner!=h.fighter ||
+       s.sel_frames.now!=req.frame || s.sprite!=h.frames[h.last]->sprite) {clearStill();return;}
+    if(h.fighter=="BED"){
+      const auto& base=*h.frames[h.last];
+      const auto& other=v.side[1-i];
+      if(!combo_trials::trainingMode() || combo_trials::stockFight() || s.chr!="BED" ||
+         !ents[1-i] || !other.present || other.move_owner.empty() || other.move_owner=="BED" || base.provisional){
+        clearStill();stillState=-1;return;
+      }
+      if(!still.machine || still.capture!=req.capture || still.frame!=req.frame ||
+         still.project!=mod_projects::current.load() || still.sprite!=s.sprite || still.playing!=req.playing){
+        clearStill();still.capture=req.capture;still.frame=req.frame;still.sprite=s.sprite;
+        still.project=mod_projects::current.load();still.playing=still.last=req.playing;
+        still.machine=std::make_unique<PausedMachine>();
+      }
+      if(still.last!=req.wanted){
+        still.last=req.wanted;
+        if(!still.machine->put(s.sel_frames.bodySamples.resolve(s.sprite),base,req.wanted)){
+          stillState=-1;return;
+        }
+        still.checkAt=GetTickCount64()+200;
+        stillState=1;
+      }else if(stillState>0 && still.checkAt && GetTickCount64()>=still.checkAt){
+        still.checkAt=0;
+        pose_guide::Sample measured;
+        if(!pose_guide::measure(i,h.fighter,measured) || !PausedMachine::matches(base,measured,req.wanted)){
+          if(!still.machine->preview.release())COMBO_LOG("paused machine: clip changed, skipped");
+          stillState=-1;
+        }
+      }
+      return;
+    }
+    const int limb=pose::smearMode(req.capture);
+    if(limb!=stillLimb || still.capture!=req.capture || still.frame!=req.frame || still.project!=mod_projects::current.load() || still.sprite!=s.sprite || still.playing!=req.playing) {
+      clearStill();still.capture=req.capture;still.frame=req.frame;still.sprite=s.sprite;still.project=mod_projects::current.load();
+      still.playing=still.last=req.playing;
+      stillLimb=limb;findStreak(i,s,*h.frames[h.last]);
+      const auto& blend=h.frames[h.last]->blend;
+      const auto& keys=s.sel_frames.bodySamples;
+      auto body=keys.resolve(s.sprite);
+      if(blend.weight>0 && blend.weight<1000)still.pairedKey=pose::pairedSample(body,keys.resolve(blend.next));
+      if(!keys.loaded && h.fighter=="RAM" && h.move=="NmlAtk6D" && body=="ram213_01" && !blend.weight)
+        body=pose::bodySample(pose::inspectAnimation(s),std::move(body));
+      if(!still.read(h.fighter,body)) {still.last=req.wanted;still.source.clear();stillState=-1;return;}
+    }
+    if(still.last==req.wanted) {
+      if(stillState>0 && still.settling){
+        pose_guide::Sample measured;
+        if(!pose_guide::measure(i,h.fighter,measured) || !still.verifyStill(*h.frames[h.last],measured)){
+          if(auto* ptr=still.clip.find(still.clip.after,false))still.clip.write(ptr,still.clip.before);
+          still.clip.keys.clear();still.clip.after=still.clip.before;
+          still.source.clear();still.settling=0;stillState=-1;
+          pose::follow::releaseStreak();
+          COMBO_LOG("paused pose: "+s.sprite+" blend not verified, guide only");return;
+        }
+      }
+      if(stillState>0 && still.checkAt && GetTickCount64()>=still.checkAt) {
+        still.checkAt=0;
+        pose_guide::Sample actual;
+        const auto& base=*h.frames[h.last];
+        if(pose_guide::measure(i,h.fighter,actual)){
+          pose_guide::tracePose("guide",base,pose_guide::rotate(base,req.wanted),h.last);
+          pose_guide::tracePose("live",actual,actual.joints,h.last);
+          // Resolving the named clip is insufficient if the actor is still
+          // displaying another sample. Leave the requested key untouched.
+          if(!base.shadowBody && !base.blend.weight && !still.paired &&
+             pose_guide::unchangedControls(base,actual,req.wanted)) {
+            if(auto* ptr=still.clip.find(still.clip.after,false)){
+              still.clip.write(ptr,still.clip.before);
+              still.clip.keys.clear();still.clip.after=still.clip.before;
+            }
+            pose::follow::releaseStreak();
+            stillState=-2;
+            COMBO_LOG("paused pose: "+s.sprite+" unchanged joint, guide only");
+            return;
+          }
+        }
+      }
+      if(stillState>0)stillState=pose::follow::moveStreak(*h.frames[h.last],i,h.fighter,false)?2:1;
+      return;
+    }
+    if(still.source.empty() || !still.put(req.wanted)) {
+      if(!still.clip.keys.empty()) {
+        if(auto* p=still.clip.find(still.clip.after,false))still.clip.write(p,still.clip.before);
+        still.clip.keys.clear();still.clip.after=still.clip.before;
+      }
+      pose::follow::releaseStreak();
+      if(stillState.load()!=-1)COMBO_LOG("paused pose: "+s.sprite+" F"+std::to_string(req.frame+1)+" guide only, clip edit failed");
+      still.last=req.wanted;stillState=-1;return;
+    }
+    still.checkAt=GetTickCount64()+200;
+    const auto& frozen=*h.frames[h.last];
+    // Scripted arm angles are applied after blending. Verify the temporary
+    // paused approximation separately from the unchanged exported values.
+    if(frozen.shadowBody || still.paired || (frozen.blend.weight && std::equal(req.playing.begin()+8,req.playing.end(),req.wanted.begin()+8)))
+      still.settling=2;
+    stillState=pose::follow::moveStreak(*h.frames[h.last],i,h.fighter,true)?2:1;
+  }
+
+
+  // A single published control belongs to this capture and sprite only.
+  // Both preview and export use the same local grip delta.
+  namespace wp=weapon_pose;
+  std::mutex handMutex;
+  unsigned handCapture=0;
+  std::map<std::string,int> handOverrides;
+  std::atomic<int> handStatus{0}; // 1/2 left/right, 3 independent, negative means unavailable
+  int handMode(unsigned id,const std::string& sprite){
+    std::lock_guard<std::mutex> lock(handMutex);
+    auto it=handOverrides.find(sprite);
+    return id==handCapture && it!=handOverrides.end()?it->second:0;
+  }
+  bool readWeaponPair(const std::string& path,bake::Bytes& a,bake::Bytes& b){
+    auto w=L"../../../RED/Content/"+std::wstring(path.begin(),path.end());
+    return pak_mount::readFile(w+L".uasset",a) && pak_mount::readFile(w+L".uexp",b);
+  }
+  // Paths are constrained to known animation families for both loading and
+  // project import. File presence alone doesn't mean a prop is held.
+  struct Family {const char* folder;const char* suffix;const char* rig;};
+  constexpr Family weaponFamilies[]={
+    {"weapon","weapon","weapon"},{"weaponsp","weaponsp","weaponsp"},
+    {"spweapon","spweapon","spweapon"},{"spweaponswing","spweaponswing","spweaponswing"},
+    {"spweaponslide","spweaponslide","spweaponslide"},{"spweapongimmick","spweapongimmick","spweapongimmick"},
+    {"weapon_L","weapon_L","weapon_l"},{"weapon_R","weapon_R","weapon_r"},
+    {"weaponL","weaponl","weapon_l"},{"weaponR","weaponr","weapon_r"}
+  };
+  std::string foldedWeapon(std::string s){
+    for(auto& x:s)if(x>='A' && x<='Z')x+='a'-'A';
+    return s;
+  }
+  struct WeaponData {
+    wp::Clip asset;
+    std::string path,part;
+    struct Branch {int id;std::string name;bool automatic;};
+    std::vector<Branch> branches;
+    bool load(const std::string& who,const std::string& stem,const Family& f){
+      if(who.size()!=3 || who.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")!=std::string::npos)return false;
+      auto lower=foldedWeapon(who);
+      const auto root="Chara/"+who+"/Costume01/";
+      bake::Package sk;bake::Bytes a,b;std::string why;
+      auto& seq=asset.package;part=f.suffix;
+      path=root+"Animation/Default/"+f.folder+"/"+stem+"_"+part+"01";
+      auto skName=lower+"_"+f.rig+"_Skeleton";
+      if(!readWeaponPair(path,a,b) || !seq.parse(a,b,why))return false;
+      auto linked=[&](const std::string& name){
+        const auto folded=foldedWeapon(name);
+        return std::any_of(seq.names.begin(),seq.names.end(),[&](const auto& n){return foldedWeapon(n.s)==folded;});
+      };
+      if(!linked(skName) && part=="weapon")skName=lower+"_weaponSingle_Skeleton";
+      if(!linked(skName) || !readWeaponPair(root+"Mesh/"+skName,a,b) || !sk.parse(a,b,why) ||
+         !readWeaponPair(root+"Animation/Default/body/"+stem+"_body01",a,asset.sourceBody))return false;
+      std::vector<std::string> names;std::vector<int> parents;
+      if(!leg_bake::skeleton(sk,names,&parents))return false;
+      const bool single=std::count(parents.begin(),parents.end(),0)==1;
+      for(size_t i=1;i<parents.size();++i)if(parents[i]==0 && !names[i].empty()){
+        auto name=foldedWeapon(names[i]);
+        auto has=[&](const char* v){return name.find(v)!=std::string::npos;};
+        if(has("saya") || has("minion") || has("outline") || has("toge") || has("chain"))continue;
+        bool gripped=has("grip") || has("_sword_") || has("weapon_cons");
+        bool manual=has("weapon_controller") || has("weapon_attach") || has("oke_base") ||
+                    has("wep_root_") || name=="g_arm1_" || name=="g_arm2_";
+        if(!single && !gripped && !manual)continue;
+        if(!asset.prepare(int(names.size()),int(i)))continue;
+        branches.push_back({int(i),names[i],single||gripped});
+      }
+      if(branches.empty() || branches.size()>8 || !asset.prepare(int(names.size()),branches.front().id))return false;
+      path=animationCase(seq,"/Game/"+path).substr(6);
+      return true;
+    }
+    std::string label(const Branch& b)const{return part+" / "+b.name;}
+    bool choose(int id){
+      if(asset.branch==id)return true;
+      if(!asset.track.readFrom(asset.weapon,asset.package.uexp,id))return false;
+      asset.branch=id;return true;
+    }
+    using Edits=std::map<int,std::map<int,wp::Transform>>;
+    Edits edits;
+    // Plan every part in a scratch copy. A held key may be changed only
+    // if its users agree. Check every sprite against the plan, including
+    // those outside the edit, for spill into a neighbouring sample.
+    template<class Buffer> bool planReplay(Buffer& out)const{
+      if(edits.empty())return false;
+      const auto& b=asset.package.uexp;
+      const auto& l=asset.weapon;
+      if(l.first>=l.end || l.end>b.size() || l.n<=0 || l.map+4*l.n>l.first)return false;
+      auto scratch=b;
+      wp::ReplayKeys staged;
+      Buffer clip{};
+      const auto full="/Game/"+path+"."+path.substr(path.rfind('/')+1);
+      clip.path.assign(full.begin(),full.end());
+      clip.trackMap.assign(b.begin()+l.map,b.begin()+l.map+4*l.n);
+      for(const auto& [id,changes]:edits){
+        wp::Track original;
+        if(changes.empty() || !original.readFrom(l,b,id))return false;
+        for(const auto& [t,x]:changes){
+          if(t<0 || t>=l.endFrame || t%5 || !wp::valid(x))return false;
+          auto value=x*original.at(t);
+          if(!wp::valid(value))return false;
+          for(int kind=0;kind<2;++kind){
+            const auto& c=kind?original.rot:original.pos;
+            auto v=kind?wp::xyz(value.r):value.p;
+            if(kind && x.r.x==0 && x.r.y==0 && x.r.z==0)v=c.sample(t,true);
+            if(!staged.stage(c,t,v,l.data,l.end,scratch))return false;
+          }
+        }
+      }
+      if(!staged.changed(b,scratch,l.first,clip.keys))return false;
+      for(const auto& [id,changes]:edits){
+        wp::Track original,now;
+        if(!original.readFrom(l,b,id) || !now.readFrom(l,scratch,id))return false;
+        for(int t=0;t<l.frames && t<=l.endFrame;t+=5){
+          auto expected=original.at(t);
+          if(auto it=changes.find(t);it!=changes.end())expected=it->second*expected;
+          else {
+            for(int kind=0;kind<2;kind++){
+              auto a=(kind?original.rot:original.pos).sample(t,kind!=0);
+              auto b=(kind?now.rot:now.pos).sample(t,kind!=0);
+              if(std::memcmp(&a,&b,12))return false;
+            }
+          }
+          if(!wp::serializedNear(now.at(t),expected))return false;
+        }
+      }
+      clip.before.assign(b.begin()+l.first,b.begin()+l.end);
+      clip.after.assign(scratch.begin()+l.first,scratch.begin()+l.end);
+      if(clip.before==clip.after)return false;
+      out=std::move(clip);return true;
+    }
+
+
+    bool build(bake::Bytes& a,bake::Bytes& b,std::string& why){
+      if(edits.empty())return false;
+      const auto original=asset.package.uexp;
+      auto prior=asset.weapon;
+      for(auto& [id,changes]:edits){
+        if(!choose(id) || !asset.cook(changes,a,b,why))return false;
+        bake::Package next;
+        if(!next.parse(a,b,why))return false;
+        asset.package=std::move(next);
+        if(!asset.prepare(asset.bones,id))return false;
+      }
+      // Verify raw channels of every unaffected bone (including scale).
+      // Decorations may have valid curves that do not follow the fighter's
+      // five-sample grid, so validate their bytes rather than resampling them.
+      const auto& fresh=asset.weapon;
+      if(fresh.ids!=prior.ids || fresh.scales!=prior.scales || fresh.frames!=prior.frames){
+        why="Weapon layout changed.";return false;
+      }
+      for(auto [bone,index]:prior.ids){
+        auto it=edits.find(bone);
+        for(int part=it==edits.end()?0:2;part<(prior.scales?3:2);part++){
+          size_t offset=part==2?16*prior.n+8*index:16*index+8*part;
+          int oldOff=wp::read(original,prior.first+offset),newOff=wp::read(b,fresh.first+offset);
+          int count=wp::read(original,prior.first+offset+4);
+          if(oldOff<0 || newOff<0 || count<1 || count>prior.frames ||
+             count!=wp::read(b,fresh.first+offset+4)){why="Channel table changed.";return false;}
+          const size_t size=size_t(count)*(12+(count>1?prior.step:0));
+          if(prior.data+oldOff+size>prior.end || fresh.data+newOff+size>fresh.end ||
+             std::memcmp(original.data()+prior.data+oldOff,b.data()+fresh.data+newOff,size)){
+            why="An unrelated channel changed.";return false;
+          }
+        }
+        if(it==edits.end())continue;
+        wp::Track old,now;
+        if(!old.readFrom(prior,original,bone) || !now.readFrom(fresh,b,bone)){why="Cannot reread the grip.";return false;}
+        for(int t=0;t<prior.frames && t<=prior.endFrame;t+=5){
+          auto expected=old.at(t);
+          if(auto e=it->second.find(t);e!=it->second.end())expected=e->second*expected;
+          if(!wp::serializedNear(now.at(t),expected)){why="Combined grip verification failed.";return false;}
+        }
+      }
+
+      return true;
+    }
+  };
+  // Record choices only under this editor capture. No asset data crosses threads.
+  std::map<std::string,std::vector<std::string>> partList;
+  unsigned partCapture=0;
+  struct WeaponSet {
+    std::vector<WeaponData> items;
+    wp::BodyRig rig;
+    bool tried=false,ready=false;
+    // At a sprite transition the sampled mesh can still show the previous
+    // pose. Bind at the authored time on the same body clip as the weapon.
+    bool neutralAt(const std::string& who,int t,const pose_guide::Sample* captured,pose_guide::Sample& out){
+      if(!tried){
+        tried=true;
+        auto lower=foldedWeapon(who);
+        auto mesh="Chara/"+who+"/Costume01/Mesh/";
+        for(auto path:{mesh+lower+"_body_Skeleton",mesh+lower+"/"+lower+"_body_Skeleton"}){
+          bake::Package sk;bake::Bytes a,b;std::string why;
+          if(readWeaponPair(path,a,b) && sk.parse(a,b,why) && rig.load(sk)){ready=true;break;}
+        }
+      }
+      if(ready && !items.empty() && rig.sample(items.front().asset,t,out))return true;
+      if(!captured || !captured->hasRoot)return false;
+      out=*captured;out.joints=pose_guide::rotate(*captured,{});out.applied={};return true;
+    }
+    bool load(const std::string& who,const std::string& stem){
+      items.clear();tried=ready=false;rig={};
+      for(auto& f:weaponFamilies){
+        WeaponData data;
+        if(data.load(who,stem,f))items.push_back(std::move(data));
+      }
+      return !items.empty();
+    }
+    struct Pick {int member,bone;wp::Binding link;};
+    std::vector<Pick> bind(const pose_guide::Sample& s,int t,int mode,unsigned id){
+      std::vector<Pick> matches;
+      std::vector<std::string> labels;
+      for(auto& file:items)for(auto& branch:file.branches)labels.push_back(file.label(branch));
+      std::lock_guard<std::mutex> lock(handMutex);
+      if(partCapture!=id){partCapture=id;partList.clear();}
+      partList[s.sprite]=labels;
+      if(mode==wp::Independent)return matches;
+      int index=-1;
+      for(auto& file:items){
+        ++index;
+        for(auto& branch:file.branches){
+          int choice=mode;
+          if(labels.size()>1){
+            const auto key=s.sprite+"|"+file.label(branch);
+            auto m=handOverrides.find(key);
+            bool explicitPart=handCapture==id && m!=handOverrides.end();
+            choice=explicitPart?m->second:wp::Automatic;
+            // Optional alternatives and floating controllers are opt-in.
+            if(choice==wp::Automatic && (!branch.automatic ||
+                (index>0 && items.front().part=="weapon")))continue;
+          }
+          if(choice==wp::Independent || (choice==wp::Automatic && !branch.automatic))continue;
+          wp::Binding link;
+          if(!file.choose(branch.id)){if(choice!=wp::Automatic)return {};continue;}
+          if(!file.asset.bind(s,t,choice,link)){
+            if(choice!=wp::Automatic)return {};
+            const auto hint=handOverrides.find("|fallback");
+            if(labels.size()!=1 || handCapture!=id || hint==handOverrides.end() ||
+               (hint->second!=1 && hint->second!=2) || !file.asset.bind(s,t,hint->second,link))continue;
+          }
+          matches.push_back({index,branch.id,link});
+        }
+      }
+      return matches;
+    }
+  };
+
+  std::atomic<unsigned> gripRevision{0};
+  // Resolve the entire set on the game thread before changing a single
+  // channel. Never retain a native pointer across ticks or asset reloads.
+  template<class Buffer> bool startReplayBuffers(std::vector<Buffer>& clips){
+    if(clips.empty())return false;
+    std::vector<uint8_t*> ptrs;
+    for(auto& clip:clips){
+      auto* ptr=clip.find(clip.before,false);
+      if(!ptr || std::find(ptrs.begin(),ptrs.end(),ptr)!=ptrs.end())return false;
+      ptrs.push_back(ptr);
+    }
+    for(size_t i=0;i<clips.size();++i){
+      auto& clip=clips[i];clip.write(ptrs[i],clip.after);
+      if(std::memcmp(ptrs[i],clip.after.data(),clip.after.size())){
+        for(size_t j=0;j<=i;j++)clips[j].write(ptrs[j],clips[j].before);
+        return false;
+      }
+    }
+    return true;
+  }
+
+  struct GripPreview {
+    WeaponSet data;
+    std::vector<WeaponSet::Pick> links;
+    struct Target {int member;TrainingLeg clip;bool written=false;};
+    std::vector<Target> targets;
+    std::string sprite;
+    unsigned capture=0,revision=0;
+    int project=0,time=0,mode=0;
+    bool written=false,borrowed=false,ready=false;
+    pose_guide::Sample neutral;
+    pose::Pose target{};
+    void release(){
+      bool restored=true;
+      for(auto& item:targets)if(item.written){
+        auto& clip=item.clip;
+        auto* ptr=clip.find(clip.after,false);
+        if(ptr)clip.write(ptr,clip.before);else restored=false;
+        item.written=false;
+      }
+      if(written)COMBO_LOG("weapon follow: "+sprite+(restored?" original restored":" clip changed or unloaded"));
+      written=false;target={};handStatus=0;
+    }
+    void reset(){release();*this=GripPreview{};}
+    bool bind(const std::string& who,const pose_guide::Sample& s,unsigned id,int choice){
+      reset();sprite=s.sprite;capture=id;project=mod_projects::current.load();mode=choice;
+      revision=gripRevision.load();
+      std::string stem;
+      if(!wp::parseSprite(sprite,foldedWeapon(who),stem,time) || !data.load(who,stem)){handStatus=-1;return false;}
+      if(!data.neutralAt(who,time,&s,neutral)){handStatus=-2;return false;}
+      neutral.sprite=sprite;
+      links=data.bind(neutral,time,choice,id);
+      if(links.empty()){handStatus=-2;return false;}
+      for(const auto& link:links){
+        auto& file=data.items[link.member];
+        if(!file.choose(link.bone)){handStatus=-2;return false;}
+        auto& asset=file.asset;
+        if(!asset.track.isolated(time,asset.weapon.endFrame))borrowed=true;
+        if(!targets.empty() && targets.back().member==link.member)continue;
+        const auto& b=asset.package.uexp;const auto& l=asset.weapon;
+        const auto full="/Game/"+file.path+"."+file.path.substr(file.path.rfind('/')+1);
+        Target item{};item.member=link.member;auto& clip=item.clip;
+        clip.path.assign(full.begin(),full.end());
+        clip.trackMap.assign(b.begin()+l.map,b.begin()+l.map+4*l.n);
+        clip.before.assign(b.begin()+l.first,b.begin()+l.end);
+        targets.push_back(std::move(item));
+      }
+      ready=true;return true;
+    }
+    void show(const pose::Pose& wanted){
+      if(!ready || (written && wanted==target))return;
+      struct Draft {bake::Bytes result;std::vector<size_t> keys;uint8_t* ptr=nullptr;};
+      std::vector<Draft> updates(targets.size());
+      auto posed=pose_guide::rotate(neutral,wanted);
+      int hands=0;
+      for(size_t j=0;j<targets.size();++j){
+        auto& item=targets[j];auto& clip=item.clip;
+        auto& file=data.items[item.member];auto& edit=updates[j];
+        edit.result=clip.before;
+        for(auto& part:links)if(part.member==item.member){
+          wp::Transform x;
+          if(!part.link.delta(posed,x)){release();handStatus=-2;return;}
+          bool moved=!wp::same(x,{});
+          if(moved)hands|=part.link.guided?3:(1<<part.link.hand);
+          bake::Bytes changed;std::vector<size_t> keys;
+          if(!file.choose(part.bone) || !file.asset.preview(time,x,changed,keys)){release();handStatus=-1;return;}
+          for(auto k:keys){
+            if(k+12>edit.result.size() || std::find(edit.keys.begin(),edit.keys.end(),k)!=edit.keys.end()){
+              release();handStatus=-1;return;
+            }
+            edit.keys.push_back(k);
+            if(moved)std::memcpy(edit.result.data()+k,changed.data()+k,12);
+          }
+        }
+        if(!item.written && edit.result==clip.before)continue;
+        edit.ptr=clip.find(item.written?clip.after:clip.before,false);
+        if(!edit.ptr){release();ready=false;handStatus=-3;return;}
+      }
+      if(!hands){release();handStatus=3;return;}
+      // All buffers must be checked before writing even the first part.
+      for(size_t j=0;j<targets.size();++j){
+        auto& item=targets[j];auto& edit=updates[j];if(!edit.ptr)continue;
+        auto& clip=item.clip;clip.keys=std::move(edit.keys);
+        clip.write(edit.ptr,edit.result);
+        if(std::memcmp(edit.ptr,edit.result.data(),edit.result.size())){
+          clip.write(edit.ptr,clip.before);item.written=false;
+          release();ready=false;handStatus=-3;return;
+        }
+        clip.after.swap(edit.result);item.written=clip.after!=clip.before;
+      }
+      if(!written)COMBO_LOG("weapon follow: "+sprite+" following "+(hands==3?"both hands":hands==1?"left hand":"right hand")+(borrowed?" (paused only)":""));
+      written=true;target=wanted;handStatus=hands==3?(borrowed?7:6):hands+(borrowed?3:0);
+    }
+  } grip;
+
+  std::atomic<bool> replayRunning{false},stopReplay{false};
+  struct WeaponReplay {
+    std::vector<TrainingLeg> clips;
+    unsigned revision=0;
+    int project=0,side=-1;
+    std::string fighter,state;
+    ops::Bytes code;
+    void reset(){
+      if(replayRunning.exchange(false)){
+        bool restored=true;
+        for(auto& clip:clips){
+          if(auto* p=clip.find(clip.after,false))clip.write(p,clip.before);
+          else restored=false;
+        }
+        COMBO_LOG(std::string("weapon replay: ")+(restored?"restored":"changed or unloaded clip skipped"));
+      }
+      *this=WeaponReplay{};
+    }
+    bool drive(const View& v,asw_entity* const ents[2]){
+      if(side<0)return false;
+      const auto& s=v.side[side];
+      const auto& other=v.side[1-side];
+      if(!g_open || !combo_trials::trainingMode() || combo_trials::stockFight() ||
+         pose_guide::active()!=side || legActive || !ents[side] || previewNexus(side, ents[side]) ||
+         !s.present || !other.present || other.chr.empty() || other.chr==fighter || s.chr!=fighter ||
+         s.object>=0 || s.selected!=state || s.move_owner!=fighter || s.sel_code!=code ||
+         revision!=gripRevision.load() || project!=mod_projects::current.load()){
+        if(!replayRunning)g_smsg="Select the applied move in Training against a different fighter.";
+        reset();return false;
+      }
+      if(replayRunning)return true;
+      if(!startReplayBuffers(clips)){
+        g_smsg="Cannot preview every weapon clip live. Use Export with weapon.";
+        reset();return false;
+      }
+      replayRunning=true;
+      if(g_smsg=="Checking weapon clips...")g_smsg.clear();
+      // Playback starts one tick after Apply. Keep the result visible,
+      // especially if the effect was left untouched.
+      if(g_smsg.empty() && v.status.find("Smear ")!=std::string::npos &&
+         v.status.find("Weapon replay active.")==std::string::npos)
+        g_smsg=v.status;
+      if(!g_smsg.empty())g_smsg+=" ";
+      g_smsg+="Weapon replay active. Shared clips also change until stopped.";
+      COMBO_LOG("weapon replay: started "+state+" clips="+std::to_string(clips.size()));
+      return true;
+    }
+  } weaponReplay;
+
+  void driveGrip(const View& v,asw_entity* const ents[2]){
+    int i=pose_guide::active();
+    if(i<0 || i>1 || !ents[i] || legActive || !combo_trials::trainingMode() || combo_trials::stockFight()){
+      grip.reset();return;
+    }
+    const auto& s=v.side[i];
+    if(!s.present || s.object>=0 || s.state!=s.selected || s.sel_frames.now<0 || s.move_owner.empty() || s.move_owner=="BED" ||
+       s.move_owner==v.side[1-i].chr || previewNexus(i, ents[i])){grip.release();return;}
+    const auto h=pose_guide::history();
+    if(h.side!=i || h.fighter!=s.move_owner || h.move!=s.state || h.last!=s.sel_frames.now ||
+       h.last<0 || h.last>=int(h.frames.size()) || !h.frames[h.last] || h.frames[h.last]->sprite!=s.sprite ||
+       h.detached || h.unavailable){grip.release();return;}
+    const auto& sample=*h.frames[h.last];
+    {
+      std::lock_guard<std::mutex> guard(stillMutex);
+      if(desiredStill.capture!=h.id || desiredStill.frame!=h.last || GetTickCount64()-desiredStill.time>300){
+        grip.release();return;
+      }
+    }
+    // Still previews are temporary. Playback is owned exclusively by
+    // WeaponReplay and must never inherit the last paused grip.
+    if(!Timeline::instance().isPaused() || Timeline::instance().canAdvanceFrame()){
+      grip.release();return;
+    }
+    const auto& wanted=(still.capture==h.id && still.frame==h.last && stillState>0)?still.last:sample.applied;
+    if(wanted==pose::Pose{}){grip.release();return;}
+    int mode=handMode(h.id,s.sprite);
+    if(mode==wp::Independent){grip.reset();handStatus=3;return;}
+    const bool held=Timeline::instance().isPaused() && !Timeline::instance().canAdvanceFrame();
+    if(grip.capture!=h.id || grip.project!=mod_projects::current.load() || grip.sprite!=s.sprite || grip.mode!=mode || grip.revision!=gripRevision.load()){
+      grip.reset();
+      if(!held)return;
+      if(!grip.bind(h.fighter,sample,h.id,mode)){COMBO_LOG("weapon follow: "+s.sprite+" no verified grip");return;}
+    }
+    if(grip.borrowed && !held){grip.release();return;}
+    grip.show(wanted);
+  }
+
+
+  bool finishLegTrial(bool user=false) {
+    if(!legActive.load())return false;
+    const bool machine=legTrial.previewPlan.fighter=="BED";
+    bool restored=false;
+    if(machine){
+      restored=machineTrial.release();
+      machineTrial={};
+    }else{
+      auto* data=legTrial.find(legTrial.after);
+      if(data)legTrial.write(data,legTrial.before);
+      restored=data && !std::memcmp(data,legTrial.before.data(),legTrial.before.size());
+    }
+    COMBO_LOG(std::string("training leg: ")+(restored?"original restored":"clip gone or changed, no write"));
+    if(restored)pose_guide::invalidateLegReplay(legTrial.capture);
+    if(user) {
+      g_smsg=restored?(machine?"Original machine pose restored.":legTrial.previewPlan.armAnimation?"Original upper body animation restored.":"Original leg animation restored."):"Clip changed or unloaded. No further edit made.";
+      if(restored && pose_guide::active()>=0 && Timeline::instance().isPaused()) {
+        pose_guide::catchAt(legTrial.frame);
+        Timeline::instance().setPaused(false);
+      }
+    }
+    legTrial={};legActive=false;return restored;
+  }
+  // A borrowed rotation must be gone before advancing to the next
+  // fighting-game tick. Never resize or replace a live animation buffer.
+  bool releaseBorrowed(){
+    if(!machineTrial.stem.empty())return machineTrial.release();
+    if(legTrial.borrowed.empty() || legTrial.keys.empty())return true;
+    auto* ptr=legTrial.find(legTrial.after,false);
+    if(!ptr)return false;
+    legTrial.write(ptr,legTrial.before);
+    if(std::memcmp(ptr,legTrial.before.data(),legTrial.before.size()))return false;
+    for(auto at:legTrial.keys)std::memcpy(legTrial.after.data()+at,legTrial.before.data()+at,12);
+    legTrial.keys.clear();legTrial.borrowedSprite.clear();
+    return true;
+  }
+  void driveBorrowed(const View& v,asw_entity* const ents[2]){
+    const bool machine=!machineTrial.stem.empty();
+    if(!legActive || (!machine && legTrial.borrowed.empty()))return;
+    const int i=legTrial.side;
+    auto stop=[machine](){
+      const bool arm=legTrial.previewPlan.armAnimation;
+      finishLegTrial();
+      g_smsg=machine?"Machine preview ended. Capture the move again or use Export machine pose.":
+        arm?"Shared preview ended. Use Export pose for an isolated animation.":
+        "Shared preview ended. Use Export legs for an isolated animation.";
+    };
+    if(i<0 || i>1 || !g_open || !combo_trials::trainingMode() || combo_trials::stockFight() ||
+       pose_guide::active()!=i || !ents[i] || previewNexus(i, ents[i]) || !ents[1-i]){stop();return;}
+    const auto& s=v.side[i];const auto& other=v.side[1-i];
+    const auto& p=legTrial.previewPlan;
+    if(!s.present || !other.present || other.move_owner.empty() || other.move_owner==p.fighter ||
+       s.chr!=p.fighter || s.move_owner!=p.fighter || s.object>=0 ||
+       !pose_guide::sameCapture(legTrial.capture)){stop();return;}
+    const std::string name=(s.state==p.state && s.selected==p.state && s.sel_code==p.before)?
+      pose::sampleId(pose::bodySample(p,s.sprite)):std::string();
+    if(machine){
+      std::string stem;int t=0;
+      const bool selected=wp::parseSprite(name,"bed",stem,t) && stem==machineTrial.stem;
+      if(!machineTrial.show(selected?t/5:-1))stop();
+      return;
+    }
+    if(!legTrial.keys.empty() && legTrial.borrowedSprite==name)return;
+    if(!releaseBorrowed()){stop();return;}
+    auto it=legTrial.borrowed.find(name);
+    if(it==legTrial.borrowed.end())return;
+    auto* ptr=legTrial.find(legTrial.before,false);
+    if(!ptr){stop();return;}
+    for(auto& key:it->second){
+      legTrial.keys.push_back(key.offset);
+      std::memcpy(legTrial.after.data()+key.offset,key.value.data(),12);
+    }
+    legTrial.write(ptr,legTrial.after);
+    if(std::memcmp(ptr,legTrial.after.data(),legTrial.after.size())){
+      legTrial.write(ptr,legTrial.before);stop();return;
+    }
+    legTrial.borrowedSprite=name;
+  }
+
+  std::string previewMachine(const SReq& r,MachinePreview&& next) {
+    const auto h=pose_guide::history();
+    auto& clock=Timeline::instance();
+    const int f=r.value-2;
+    if(legActive || !clock.isPaused() || clock.canAdvanceFrame() || !combo_trials::trainingMode() ||
+       combo_trials::stockFight() || !g_open || !h.id || h.waiting || h.detached || h.unavailable ||
+       h.side!=r.side || h.fighter!="BED" || h.move!=r.state || h.last<0 || h.last>=int(h.frames.size()) ||
+       !h.frames[h.last] || h.frames[h.last]->provisional || f<0 || f>=int(h.frames.size()))
+      return "Pause the machine on this attack before applying.";
+    if(!next.ready())return "The loaded machine clips do not match. Use Export machine pose.";
+    legTrial={};legTrial.capture=h.id;legTrial.side=r.side;
+    legTrial.project=mod_projects::current.load();
+    legTrial.previewPlan=r.posePlan;legTrial.frame=f;
+    machineTrial=std::move(next);
+    pose_guide::rememberClip(h.id,f,legTrial.previewPlan);
+    legActive=true;
+    pose_guide::catchAt(f);clock.setPaused(false);
+    return "Machine preview active. Repeat the attack.";
+  }
+
+  std::string previewLeg(const SReq& r,const std::string& clip,const std::string& asset,
+                         const bake::Bytes& original,const bake::Bytes& edited,const leg_bake::Stream& stream,
+                         const wp::BorrowedFrames& borrowed={}) {
+    const auto h=pose_guide::history();
+    auto& clock=Timeline::instance();
+    if(legActive || !clock.isPaused() || h.side!=r.side || h.fighter!=r.posePlan.fighter ||
+       h.move!=r.state || h.last<0 || combo_trials::stockFight() || !g_open)
+      return "Pause the attack in Training before previewing the animation.";
+    if((stream.keys.empty()==borrowed.empty()) || original.size()!=edited.size() || stream.first>=stream.end || stream.end>original.size())
+      return "Couldn't verify the animation keys.";
+    TrainingLeg next;
+    auto full="/Game/"+asset.substr(std::string("RED/Content/").size())+"."+clip+"_body01";
+    next.path.assign(full.begin(),full.end());
+    const int mapBytes=leg_bake::read(original,original.size()-20);
+    if(mapBytes<=0 || mapBytes>32768 || !stream.map || stream.map+size_t(mapBytes)+12>stream.first)return "Invalid track map.";
+    next.trackMap.assign(original.begin()+stream.map,original.begin()+stream.map+mapBytes);
+    next.before.assign(original.begin()+stream.first,original.begin()+stream.end);
+    next.after.assign(edited.begin()+stream.first,edited.begin()+stream.end);
+    auto check=next.before;
+    for(auto key:stream.keys) {
+      if(key<stream.first || key+12>stream.end)return "Unexpected animation key.";
+      next.keys.push_back(key-stream.first);
+      std::memcpy(check.data()+key-stream.first,edited.data()+key,12);
+    }
+    if(check!=next.after || (borrowed.empty() && next.after==next.before))return "No verified change to the animation.";
+    for(auto& [sample,keys]:borrowed){
+      if(keys.empty())return "No verified key on this sprite.";
+      for(auto& key:keys)if(key.offset>next.before.size() || next.before.size()-key.offset<12)
+        return "Unexpected animation key.";
+      next.borrowed.emplace(pose::sampleId(clip+"_"+std::to_string(sample)),keys);
+    }
+    next.project=mod_projects::current.load();
+    next.capture=h.id;next.side=r.side;next.previewPlan=r.posePlan;
+    next.frame=r.value-2;
+    if(next.frame<0 || next.frame>=int(h.frames.size()))return "Invalid frame.";
+    auto* data=next.find(next.before);
+    if(!data)return "Loaded clip doesn't match this export. Fighter unchanged.";
+    legTrial=std::move(next);
+    legTrial.write(data,legTrial.after);
+    if(std::memcmp(data,legTrial.after.data(),legTrial.after.size())) {
+      legTrial.write(data,legTrial.before); legTrial={};return "Couldn't verify the applied pose.";
+    }
+    pose_guide::rememberClip(h.id,legTrial.frame,legTrial.previewPlan);
+    legActive=true;
+    COMBO_LOG("training leg: applied "+clip+" keys="+std::to_string(legTrial.keys.size())+
+      " isolated sprites="+std::to_string(legTrial.borrowed.size())+
+      " target F"+std::to_string(legTrial.frame+1));
+    pose_guide::catchAt(legTrial.frame);
+    clock.setPaused(false);
+    return r.posePlan.armAnimation?"Upper body preview active. Repeat the attack.":"Leg preview active. Repeat the attack.";
+  }
+
+
+  // Lower-body rotations are absent from the stock pose graph. Export a
+  // separate animation overlay. Never commit an effect-only change live.
+  // The same captured, unedited wrists drive the frozen preview and the package.
+  // Repeated sprite names share one animation sample even across state commands.
+  std::string bakeWeapon(const SReq& r,const std::string& chr,const std::vector<pose::Pose>& rows,
+                         std::vector<bake::PakFile>& files,std::string& firstClip,int& count,std::vector<WeaponData>* previewParts=nullptr) {
+    const auto& plan=r.posePlan;
+    auto history=pose_guide::history();
+    if(!plan.weaponCapture || history.id!=plan.weaponCapture || history.fighter!=chr ||
+       history.move!=r.state || history.side!=r.side)return "Move changed. Capture the motion again.";
+    auto lower=chr;for(auto& c:lower)if(c>='A'&&c<='Z')c+='a'-'A';
+    struct Item {std::string sprite;int frame;pose::Pose value;int mode;};
+    std::map<std::string,std::map<int,Item>> clips;
+    int frame=0;
+    for(int i=0;i<int(plan.sprites.size());++i){
+      auto off=plan.sprites[i];
+      if(off+40>plan.before.size() || i>=int(plan.duration.size()))return "Invalid sprite.";
+      std::string sprite=ops::cstr(plan.before.data()+off+4,32),stem;
+      int t=0;int j=i-plan.draft.first;
+      auto v=j>=0 && j<int(rows.size())?rows[j]:plan.original[i];
+      v[0]={};for(int k=8;k<pose::count;k++)v[k]={};
+      int mode=handMode(history.id,sprite);
+      if(mode==wp::Independent)v={};
+      if(v!=pose::Pose{})for(const auto& other:plan.alternateSprites)
+        if(pose::sampleId(other)==pose::sampleId(sprite))return sprite+" shares its weapon with the alternate startup.";
+      if(wp::parseSprite(sprite,lower,stem,t)){
+        auto [it,fresh]=clips[stem].emplace(t,Item{sprite,frame,v,mode});
+        if(!fresh && (it->second.value!=v || it->second.mode!=mode))
+          return sprite+" repeats. Use one arm pose and grip for both occurrences.";
+      }else if(v!=pose::Pose{})return "No weapon clip for "+sprite+". Choose Independent for this pose.";
+      frame+=plan.duration[i];
+    }
+    count=0;
+    for(auto& [stem,items]:clips){
+      if(std::none_of(items.begin(),items.end(),[](auto& it){return it.second.value!=pose::Pose{};}))continue;
+      WeaponSet data;
+      if(!data.load(chr,stem))return stem+" has no editable weapon track. Use the regular pose action.";
+
+      for(auto& [t,item]:items){
+        if(item.value==pose::Pose{})continue;
+        std::shared_ptr<const pose_guide::Sample> sample;
+        auto use=[&](const auto& f){if(f && f->sprite==item.sprite && f->hasRoot)sample=f;};
+        if(item.frame>=0 && item.frame<int(history.frames.size()))use(history.frames[item.frame]);
+        if(!sample)for(const auto& f:history.frames)if(!sample)use(f);
+        if(!sample)for(const auto& f:history.reference)if(!sample)use(f);
+        pose_guide::Sample neutral;
+        if(!data.neutralAt(chr,t,sample.get(),neutral))
+          return "Missing wrist data for "+item.sprite+". Play the move with Animation open.";
+        neutral.sprite=item.sprite;
+        auto links=data.bind(neutral,t,item.mode,history.id);
+        if(links.empty())return item.sprite+" needs a grip. Select Left, Right or Independent on that pose.";
+        auto posed=pose_guide::rotate(neutral,item.value);
+        bool moved=false;
+        for(auto& part:links){
+          wp::Transform change;
+          if(!part.link.delta(posed,change))return "Cannot verify the wrist for "+item.sprite;
+          if(wp::same(change,{}))continue;
+          data.items[part.member].edits[part.bone][t]=change;moved=true;
+        }
+        if(moved)++count;
+      }
+      for(auto& part:data.items){
+        if(part.edits.empty())continue;
+        if(previewParts){previewParts->push_back(std::move(part));continue;}
+        bake::Bytes a,b;std::string why;
+        if(!part.build(a,b,why))return stem+" "+part.part+" failed verification. "+why;
+        auto path="RED/Content/"+part.path;
+        files.push_back({path+".uasset",std::move(a)});
+        files.push_back({path+".uexp",std::move(b)});
+        if(firstClip.empty())firstClip=stem;
+      }
+    }
+    if(!count)return "The chosen grip did not move. Check its hand or use the regular pose action.";
+    return {};
+  }
+
+
+  bool customKeysSeparate(const std::string& chr,const pose::BranchUse& branch);
+  std::string exportLegPose(const SReq& r,const std::string& chr,asw_entity* const ents[2],
+                            const std::string& effect,const ops::Bytes& visual,const std::string& note) {
+    const auto& p=r.posePlan;
+    if(!pak_mount::found() || !ents[r.side] || onNexus(ents[r.side]) || chr.size()!=3 ||
+       chr.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")!=std::string::npos)
+      return "Animation export needs a standard Training fighter.";
+    std::vector<pose::Pose> rows;
+    std::string err;
+    ops::Bytes upper;
+    const bool mechanical=chr=="BED";
+    if(p.keysOnly || p.branchScript){
+      const auto* col=colOf(ents[r.side]);
+      if(mechanical || !col || !col->bodySamples.loaded || col->bodySamples.aliases!=p.bodySamples.aliases ||
+         !pose::branchLayout(ctx(),p) || !effect.empty() || !visual.empty() ||
+         (!p.armAnimation && pose::changesUpper(p)))
+        return "The branch or its animation keys changed. Capture the opening again.";
+      if(auto why=pose::validatePose(p);!why.empty())return why;
+    }
+    if(p.armAnimation){
+      if(chr!=p.fighter || (!effect.empty() || !visual.empty()) ||
+         (r.value!=0 && (r.value<2 || r.value>=362 || pose::legs(p))))
+        return "Use Export body for a combined arm and leg animation.";
+      if(auto why=pose::armKeyError(p);!why.empty())return why;
+      auto lines=ops::lineStarts(ctx(),p.before);
+      for(int i=p.draft.first;i<p.draft.stop;++i)
+        if(!std::binary_search(lines.begin(),lines.end(),p.sprites[i]))
+          return "The arm track changed. Capture the move again.";
+    }
+    if(mechanical && ((r.value!=0 && (r.value<2 || r.value>=362)) || p.weaponCapture ||
+       p.armAnimation || !pose::allowsLegs(p) || !p.strikeSprites.empty() || p.replayCapture ||
+       p.separateSmear || !effect.empty() || !visual.empty()))
+      return "Use machine arm and leg keys on a verified animation.";
+    if(mechanical && r.value>=2 && (!ents[1-r.side] || sideChr(ents[1-r.side]).empty() ||
+       sideChr(ents[1-r.side])==chr))
+      return "Choose a different opponent to preview Bedman? or use Export machine pose.";
+    if(mechanical)if(auto error=pose::validatePose(p);!error.empty())return error;
+    if(p.savedMotion && p.weaponCapture){
+      if(p.original.size()<2 || p.original.back()!=pose::Pose{})return "No release pose at the end of the move.";
+      rows.assign(p.original.begin(),p.original.end()-1);upper=p.before;
+    }else{
+      err=pose::preview(p,rows);
+      if(!err.empty()) return err;
+      if(!mechanical && !p.armAnimation)if(auto why=pose::upperOverlay(ctx(),p,rows,upper);!why.empty())return why;
+    }
+    if(!upper.empty() && r.value>=2)return "Export the complete animation to test both halves together.";
+    const auto readPair=readAnimationFiles;
+    std::string lower=chr;
+    for(auto& ch:lower) if(ch>='A' && ch<='Z') ch+='a'-'A';
+    const std::string root="RED/Content/Chara/"+chr+"/", cost=root+"Costume01/";
+    std::vector<bool> duplicate;
+    if(auto why=pose::checkLegSamples(p,rows,duplicate);!why.empty())return why;
+    std::map<std::string,std::vector<leg_bake::Edit>> tracks;
+    for(size_t i=0;i<rows.size();++i) {
+      const int idx=p.draft.first+int(i);
+      if(idx<0 || idx>=int(p.sprites.size()) || p.sprites[idx]+40>p.before.size()) return "Stale pose range.";
+      const std::string sprite=pose::bodySprite(pose::bodySample(p,ops::cstr(p.before.data()+p.sprites[idx]+4,32)));
+      for(int j=0;j<pose::count;++j) if(rows[i][j]!=p.original[idx][j]) {
+        if(duplicate[i] || (!mechanical && !p.armAnimation && !pose_guide::isLeg(j)))continue;
+        if(mechanical && (j<2 || p.original[idx][j]!=pose::Angles{}))
+          return "Use an unedited arm or leg on the machine.";
+        auto sep=sprite.rfind('_');
+        if(sprite.rfind(lower,0)!=0 || sep==std::string::npos || sep<4 || sep>24 ||
+           sprite.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")!=std::string::npos ||
+           sprite.size()<=sep+1 || sprite.size()>sep+4 || sprite.find_first_not_of("0123456789",sep+1)!=std::string::npos)
+          return "Unsupported animation name "+sprite;
+        int frame=0;for(size_t k=sep+1;k<sprite.size();++k) frame=10*frame+(sprite[k]-'0');
+        const std::string bone=mechanical?wp::machineBones[j].name:"G_"+std::string(pose::bones[j]);
+        tracks[sprite.substr(0,sep)].push_back({bone,frame*5,rows[i][j]});
+      }
+    }
+    if(r.value>=2 && tracks.size()!=1)return "Try one animation clip at a time.";
+    if((tracks.empty() && !p.weaponCapture) || tracks.size()>16) return "Select a shorter range with animation edits.";
+    // Check only on Apply or Export. The draw loop never scans scripts.
+    pose::SampleUse use;
+    use.bodySamples=&p.bodySamples;
+    use.owner=p.state;
+    for(const auto& [clip,edits]:tracks)for(const auto& e:edits)
+      use.targets.insert(pose::sampleId(clip+"_"+std::to_string(e.frame/5)));
+    if(p.keysOnly || p.branchScript){
+      pose::BranchUse branch{use};
+      const auto& script=g_states[r.side];
+      walkCode(script.code,[&](const uint8_t* q,int op,int size){return branch.visit(q,op,size);});
+      if(!branch.other.empty())return "This key also plays in "+branch.other+". Select another sprite.";
+      if(!branch.complete(script.names.size()))return "Could not check every branch. Capture the original move again.";
+      for(const auto& [k,sw]:g_swaps)
+        if(k.first==chr && k.second!=r.state && !branch.separate(ctx(),sw.code))
+          return "An edited move may share this key. Select another sprite.";
+      for(const auto& [k,rs]:g_rswaps)
+        if(k.first==chr && !branch.separate(ctx(),rs.sw.code))
+          return "An edited routine may share this key. Select another sprite.";
+      if(!customKeysSeparate(chr,branch))
+        return "A custom move may share this key. Select another sprite.";
+    }else if(!use.targets.empty())walkCode(g_states[r.side].code,[&](const uint8_t* q,int op,int size){
+      return use.visit(q,op,size);
+    });
+    const auto notice=use.note();
+    auto withNotice=[&](std::string result){
+      if(result.starts_with("Leg preview active.") || result.starts_with("Upper body preview active.") ||
+         result.starts_with("Machine preview active."))result+=notice;
+      return result;
+    };
+    bake::Bytes a,b;
+    bake::Package sk;
+    std::vector<std::string> names;
+    if(!mechanical && (!(readPair(cost+"Mesh/"+lower+"_body_Skeleton",a,b) ||
+        readPair(cost+"Mesh/"+lower+"/"+lower+"_body_Skeleton",a,b)) || !sk.parse(a,b,err) ||
+       !leg_bake::skeleton(sk,names))) return "Couldn't verify the body skeleton. "+err;
+    std::vector<bake::PakFile> files;
+    int handCount=0;std::string firstClip;
+    if(p.weaponCapture){
+      auto error=bakeWeapon(r,chr,rows,files,firstClip,handCount);
+      if(!error.empty())return error;
+    }
+    if(!upper.empty()){
+      const auto path=root+"Common/Data/BBS_"+chr;
+      if(!readPair(path,a,b) || b.size()<60 || !bbscript::instruction_sizes)return "Could not read the fighter script.";
+      auto current=stateBytes(ops::Bytes(b.begin()+52,b.end()-4),r.state);
+      if((!p.weaponCapture && current!=p.before) || !pose::upperOnly(ctx(),current,upper))
+        return "The move includes other script changes. Use the original move with only pose edits.";
+      script_pak::Result result;
+      if(!script_pak::rebuild(b,a,bbscript::instruction_sizes,static_cast<int>(bbscript::opcode::MAX),
+          {{0,r.state,upper}},{},result,err) || result.blocks!=1 || !result.left_out.empty() ||
+          result.uexp.size()<60 || stateBytes(ops::Bytes(result.uexp.begin()+52,result.uexp.end()-4),r.state)!=upper)
+        return "Could not verify the upper body script. "+err;
+      files.push_back({path+".uasset",std::move(result.uasset)});
+      files.push_back({path+".uexp",std::move(result.uexp)});
+    }
+    for(auto& [clip,edits]:tracks) {
+      if(mechanical){
+        // These limbs are two independent meshes. Do not edit the
+        // companion character's humanoid body or emit BBScript rotations.
+        MachinePreview pending;
+        for(int part=0;part<2;++part){
+          std::vector<leg_bake::Edit> keys;
+          for(auto& e:edits){
+            const int slot=wp::machineSlot(e.bone);
+            if(slot<0)return "Unsupported machine joint.";
+            if(slot==part)keys.push_back(e);
+          }
+          if(keys.empty())continue;
+          machine_pose::Source src;
+          if(auto why=src.load(clip,part,readPair,animationCase);!why.empty())return why;
+          if(r.value>=2){
+            if(auto why=pending.add(src,keys);!why.empty())return why;
+            continue;
+          }
+          a=src.anim.uasset;b=src.anim.uexp;
+          if(auto why=wp::isolateLegKeys(src.anim,src.bones,keys,a,b,false);!why.empty())return clip+" "+why;
+          if(auto why=leg_bake::apply(b,src.bones,keys);!why.empty())return clip+" "+why;
+          bake::Package verify;
+          if(!verify.parse(a,b,err) || verify.nameIndex(src.skeleton,false)<0)return "Could not verify "+src.asset+". "+err;
+          files.push_back({src.asset+".uasset",std::move(a)});
+          files.push_back({src.asset+".uexp",std::move(b)});
+        }
+        if(r.value>=2)return withNotice(previewMachine(r,std::move(pending)));
+        continue;
+      }
+      auto path=cost+"Animation/Default/body/"+clip+"_body01";
+      if(!readPair(path,a,b)) return "Body animation unavailable for "+clip;
+      bake::Package anim;
+      if(!anim.parse(a,b,err) || anim.nameIndex(lower+"_body_Skeleton",false)<0)
+        return "Can't verify the animation skeleton for "+clip+". "+err;
+      leg_bake::Stream stream;
+      const std::string prefix="RED/Content/";
+      if(path.rfind(prefix,0)==0)
+        path=prefix+animationCase(anim,"/Game/"+path.substr(prefix.size())).substr(6);
+      bool shared=false;
+      if(auto why=wp::isolateLegKeys(anim,names,edits,a,b,r.value>=2,&shared);!why.empty()){
+        if(!shared || r.value<2)return clip+" "+why;
+        if(p.keysOnly || p.branchScript)return "The live key is shared. Export the pose to isolate it in the package.";
+        const bool summon=chr=="JKO" && p.state=="SummonGhostA" && clip=="jko400";
+        const bool forearms=p.armAnimation && std::all_of(edits.begin(),edits.end(),[](const auto& edit){
+          return edit.bone=="G_lowarm_L" || edit.bone=="G_lowarm_R";
+        });
+        if(p.armAnimation && !forearms && ((!summon && chr!="COS") || pose::legs(p)))return "Shared key. Use Export pose to isolate it.";
+        if(!ents[1-r.side] || sideChr(ents[1-r.side]).empty() || sideChr(ents[1-r.side])==chr)
+          return p.armAnimation?"Shared key. Choose a different opponent for preview or use Export pose.":
+            "Shared key. Choose a different opponent for preview or use Export legs.";
+        wp::BorrowedFrames borrowed;
+        const auto scope=!p.armAnimation?wp::BorrowScope::Legs:
+          forearms?wp::BorrowScope::Forearm:summon?wp::BorrowScope::SummonArm:wp::BorrowScope::ChaosArm;
+        if(auto err=wp::planBorrowed(anim,names,edits,stream,borrowed,scope);!err.empty())return clip+" "+err;
+        return withNotice(previewLeg(r,clip,path,b,b,stream,borrowed));
+      }
+      auto original=r.value>=2?b:bake::Bytes{};
+      if(auto error=leg_bake::apply(b,names,edits,&stream);!error.empty()) return clip+" "+error;
+      if(r.value>=2)return withNotice(previewLeg(r,clip,path,original,b,stream));
+      files.push_back({path+".uasset",std::move(a)});
+      files.push_back({path+".uexp",std::move(b)});
+    }
+    if(!visual.empty()) {
+      const auto path=root+"Common/Data/BBS_"+chr+"EF";
+      script_pak::Result result;
+      if(!readPair(path,a,b) || b.size()<60 || !bbscript::instruction_sizes ||
+         !script_pak::rebuild(b,a,bbscript::instruction_sizes,static_cast<int>(bbscript::opcode::MAX),
+                              {{0,effect,visual}},{},result,err) || !result.left_out.empty() || result.blocks!=1 ||
+         result.uexp.size()<60 || stateBytes(ops::Bytes(result.uexp.begin()+52,result.uexp.end()-4),effect)!=visual)
+        return "Couldn't package the matched streak. "+err;
+      files.push_back({path+".uasset",std::move(result.uasset)});
+      files.push_back({path+".uexp",std::move(result.uexp)});
+    }
+    // Every export is standalone. Keep earlier drafts and game files intact.
+    const auto dir=mod_projects::scripts(g_dir)/"export"/chr/"legs";
+    std::error_code ec;
+    std::filesystem::create_directories(dir,ec);
+    if(ec) return "Can't create the animation export folder.";
+    const auto stem=(tracks.empty()?firstClip:tracks.begin()->first)+"_legs_";
+    for(int version=1;version<=999;++version) {
+      auto dest=dir/(stem+std::to_string(version)+"_P.pak");
+      auto loose=dest; loose.replace_extension();
+      if(std::filesystem::exists(dest,ec) || std::filesystem::exists(loose,ec)) continue;
+      auto temp=dest; temp+=L".writing";
+      if(ec || std::filesystem::exists(temp,ec)) continue;
+      if(!bake::writePak(temp.wstring(),files,err) || !bake::checkPak(temp.wstring(),files,err))
+        return "Animation export failed. "+err;
+      std::filesystem::rename(temp,dest,ec);
+      if(ec) return "Couldn't finish the animation export.";
+      // Keep the cooked asset pair available to the user's own mod project.
+      bool ready=std::filesystem::create_directory(loose,ec);
+      for(const auto& f:files) {
+        if(!ready) break;
+        auto asset=loose/std::filesystem::path(f.name);
+        std::filesystem::create_directories(asset.parent_path(),ec);
+        if(ec) {ready=false;break;}
+        std::ofstream stream(asset,std::ios::binary);
+        stream.write(reinterpret_cast<const char*>(f.data.data()),std::streamsize(f.data.size()));
+        stream.close();
+        ready=bool(stream);
+      }
+      if(!ready) return "Saved "+dest.filename().string()+". Loose asset copy incomplete.";
+      const std::string next=mod_projects::current.load()>0 ?
+        " Check Animations included in Projects, then choose Save and export pak." :
+        " Standalone pak in StriveLabs_scripts/export. No project was open.";
+      if(handCount){
+        auto msg=std::to_string(handCount)+" weapon poses saved with the body. "+dest.filename().string();
+        if(!note.empty())msg+=" "+note;
+        COMBO_LOG("animation export: "+dest.string()+" "+msg);
+        return msg+next+" Restart after installation."+notice;
+      }
+      COMBO_LOG("leg export: "+dest.string()+" "+note);
+      if(p.armAnimation)
+        return "Saved export/"+chr+"/legs/"+dest.filename().string()+". "+
+          (pose::legs(p)?"Upper body and legs included.":"Upper body animation included.")+next+" Restart after installation."+notice;
+      return "Saved export/"+chr+"/legs/"+dest.filename().string()+". "+(upper.empty()?"":"Upper body and legs included. ")+note+" Export only. Live playback unchanged."+next+notice;
+    }
+    return "No free animation export filename.";
+  }
+
+
+  bool forkStreak(const SReq&,const std::string&,UnitCode&,const ops::Change&,ops::Bytes,
+                   const std::string&,ops::Bytes,asw_entity* const[2]);
+  bool usedByCustomState(const std::string& chr,const std::string& target);
+  bool followPose(const SReq& r,const std::string& chr,UnitCode& u,const ops::Change& ch,
+                  const ops::Bytes& out,asw_entity* const ents[2]) {
+    namespace pf=pose::follow;
+    const auto& p=r.posePlan;
+    const bool align=r.value==1;
+    const auto c=ctx();
+    const auto history=pose_guide::history();
+    const bool captured=history.side==r.side && history.move==r.state && history.fighter==chr;
+    const bool package=r.value==-1 && p.weaponCapture;
+    const bool saved=package && p.savedMotion;
+    const bool legs=package || (!align && pose::legs(p));
+    auto done=[&](const std::string& msg) {
+      if(legs) {g_smsg=exportLegPose(r,chr,ents,{},{},msg);return true;}
+      if(!align) {
+        commitUnit(r,chr,u,out,ch.done,ch.sp,ents);
+        auto it=g_swaps.find({chr,r.state});
+        if(it==g_swaps.end() || it->second.code!=out) return false;
+        if(!msg.empty()) g_smsg+=" "+msg;
+      } else g_smsg=msg;
+      return true;
+    };
+    auto skip=[&](const std::string& msg){
+      COMBO_LOG("pose follow: "+chr+" "+p.state+" "+msg);
+      done(msg);
+      return true;
+    };
+    if(p.opening)return skip("Opening applied. Later frames, effects and boxes unchanged.");
+    std::vector<pose::Pose> values=p.original;
+    if(!align && !saved) {
+      std::vector<pose::Pose> draft;
+      if(!pose::preview(p,draft).empty()) return false;
+      std::copy(draft.begin(),draft.end(),values.begin()+p.draft.first);
+    }
+    if(!align && !package) {
+      bool relevant=false;
+      for(size_t i=0;i<values.size();++i) for(int j=1;j<pose::count;++j)
+        if(values[i][j]!=p.original[i][j]) relevant=true;
+      if(!relevant) return false;
+    }
+    const auto spawns=pf::spawns(c,p);
+    if(spawns.size()>8) return skip("Smear unchanged. Too many visual objects.");
+    SReq fx;
+    fx.t=SReq::PoseEdit; fx.side=r.side;
+    UnitCode effect;
+    ops::Bytes base;
+    std::vector<pf::Phase> strip;
+    pf::Spawn spawn;
+    bool ambiguous=false;
+    for(const auto& item:spawns) {
+      const std::string state="obj:"+item.name;
+      UnitCode candidate;
+      std::string why;
+      if(!unitNow(r.side,chr,state,candidate,why) || candidate.kind!=kObjState) continue;
+      auto src=todayBytes(r.side,chr,state,candidate.kind);
+      if(newUnit(chr,state)){
+        const auto source=pf::privateSource(item.name);
+        if(source.empty())continue;
+        src=todayBytes(r.side,chr,"obj:"+source,candidate.kind);
+        if(!pf::renameEffect(source,item.name,src))continue;
+      }
+      auto seq=pf::phases(c,p,item,src);
+      if(seq.empty()) continue;
+      // Distinct attacks can each launch a separate strip. For the new
+      // patterns, consider only objects touched by this edit. Retain the
+      // ambiguity guard if two qualifying objects would need to change.
+      if(seq.front().anchored && std::none_of(seq.begin(),seq.end(),[&](const auto& phase){
+          int k=phase.index;
+          return (align || package)?values[k]!=pose::Pose{}:values[k]!=p.original[k];
+      }))continue;
+      if(!strip.empty()){
+        const int rank=pf::priority(seq.front()),best=pf::priority(strip.front());
+        if(rank==best){ambiguous=true;continue;}
+        if(rank>best)continue;
+        ambiguous=false;
+      }
+      fx.state=state;spawn=item;effect=std::move(candidate);base=std::move(src);strip=std::move(seq);
+    }
+    if(ambiguous)return skip("Smear unchanged. Multiple matching effects.");
+    if(strip.empty()) {
+      if(legs || align || !spawns.empty()) return skip("Smear unchanged. No matching particle strip.");
+      return false;
+    }
+    const bool local=newUnit(chr,fx.state);
+    if(!effect.kept.empty() || (local && (legs || pf::privateSource(spawn.name).empty())) ||
+       (((legs && !package) || !effect.on_copy) && g_swaps.count({chr,fx.state})))
+      return skip("Smear unchanged. Protected effect edits.");
+    const bool shared=sharedVisual(r.side,chr,r.state,spawn.name) || usedByCustomState(chr,spawn.name);
+    bool legOnly=legs && !package;
+    if(legOnly)for(size_t i=0;i<values.size();++i)for(int k=0;k<8;++k)
+      if(values[i][k]!=p.original[i][k])legOnly=false;
+    if(shared && (local || !p.separateSmear || (legs && !legOnly) || align || p.replayCapture || !p.strikeSprites.empty() ||
+       effect.code!=base || g_swaps.count({chr,fx.state}) || r.value!=0))
+      return skip("Smear unchanged. "+spawn.name+(legOnly?" is shared. Enable Copy shared streak on a leg-only draft.":legs?" is shared. This export keeps other moves intact.":
+                  " is shared. Choose Apply in Training and Copy shared streak."));
+    auto flags=flagsNow(r.side,chr,fx.state,effect.kind,effect.code);
+    // A new object stores the full state instead of per-line flags. read()
+    // must reproduce it byte for byte, including every untouched opcode.
+    if(local)flags.assign(ops::lineStarts(c,effect.code).size(),1);
+    std::vector<pf::Transform> old;
+    if(!pf::read(c,base,effect.code,strip,flags,old)) {
+      if(!legs && pose::hasPunchSmear(p)) return false; // previous build verifies its own exact bytes
+      return skip("Smear unchanged. Protected effect edits.");
+    }
+    if(!legs && !captured && pose::hasPunchSmear(p) && effect.code==base) return false;
+    auto next=old;
+    int arm=-1;bool usedPrevious=false;
+    for(size_t i=0;i<strip.size();++i) {
+      const auto& phase=strip[i];
+      const int j=phase.index;
+      const auto& target=values[j];
+      if(!align && !package && target==p.original[j]) continue;
+      if(target==pose::Pose{}) {next[i]={};continue;}
+      std::shared_ptr<const pose_guide::Sample> sample;
+      int first=0;
+      for(int k=0;k<j;++k) first+=p.duration[k];
+      if(phase.timed && !phase.anchored && captured && first+phase.offset<int(history.frames.size())){
+        auto preferred=history.frames[first+phase.offset];
+        if(preferred && preferred->sprite==ops::cstr(p.before.data()+p.sprites[j]+4,32))sample=preferred;
+      }
+      // For a held sprite prefer the settled measurement over its first
+      // sample, which can still be showing the previous sprite.
+      if(!sample && captured) for(int k=(std::min)(first+p.duration[j],int(history.frames.size()))-1;k>=first;--k) {
+        auto cur=history.frames[k];
+        if(cur && cur->sprite==ops::cstr(p.before.data()+p.sprites[j]+4,32)) {sample=cur;break;}
+      }
+      pf::Bounds bounds;
+      if(!pf::limbMesh(chr,phase.particle,bounds,phase.timed))
+        return skip("Smear unchanged. Could not isolate a limb on "+phase.particle+".");
+      if(!sample) {
+        if(!phase.timed && i && target==values[strip[i-1].index] && next[i-1]!=pf::Transform{}) {
+          next[i]=next[i-1];usedPrevious=true;continue;
+        }
+        return skip("Smear unchanged. Capture F"+std::to_string(first+1)+" and use Align smear.");
+      }
+      if(phase.raise){
+        if(!std::isfinite(sample->units) || sample->units<1)return skip("Smear unchanged. Unknown effect scale.");
+        bounds.center.z+=float(phase.raise)/sample->units;
+      }
+      const int choice=pf::sweepChoice(bounds,p.original[j],target,captured?pose::smearMode(history.id):0);
+      auto m=pf::match(*sample,bounds,choice);
+      if(m.arm<0 && phase.timed && !phase.anchored && captured){
+        // The first rendered skeleton can still be the startup pose.
+        // Retry only within this exact held sprite and capture.
+        const int last=(std::min)(first+p.duration[j],int(history.frames.size()))-1;
+        for(int k=last;k>first+phase.offset;--k){
+          auto cur=history.frames[k];
+          if(!cur || cur->sprite!=sample->sprite)continue;
+          auto retry=pf::match(*cur,bounds,choice);
+          if(retry.arm>=0){m=retry;sample=cur;break;}
+        }
+      }
+      auto coords=[](float x,float y){return std::to_string(std::lround(x))+","+std::to_string(std::lround(y));};
+      COMBO_LOG("pose follow: "+phase.particle+" "+bounds.tag+" center "+coords(bounds.center.x,bounds.center.z)+
+                " limb distances L,R "+coords(m.left,m.right)+" arm "+std::to_string(m.arm)+
+                " shoulder "+coords(m.shoulder.x,m.shoulder.y)+" hand "+coords(m.hand.x,m.hand.y));
+      if(m.arm<0 || (arm>=0 && arm!=m.arm)) return skip("Smear unchanged. No clear limb match.");
+      arm=m.arm;
+      const auto& prev=p.original[j];
+      if(!align && !package && (arm>=8 ?
+        target[arm]==prev[arm] && target[arm+2]==prev[arm+2] && target[arm+4]==prev[arm+4] :
+        target[1]==prev[1] && target[arm-2]==prev[arm-2] && target[arm]==prev[arm] && target[arm+2]==prev[arm+2])) continue;
+      if(!pf::project(*sample,arm,target,next[i])) return skip("Smear unchanged. Unusable limb projection.");
+      // Apply the rotation about the authored object origin. The
+      // existing script already adds the original vertical offset.
+      if(phase.raise){
+        const double theta=next[i].a/57295.779513;
+        next[i].x-=int(std::lround(phase.raise*std::sin(theta)));
+        next[i].y+=int(std::lround(phase.raise*(std::cos(theta)-1)));
+      }
+      COMBO_LOG("pose follow: "+phase.particle+" XY "+coords(float(next[i].x),float(next[i].y))+" angle "+std::to_string(next[i].a));
+    }
+    auto edit=pf::replace(c,strip,old,next);
+    if(!edit.err.empty()) return skip(edit.err);
+    if(package && edit.sp.empty() && effect.code!=base){
+      g_smsg=exportLegPose(r,chr,ents,spawn.name,effect.code,"Included the applied smear.");
+      return true;
+    }
+    if(edit.sp.empty()) return skip(arm<0?"Smear unchanged.":"No change needed for the matched limb.");
+    auto after=ops::applied(effect.code,edit.sp);
+    if(after.empty() || after.size()>kMaxCode || !codeWalks(after)) return skip("Smear unchanged. Invalid effect script.");
+    if(shared){
+      if(!forkStreak(r,chr,u,legOnly?ops::Change{}:ch,legOnly?u.code:out,spawn.name,std::move(after),ents))
+        g_smsg="Draft kept. Could not isolate "+spawn.name+" safely.";
+      return true;
+    }
+    if(legs) {
+      g_smsg=exportLegPose(r,chr,ents,spawn.name,after,usedPrevious?"Included the smear with the previous angle.":"Included the matched smear.");
+      return true;
+    }
+    if(!done({})) return true;
+    auto prefix=align?std::string():g_smsg+" ";
+    const bool reset=std::all_of(next.begin(),next.end(),[](auto t){return t==pf::Transform{};});
+    std::string msg=reset?"Restored original smear.":arm==4?"Smear follows left arm.":arm==5?"Smear follows right arm.":
+      arm==8?"Smear follows left leg.":arm==9?"Smear follows right leg.":"Updated smear.";
+    if(usedPrevious) msg+=" Held through uncaptured frames.";
+    commitUnit(fx,chr,effect,std::move(after),msg,edit.sp,ents);
+    g_smsg=prefix+g_smsg;
+    COMBO_LOG("pose follow: "+g_smsg);
+    return true;
+  }
+
+  std::string armReplay(const SReq& r,const std::string& chr,bool* prepared=nullptr){
+    if(prepared)*prepared=false;
+    const auto& p=r.posePlan;
+    if(!p.savedMotion || !p.weaponCapture || p.original.size()<2 || p.original.back()!=pose::Pose{} ||
+       p.original.size()!=p.sprites.size() || p.draft.first!=0 || legActive || !g_open ||
+       r.side<0 || r.side>1 || !combo_trials::trainingMode() || combo_trials::stockFight())
+      return "Apply the pose first, then preview in Training.";
+    weaponReplay.reset();grip.reset();
+    WeaponReplay next;
+    next.side=r.side;next.fighter=chr;next.state=r.state;next.code=p.before;
+    next.revision=gripRevision.load();next.project=mod_projects::current.load();
+    std::vector<WeaponData> parts;
+    std::vector<pose::Pose> rows(p.original.begin(),p.original.end()-1);
+    std::vector<bake::PakFile> unused;std::string first;int count=0;
+    auto why=bakeWeapon(r,chr,rows,unused,first,count,&parts);
+    if(!why.empty())return why;
+    for(const auto& part:parts){
+      TrainingLeg clip;
+      if(!part.planReplay(clip))return "This motion needs new weapon keys. Use Export with weapon.";
+      next.clips.push_back(std::move(clip));
+    }
+    weaponReplay=std::move(next);
+    if(prepared)*prepared=true;
+    return "Checking weapon clips...";
+  }
+
+  bool liveTauntSetup(const ops::Ctx& c,const std::string& chr,int side);
   void lineEdit(const SReq& r, const std::string& chr, asw_entity* const ents[2]) {
     auto fail = [&](const std::string& why) { refuse(r, chr, why); };
     UnitCode u;
@@ -2927,10 +4821,105 @@ namespace {
     else if (r.t == SReq::Remove) ch = ops::removeLine(c, u.code, off);
     else if (r.t == SReq::Replace) ch = ops::replaceLine(c, u.code, off, r.value, known);
     else if (r.t == SReq::Name) ch = ops::renameLabel(c, u.code, off, r.text);
-    else if (r.t == SReq::Paste) ch = ops::pasteLines(c, u.code, off, r.text);
+    else if (r.t == SReq::Paste) {
+      if(r.value==1 && (u.kind!=kMove || u.code!=r.posePlan.before || off>u.code.size() ||
+          u.code.size()-off<40 || ops::rd(u.code.data()+off)!=2)){
+        fail("Move changed. Select the sprite again.");return;
+      }
+      ch=ops::pasteLines(c,u.code,off,r.text);
+      if(r.value==1 && ch.err.empty() && !ch.sp.empty()){
+        auto& add=ch.sp[0].add;
+        const auto at=ch.sp[0].at;
+        if(add.empty() || at>u.code.size() || (u.code.size()-at>=4 && (ops::rd(u.code.data()+at)==27 ||
+           (u.code.size()-at>=add.size() && std::equal(add.begin(),add.end(),u.code.begin()+at))))){
+          fail("This sprite already starts with a jump or the same link.");return;
+        }
+        ch.done="Linked "+r.state+" to "+r.posePlan.state+". Undo removes the link.";
+      }
+    }
+    else if (r.t == SReq::ExRotation) {
+      if((u.kind!=kMove && u.kind!=kRoutine) || u.kind!=r.value || !g_open || !combo_trials::trainingMode() || combo_trials::stockFight() ||
+         onNexus(ents[r.side]) || r.field!=mod_projects::current.load()){
+        fail("The project or Training session changed. Reopen EX channels.");return;
+      }
+      // unitNow temporarily strips individual value edits into u.kept. Build
+      // the replacement line from live bytes so that any manual timing fields
+      // survive the splice. commitUnit reapplies edits to all other lines.
+      const auto live=unitBytes(u.start);
+      if(live.size()!=u.code.size() || live.size()<40 || (ops::rd(live.data())==0)!=(u.kind==kMove)){
+        fail("The script changed. Reopen EX channels.");return;
+      }
+      ch=pose::ex::edit(c,r.exRotation,chr,r.state,copyVer(chr),live);
+    }
+    else if (r.t == SReq::PoseEdit) {
+      const auto& p=r.posePlan;
+      if (u.kind!=kMove || p.fighter!=chr || p.state!=r.state || p.version!=copyVer(chr) ||
+          p.before.size()!=u.code.size() || p.before!=unitBytes(u.start)) {
+        fail("Move changed. Reopen Pose."); return;
+      }
+      if(pose::usesTauntSetup(p) && !p.armAnimation && !pose::legs(p) && !liveTauntSetup(c,chr,r.side)){
+        fail("The shared taunt setup changed. Restore the original routine before editing this opening.");return;
+      }
+      if(p.armAnimation){
+        if(r.value>=2)clearStill();
+        g_smsg=exportLegPose(r,chr,ents,{},{},r.value==0?"Upper body animation included.":"");
+        COMBO_LOG("arm animation: "+g_smsg);return;
+      }
+      if(p.opening && chr!="BED"){
+        const bool lower=pose::legs(p);
+        if(!p.strikeSprites.empty() || p.weaponCapture || p.separateSmear || (r.value!=0 && !(lower && r.value>=2)) ||
+           (lower && (!p.checkedTail || pose::changesUpper(p)))){
+          fail("Use upper body or verified leg keys separately for this opening.");return;
+        }
+        if(lower){
+          if(r.value>=2)clearStill();
+          g_smsg=exportLegPose(r,chr,ents,{},{},{});COMBO_LOG("opening leg: "+g_smsg);return;
+        }
+      }
+      if(chr=="BED"){
+        if(r.value>=2)clearStill();
+        g_smsg=exportLegPose(r,chr,ents,{},{},"Machine animation. Add it in Projects and restart after installing.");
+        COMBO_LOG("machine animation: "+g_smsg);return;
+      }
+      if(r.value==-2){g_smsg=armReplay(r,chr);COMBO_LOG("weapon replay: "+g_smsg);return;}
+      if(r.value==-1 && p.weaponCapture){
+        if(!followPose(r,chr,u,ch,{},ents))g_smsg=exportLegPose(r,chr,ents,{},{},"Smear unchanged.");
+        COMBO_LOG("animation request: "+g_smsg);return;
+      }
+      if(r.value>=2) { clearStill();g_smsg=exportLegPose(r,chr,ents,{},{},{}); COMBO_LOG("training leg: "+g_smsg);return; }
+      if (r.value!=1) ch=pose::edit(c,p);
+    }
+    else if (r.t == SReq::Transfer) {
+      const auto& p = r.plan;
+      const bool whole = p.mask == transfer::Entire;
+      if (u.kind != kMove || p.fighter != chr || p.state != r.state || p.version != copyVer(chr) ||
+          p.before.size() != u.code.size() || p.before != unitBytes(u.start)) {
+        fail("Move changed since preview. Open Paste move again."); return;
+      }
+      if (p.after.size() < 40 || p.after.size() > kMaxCode || !codeWalks(p.after) ||
+          std::memcmp(p.after.data(),p.before.data(),36) || i32(p.after.data()) != 0 ||
+          cstr(p.after.data()+4,32) != r.state || i32(p.after.data()+p.after.size()-4) != 1 ||
+          (!whole && p.before.size()!=p.after.size())) { fail("Invalid move copy."); return; }
+      if (whole) {
+        const auto warn = shapeNote(p.before,p.after);
+        if (!warn.empty()) { fail("Can't paste this move."+warn); return; }
+        ch.sp.push_back({36,p.before.size()-40,ops::Bytes(p.after.begin()+36,p.after.end()-4)});
+      } else {
+        // Keep unrelated per-line edits. Commit the live version of each
+        // changed instruction so its other fields keep their current values.
+        const auto lines = ops::lineStarts(c,p.before);
+        for (size_t i=1;i<lines.size();++i) {
+          const size_t at=lines[i], end=i+1<lines.size()?lines[i+1]:p.before.size();
+          if (std::equal(p.before.begin()+at,p.before.begin()+end,p.after.begin()+at)) continue;
+          if (ops::rd(p.before.data()+at)!=ops::rd(p.after.data()+at)) { fail("Unexpected instruction change."); return; }
+          ch.sp.push_back({at,end-at,ops::Bytes(p.after.begin()+at,p.after.begin()+end)});
+        }
+      }
+      ch.done = std::string(whole ? "Replaced script" : "Applied move values") + " from " + p.source + " to " + r.state + ".";
+    }
     else return;
     if (!ch.err.empty()) { fail(ch.err); return; }
-    if (ch.sp.empty()) return;
+    if (ch.sp.empty() && !(r.t==SReq::PoseEdit && r.value==1)) return;
     if (off + 36 <= u.code.size() && ops::rd(u.code.data() + off) == 11 && (r.t == SReq::Name || r.t == SReq::Remove || r.t == SReq::Replace)) {
       const std::string label = cstr(u.code.data() + off + 4, 32);
       int in_file = 0, here = 0;
@@ -2946,6 +4935,51 @@ namespace {
     std::vector<uint8_t> out = ops::applied(u.code, ch.sp);
     if (out.size() < 8 || out.size() > kMaxCode) { fail("Not changed: the result would be " + std::string(out.size() < 8 ? "empty" : "bigger than 1 MB, the most the editor reads or writes for one move or routine") + "."); return; }
     COMBO_LOG("script & boxes: " + chr + " " + r.state + ": " + ch.done + " (" + std::to_string(u.code.size()) + " -> " + std::to_string(out.size()) + " bytes)");
+    // Both commits belong to this request's single Undo snapshot. Check the
+    // effect before changing either unit and protect manual effect scripts.
+    if (r.t==SReq::PoseEdit && followPose(r,chr,u,ch,out,ents)) return;
+    if (r.t==SReq::PoseEdit && r.value!=1 && pose::legs(r.posePlan)) {
+      fail("Leg export unavailable. Pose unchanged.");return;
+    }
+    if (r.t==SReq::PoseEdit && pose::hasPunchSmear(r.posePlan)) {
+      const bool align=r.value==1;
+      pose::smear::Pair prior{},target{};
+      const bool supported=pose::smear::angles(c,r.posePlan,align,prior,target);
+      if (align || !supported || prior!=target) {
+        SReq fx;
+        fx.t=SReq::PoseEdit; fx.side=r.side; fx.state=pose::smear::object;
+        UnitCode effect;
+        ops::Change sync;
+        ops::Bytes after;
+        if (!supported) sync.err="5P smear unchanged. Check the punch sprites and timing.";
+        else if (!unitNow(r.side,chr,fx.state,effect,why) || effect.kind!=kObjState)
+          sync.err="Play 5P once, then use Align smear.";
+        else if (!effect.kept.empty() || newUnit(chr,fx.state) ||
+                 (!effect.on_copy && g_swaps.count({chr,fx.state})))
+          sync.err="5P smear unchanged. An existing effect edit is protected.";
+        else {
+          sync=pose::smear::edit(c,todayBytes(r.side,chr,fx.state,effect.kind),effect.code,prior,target);
+          if (!sync.sp.empty()) {
+            after=ops::applied(effect.code,sync.sp);
+            if (after.empty() || after.size()>kMaxCode || !codeWalks(after))
+              sync.err="5P smear unchanged. The effect could not be validated.";
+          }
+        }
+        if (!align) {
+          commitUnit(r,chr,u,out,ch.done,ch.sp,ents);
+          auto it=g_swaps.find({chr,r.state});
+          if(it==g_swaps.end() || it->second.code!=out) return;
+        }
+        const std::string prefix=align?std::string():g_smsg+" ";
+        if (!sync.err.empty() || sync.sp.empty()) g_smsg=prefix+(sync.err.empty()?sync.done:sync.err);
+        else {
+          commitUnit(fx,chr,effect,std::move(after),sync.done,sync.sp,ents);
+          g_smsg=prefix+g_smsg;
+        }
+        COMBO_LOG("script & boxes: 5P smear: "+g_smsg);
+        return;
+      }
+    }
     commitUnit(r, chr, u, std::move(out), ch.done, ch.sp, ents);
   }
   void patchUnit(const SReq& r, const std::string& chr, int at, const std::vector<uint8_t>& bytes, const std::string& done, asw_entity* const ents[2]) {
@@ -3027,11 +5061,16 @@ namespace {
     }
     return out;
   }
-  void versionRequest(const SReq& r, const std::string& chr, int kind, asw_entity* const ents[2]) {
+  int g_file_extra = 0;
+  std::vector<std::pair<std::string, std::string>> fileBlocks(const std::string& text);
+  bool unitExists(int side, const std::string& chr, const std::string& key);
+  bool takeNew(const std::string& chr, const std::string& key, const std::string& text, const std::string& stem, std::string& err);
+  void versionRequestBody(const SReq& r, const std::string& chr, int kind, asw_entity* const ents[2]) {
     const std::string name = objName(sharedName(r.state));
     const bool routine = routineKind(kind);
     const bool file = r.folder.rfind("file:", 0) == 0;
     const std::string stem = file ? r.folder.substr(5) : std::string();
+    if (r.folder.empty() && newUnit(chr, r.state)) { g_smsg = name + " is new: there is no game's own to go back to. Load its file again to get the file's lines back."; return; }
     if (r.folder.empty()) {
       if (routine) {
         for (auto it = g_sedits.begin(); it != g_sedits.end();) {
@@ -3054,8 +5093,18 @@ namespace {
       std::ifstream in(f, std::ios::binary);
       std::stringstream ss;
       ss << in.rdbuf();
+      const std::string text = ss.str();
       if (!in) err = "couldn't read " + stem + ".bbs";
-      else if (assemble(ss.str(), name, routine, code, err, &file_lines) && !routine && cstr(code.data() + 4, 32) != name) err = "the file is " + cstr(code.data() + 4, 32) + ", not " + name;
+      else if (assemble(text, name, routine, code, err, &file_lines) && !routine && cstr(code.data() + 4, 32) != name) err = "the file is " + cstr(code.data() + 4, 32) + ", not " + name;
+      const auto ef = g_ef.find(chr);
+      const bool script_known = isObj(r.state) ? ef != g_ef.end() && !ef->second.files.empty() : r.side >= 0 && r.side < 2 && g_states[r.side].buf && !g_states[r.side].names.empty();
+      if (err.empty() && !isShared(r.state) && chr != "CMN" && script_known)
+        for (const auto& [bn, bt] : fileBlocks(text)) {
+          const std::string key = (isObj(r.state) ? std::string(kObjectPrefix) : std::string()) + bn;
+          std::string no;
+          if (bn.empty() || key == r.state || unitExists(r.side, chr, key) || newHeld(chr, key)) continue;
+          if (takeNew(chr, key, bt, stem, no)) g_file_extra++;
+        }
     } else {
       for (const VerFile& f : filesOfKind(chr, kind)) if (f.folder == r.folder) code = routine ? routineBytes(f.payload, name) : stateBytes(f.payload, name);
       if (code.empty()) err = "version " + verLabel(r.folder) + " has no " + kindWord(kind) + " " + name + " (or its script couldn't be read)";
@@ -3066,6 +5115,11 @@ namespace {
     }
     const std::string warn = shapeNote(todayBytes(r.side, chr, r.state, kind), code, file && !file_lines.empty() ? &file_lines : nullptr);
     const std::string from = file ? stem + ".bbs" : "version " + verLabel(r.folder);
+    if (newUnit(chr, r.state)) {
+      if (cstr(code.data() + 4, 32) != name) { refuse(r, chr, from + ": the block there is " + cstr(code.data() + 4, 32) + ", not " + name + "."); return; }
+      commitNew(r, chr, std::move(code), "Loaded " + from + " as " + name + ".", false);
+      return;
+    }
     if (!routine) {
       Swap sw;
       sw.folder = r.folder;
@@ -3095,8 +5149,455 @@ namespace {
       g_smsg = "Loaded " + from + " as the " + kindWord(kind) + " " + name + "." + wait + roundNote(kind, r.state) + warn;
     }
   }
-  struct NewUnit { std::string stem; std::vector<uint8_t> code; bool routine = false; };
+  void versionRequest(const SReq& r, const std::string& chr, int kind, asw_entity* const ents[2]) {
+    g_file_extra = 0;
+    versionRequestBody(r, chr, kind, ents);
+    if (!g_file_extra) return;
+    const std::string more = std::to_string(g_file_extra) + (g_file_extra == 1 ? " new block" : " new blocks") + " from the file " + (g_file_extra == 1 ? "was" : "were") + " added" + (g_smsg.rfind("Loaded", 0) == 0 ? " too" : "") + " (the \"new\" count says whether " + (g_file_extra == 1 ? "it is" : "they are") + " in the running game).";
+    g_smsg += " " + more;
+    COMBO_LOG("script & boxes: " + chr + " " + r.state + ": " + more);
+    g_file_extra = 0;
+  }
+  struct NewUnit { std::string stem; std::vector<uint8_t> code; bool routine = false; bool edited = false; };
   std::map<std::pair<std::string, std::string>, NewUnit> g_new_units;
+  // A cached routine can still be present in memory after its table was
+  // repointed. Verify the entry the game resolves and reject pre/post hooks.
+  bool liveTauntSetup(const ops::Ctx& c,const std::string& chr,int side){
+    const auto& routines=g_states[side].routines;
+    for(const auto* suffix:{""," (pre)"," (post)"}){
+      const auto name=std::string(pose::tauntSetup)+suffix;
+      if(std::find(routines.begin(),routines.end(),name)!=routines.end() ||
+         g_rswaps.count({chr,name}) || g_rswaps.count({"CMN",name}) ||
+         g_new_units.count({chr,name}) || g_new_units.count({"CMN",name}) ||
+         g_risc_rswaps.count(name))return false;
+    }
+    CommonNow common;
+    std::string reason;
+    if(!commonNow(asw_engine::get(),common,reason))return false;
+    const auto* setup=sharedStart(pose::tauntSetup);
+    if(!setup || !pose::safeTauntSetup(c,unitBytes(setup)))return false;
+    int definitions=0;
+    bool active=false;
+    walkCode(common.code,[&](const uint8_t* q,int op,int size){
+      if((op==15 || op==77 || op==78 || op==8) && size>=36 && cstr(q+4,32)==pose::tauntSetup){
+        ++definitions;
+        if(op==15 && q==setup)active=true;
+      }
+      return true;
+    });
+    if(!active || definitions!=1)return false;
+    const auto offset=static_cast<uint64_t>(setup-common.code);
+    int entries=0;
+    for(int j=0;j<common.n;++j){
+      const auto value=u32(common.arr+static_cast<size_t>(j)*24+0x10);
+      if(value==offset || value==offset+36)++entries;
+    }
+    return entries==1;
+  }
+  bool customKeysSeparate(const std::string& chr,const pose::BranchUse& branch){
+    for(const auto& [key,unit]:g_new_units)
+      if(key.first==chr && !branch.separate(ctx(),unit.code))return false;
+    return true;
+  }
+  bool gameHas(const std::string& chr, const std::string& key) {
+    const std::string name = objName(key);
+    const auto in = [&](const States& f) { return std::find(f.names.begin(), f.names.end(), name) != f.names.end() || std::find(f.routines.begin(), f.routines.end(), name) != f.routines.end(); };
+    if (isObj(key)) {
+      const auto it = g_ef.find(chr);
+      if (it == g_ef.end()) return false;
+      for (const States& f : it->second.files) if (in(f)) return true;
+      return false;
+    }
+    asw_engine* engine = asw_engine::get();
+    for (int i = 0; i < 2; i++) {
+      asw_entity* e = engine ? engine->players[i].entity : nullptr;
+      if (e && sideChr(e) == chr && in(g_states[i])) return true;
+    }
+    return false;
+  }
+  bool newHeld(const std::string& chr, const std::string& state) { return g_new_units.count({chr, state}) != 0; }
+  bool newUnit(const std::string& chr, const std::string& state) { return g_new_units.count({chr, state}) != 0 && !gameHas(chr, state); }
+  bool newRoutine(const std::string& chr, const std::string& state) {
+    const auto it = g_new_units.find({chr, state});
+    return it != g_new_units.end() && it->second.routine;
+  }
+  const uint8_t* newCode(const std::string& chr, const std::string& state) {
+    const auto it = g_new_units.find({chr, state});
+    return it != g_new_units.end() && it->second.code.size() >= 40 && !gameHas(chr, state) ? it->second.code.data() : nullptr;
+  }
+  struct LiveAdd { std::string chr, key; const uint8_t* holder = nullptr; const uint8_t* file = nullptr; size_t slot = 0; uint32_t hash = 0, ours = 0; const uint8_t* block = nullptr; bool said = false; };
+  std::vector<LiveAdd> g_live;
+  std::map<std::pair<std::string, std::string>, std::string> g_live_note;
+  std::map<std::pair<std::string, std::string>, ULONGLONG> g_live_wait;
+  std::set<const uint8_t*> g_live_rescan;
+  ULONGLONG g_live_tried = 0;
+  bool liveBlockOf(const std::string& chr, const std::string& key, const uint8_t* p) {
+    if (!p || !newUnit(chr, key)) return false;
+    for (const LiveAdd& r : g_live) if (r.chr == chr && r.key == key && r.block == p) return true;
+    return false;
+  }
+  const uint8_t* liveStartIn(const uint8_t* file, const std::string& name) {
+    if (!file) return nullptr;
+    for (const LiveAdd& r : g_live) if (r.file == file && objName(r.key) == name) return r.block;
+    return nullptr;
+  }
+  std::map<const uint8_t*, std::map<uint32_t, std::vector<uint32_t>>> g_live_starts;
+  constexpr size_t kStateList = 0x20, kRoutineList = 0x30;
+  uint32_t nameHash(const std::string& s) {
+    uint32_t h = 0;
+    for (const char ch : s) h = h * 137u + static_cast<uint32_t>(static_cast<int>(ch >= 'A' && ch <= 'Z' ? ch + 32 : ch));
+    return h;
+  }
+  uint32_t rowHash(const uint8_t* p) {
+    std::string s;
+    for (size_t k = 0; k < 64 && p[k] && p[k] != '\r' && p[k] != '\n'; k++) s += static_cast<char>(p[k]);
+    return nameHash(s);
+  }
+  struct LiveTable { const uint8_t* file = nullptr; const uint8_t* code = nullptr; uint8_t* table = nullptr; uint8_t* arr = nullptr; int n = 0, cap = 0; uint64_t vt = 0; int skip = 0; };
+  uint64_t u64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
+  bool liveShape(const uint8_t* holder, size_t slot, LiveTable& t, std::string& why) {
+    if (!holder || !readable(holder, 0x58)) { why = "the script isn't there"; return false; }
+    t.file = *reinterpret_cast<const uint8_t* const*>(holder);
+    t.code = *reinterpret_cast<const uint8_t* const*>(holder + 8);
+    if (!quickScript(t.file)) { why = "the script isn't loaded"; return false; }
+    if (t.code != t.file + 4 + static_cast<size_t>(u32(t.file)) * 36) { why = "the script isn't laid out as expected"; return false; }
+    t.table = *reinterpret_cast<uint8_t* const*>(holder + slot);
+    if (!t.table || !writable(t.table, 0x18)) { why = "the game's list isn't there"; return false; }
+    t.arr = *reinterpret_cast<uint8_t* const*>(t.table + 8);
+    t.n = i32(t.table + 0x10);
+    t.cap = i32(t.table + 0x14);
+    if (t.n < 1 || t.cap < t.n || t.cap > 100000 || !t.arr || !writable(t.arr, static_cast<size_t>(t.cap) * 24)) { why = "the game's list isn't laid out as expected"; return false; }
+    t.vt = u64(t.arr);
+    const uintptr_t exe = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    if (t.vt < exe || t.vt >= exeEnd()) { why = "the game's list entries aren't the kind expected"; return false; }
+    uint32_t last = 0;
+    for (int j = 0; j < t.n; j++) {
+      const uint8_t* e = t.arr + static_cast<size_t>(j) * 24;
+      const uint32_t h = u32(e + 8);
+      if (u64(e) != t.vt || h < last) { why = "the game's list isn't in the order expected"; return false; }
+      last = h;
+    }
+    return true;
+  }
+  int liveFind(const LiveTable& t, uint32_t hash, uint32_t offset, bool any) {
+    int lo = 0, hi = t.n;
+    while (lo < hi) {
+      const int mid = (lo + hi) / 2;
+      if (u32(t.arr + static_cast<size_t>(mid) * 24 + 8) < hash) lo = mid + 1; else hi = mid;
+    }
+    for (int j = lo; j < t.n && u32(t.arr + static_cast<size_t>(j) * 24 + 8) == hash; j++)
+      if (any || u32(t.arr + static_cast<size_t>(j) * 24 + 0x10) == offset) return j;
+    return -1;
+  }
+  bool liveTable(const uint8_t* holder, size_t slot, LiveTable& t, std::string& why) {
+    if (!liveShape(holder, slot, t, why)) return false;
+    int ours = 0;
+    for (int j = 0; j < t.n; j++) if (oursAt(t.file, t.code + u32(t.arr + static_cast<size_t>(j) * 24 + 0x10))) ours++;
+    if (slot == kStateList) {
+      const uint32_t count = u32(t.file);
+      if (static_cast<uint32_t>(t.n) < count || static_cast<uint32_t>(t.n) > count + static_cast<uint32_t>(ours)) { why = "the game's move list has " + std::to_string(t.n) + " entries for a script of " + std::to_string(count) + " states"; return false; }
+      for (uint32_t k = 0; k < count; k++) {
+        const uint8_t* row = t.file + 4 + static_cast<size_t>(k) * 36;
+        const std::string name = cstr(row, 32);
+        const uint32_t h = rowHash(row);
+        bool found = liveFind(t, h, u32(row + 32), false) >= 0;
+        if (!found) {
+          const int j = liveFind(t, h, 0, true);
+          found = j >= 0 && (oursAt(t.file, t.code + u32(row + 32)) || oursAt(t.file, t.code + u32(t.arr + static_cast<size_t>(j) * 24 + 0x10)));
+        }
+        if (!found) { why = "the game's move list has no entry that fits " + name; return false; }
+      }
+      return true;
+    }
+    const bool walked = g_live_starts.count(t.file) != 0;
+    std::map<uint32_t, std::vector<uint32_t>>& starts = g_live_starts[t.file];
+    if (!walked)
+      walkCode(t.code, [&](const uint8_t* q, int op, int size) {
+        if (op == 15 && size >= 36) starts[nameHash(cstr(q + 4, 32))].push_back(static_cast<uint32_t>(q - t.code));
+        return true;
+      });
+    int at = 0, after = 0;
+    for (int j = 0; j < t.n; j++) {
+      const uint8_t* e = t.arr + static_cast<size_t>(j) * 24;
+      const uint32_t v = u32(e + 0x10);
+      if (oursAt(t.file, t.code + v)) continue;
+      const auto s = starts.find(u32(e + 8));
+      if (s == starts.end()) { why = "the game's routine list has an entry that fits no routine of the script"; return false; }
+      if (std::find(s->second.begin(), s->second.end(), v) != s->second.end()) at++;
+      else if (v >= 36 && std::find(s->second.begin(), s->second.end(), v - 36) != s->second.end()) after++;
+      else { why = "the game's routine list has an entry that doesn't point at its routine"; return false; }
+    }
+    if (at && after) { why = "the game's routine list points at its routines in two ways"; return false; }
+    if (!at && !after) { why = "the game's routine list has no entry of the game's own left to go by"; return false; }
+    t.skip = after ? 36 : 0;
+    return true;
+  }
+  void liveMoved(const uint8_t* file, const uint8_t* old, int n, uint8_t* neu, int pos, int by) {
+    const uint8_t* const end = old + static_cast<size_t>(n) * 24;
+    auto fix = [&](uint32_t*& entry) {
+      const uint8_t* p = reinterpret_cast<const uint8_t*>(entry);
+      if (p < old || p >= end) return;
+      const size_t idx = static_cast<size_t>(p - old) / 24, rem = static_cast<size_t>(p - old) % 24;
+      const size_t now = by > 0 ? idx + (idx >= static_cast<size_t>(pos) ? 1 : 0) : idx - (idx > static_cast<size_t>(pos) ? 1 : 0);
+      entry = reinterpret_cast<uint32_t*>(neu + now * 24 + rem);
+    };
+    for (auto& [k, sw] : g_swaps) for (auto& a : sw.at) fix(a.entry);
+    auto routines = [&](RSwap& r) {
+      for (auto& a : r.sw.at) fix(a.entry);
+      for (RPlace& p : r.places) if (p.arr == old) { p.arr = neu; p.n = n + by; }
+    };
+    for (auto& [k, r] : g_rswaps) routines(r);
+    for (auto& [k, r] : g_risc_rswaps) routines(r);
+    for (Stuck& s : g_stuck) {
+      fix(s.at.entry);
+      if (s.place.arr == old) { s.place.arr = neu; s.place.n = n + by; }
+    }
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(old), hi = reinterpret_cast<uintptr_t>(end);
+    for (auto& [buf, copies] : g_table_copies)
+      for (TableCopy& tc : copies)
+        if (tc.base < hi && lo < tc.base + tc.size) {
+          tc.base = reinterpret_cast<uintptr_t>(neu) + 0x10;
+          tc.size = n + by > 1 ? static_cast<size_t>(n + by - 1) * 24 + 16 - 0x10 : 0;
+        }
+    if (neu == old) return;
+    if (const auto it = g_table_scans.find(file); it != g_table_scans.end()) {
+      g_scan_orphans.push_back(std::move(it->second));
+      g_table_scans.erase(it);
+      g_live_rescan.insert(file);
+    }
+  }
+  bool liveInsert(LiveTable& t, uint32_t hash, uint32_t offset, std::string& why) {
+    int pos = 0;
+    while (pos < t.n && u32(t.arr + static_cast<size_t>(pos) * 24 + 8) < hash) pos++;
+    uint8_t entry[24] = {};
+    std::memcpy(entry, &t.vt, 8);
+    std::memcpy(entry + 8, &hash, 4);
+    std::memcpy(entry + 0x10, &offset, 4);
+    if (t.n < t.cap) {
+      std::memmove(t.arr + static_cast<size_t>(pos + 1) * 24, t.arr + static_cast<size_t>(pos) * 24, static_cast<size_t>(t.n - pos) * 24);
+      std::memcpy(t.arr + static_cast<size_t>(pos) * 24, entry, 24);
+      const int n = t.n + 1;
+      std::memcpy(t.table + 0x10, &n, 4);
+      liveMoved(t.file, t.arr, t.n, t.arr, pos, 1);
+      t.n = n;
+      return true;
+    }
+    if (!RC::Unreal::GMalloc || !*RC::Unreal::GMalloc) { why = "the game's allocator wasn't found"; return false; }
+    const int cap = t.n + 32;
+    uint8_t* neu = static_cast<uint8_t*>((*RC::Unreal::GMalloc)->Malloc(static_cast<size_t>(cap) * 24));
+    if (!neu) { why = "the game gave no memory for a longer list"; return false; }
+    std::memset(neu, 0, static_cast<size_t>(cap) * 24);
+    for (int j = 0; j < cap; j++) std::memcpy(neu + static_cast<size_t>(j) * 24, &t.vt, 8);
+    std::memcpy(neu, t.arr, static_cast<size_t>(pos) * 24);
+    std::memcpy(neu + static_cast<size_t>(pos) * 24, entry, 24);
+    std::memcpy(neu + static_cast<size_t>(pos + 1) * 24, t.arr + static_cast<size_t>(pos) * 24, static_cast<size_t>(t.n - pos) * 24);
+    uint8_t* old = t.arr;
+    const int n = t.n + 1;
+    std::memcpy(t.table + 8, &neu, 8);
+    std::memcpy(t.table + 0x14, &cap, 4);
+    std::memcpy(t.table + 0x10, &n, 4);
+    liveMoved(t.file, old, t.n, neu, pos, 1);
+    (*RC::Unreal::GMalloc)->Free(old);
+    t.arr = neu;
+    t.cap = cap;
+    t.n = n;
+    return true;
+  }
+  bool liveRemove(const LiveAdd& r, std::string& why) {
+    LiveTable t;
+    if (!liveShape(r.holder, r.slot, t, why) || t.file != r.file) return true;
+    if (liveFind(t, r.hash, r.ours, false) < 0) return true;
+    if (!liveTable(r.holder, r.slot, t, why)) return false;
+    const int pos = liveFind(t, r.hash, r.ours, false);
+    if (pos < 0 || t.n < 2) { why = "it is the list's only entry"; return false; }
+    std::memmove(t.arr + static_cast<size_t>(pos) * 24, t.arr + static_cast<size_t>(pos + 1) * 24, static_cast<size_t>(t.n - pos - 1) * 24);
+    uint8_t* last = t.arr + static_cast<size_t>(t.n - 1) * 24;
+    std::memset(last, 0, 24);
+    std::memcpy(last, &t.vt, 8);
+    const int n = t.n - 1;
+    std::memcpy(t.table + 0x10, &n, 4);
+    liveMoved(t.file, t.arr, t.n, t.arr, pos, -1);
+    COMBO_LOG("script & boxes: " + r.chr + " " + r.key + ": taken out of the game's list again (" + std::to_string(n) + " entries left)");
+    return true;
+  }
+  void liveOff() {
+    for (const LiveAdd& r : g_live) {
+      std::string why;
+      if (!liveRemove(r, why)) COMBO_LOG("script & boxes: " + r.chr + " " + r.key + ": couldn't be taken out of the game's list (" + why + "): its entry stays until the script is loaded again");
+    }
+    g_live.clear();
+    g_live_note.clear();
+    g_live_wait.clear();
+    g_live_rescan.clear();
+    g_live_starts.clear();
+  }
+  int liveEnsure(const std::string& chr, const std::string& key, const NewUnit& nu, const uint8_t* holder, std::string& why) {
+    const size_t slot = nu.routine ? kRoutineList : kStateList;
+    const std::string name = objName(key);
+    const uint32_t hash = nameHash(name);
+    auto rec = std::find_if(g_live.begin(), g_live.end(), [&](const LiveAdd& r) { return r.chr == chr && r.key == key && r.holder == holder && r.slot == slot; });
+    if (rec != g_live.end()) {
+      LiveTable q;
+      std::string no;
+      if (liveShape(holder, slot, q, no) && q.file == rec->file && liveFind(q, hash, rec->ours, false) >= 0 && readable(rec->block, nu.code.size()) &&
+          std::memcmp(rec->block, nu.code.data(), nu.code.size()) == 0) return 1;
+    }
+    for (const char c : name) if (c < 0x21 || c > 0x7E) { why = "its name has a character the game's list can't take"; return 0; }
+    if (nu.code.size() < 40 || i32(nu.code.data()) != (nu.routine ? 15 : 0) || cstr(nu.code.data() + 4, 32) != name) { why = "its code doesn't start with its own name"; return 0; }
+    LiveTable t;
+    if (!liveShape(holder, slot, t, why)) return 0;
+    auto& mem = g_swap_mem[t.file];
+    uint8_t* block = nullptr;
+    for (auto& [p, n] : mem) if (n == nu.code.size() && std::memcmp(p, nu.code.data(), n) == 0) block = p;
+    if (!block) {
+      block = takeNear(t.file, t.code, nu.code.size() + 64, false);
+      if (!block) {
+        const auto ns = g_near_search.find(t.file);
+        if (ns != g_near_search.end() && (ns->second.none || ns->second.no_commit)) { why = kNoRoomNote; return 0; }
+        return 2;
+      }
+      std::memcpy(block, nu.code.data(), nu.code.size());
+      mem.push_back({block, nu.code.size()});
+    }
+    if (!liveTable(holder, slot, t, why)) return 0;
+    const int have = liveFind(t, hash, 0, true);
+    if (have >= 0) {
+      const uint32_t v = u32(t.arr + static_cast<size_t>(have) * 24 + 0x10);
+      const uint8_t* at = t.code + v - (nu.routine ? t.skip : 0);
+      const bool mine = (rec != g_live.end() && v == rec->ours) || (oursAt(t.file, at) && readable(at, 36) && i32(at) == (nu.routine ? 15 : 0) && cstr(at + 4, 32) == name);
+      if (!mine) { why = "the game's list already has an entry under that name"; return 0; }
+    }
+    const uint64_t ours = static_cast<uint64_t>(block - t.code) + static_cast<uint64_t>(nu.routine ? t.skip : 0);
+    if (block < t.code || ours > 0xFFFFFFFFull) { why = "its copy is out of the list's reach"; return 0; }
+    const int before = t.n;
+    const bool same = have >= 0 && u32(t.arr + static_cast<size_t>(have) * 24 + 0x10) == static_cast<uint32_t>(ours);
+    if (have >= 0) {
+      const uint32_t v = static_cast<uint32_t>(ours);
+      std::memcpy(t.arr + static_cast<size_t>(have) * 24 + 0x10, &v, 4);
+    } else if (!liveInsert(t, hash, static_cast<uint32_t>(ours), why)) return 0;
+    if (rec != g_live.end()) g_live.erase(rec);
+    g_live.push_back({chr, key, holder, t.file, slot, hash, static_cast<uint32_t>(ours), block});
+    if (same) return 1;
+    char at[32];
+    snprintf(at, sizeof(at), "%p", static_cast<const void*>(holder));
+    COMBO_LOG("script & boxes: " + chr + " " + key + ": " + (have >= 0 ? "its entry in the game's list points at the new code" : "added to the game's list") + " (" + std::string(nu.routine ? "routine" : "state") + ", " +
+              std::to_string(nu.code.size()) + " bytes, list " + std::to_string(before) + " -> " + std::to_string(t.n) + " of " + std::to_string(t.cap) + ", script holder " + at + ")");
+    return 1;
+  }
+  void liveSync(const asw_engine* engine, asw_entity* const ents[2]) {
+    if (g_new_units.empty() && g_live.empty() && g_live_rescan.empty()) return;
+    if (GetTickCount64() - g_live_tried < 250) return;
+    g_live_tried = GetTickCount64();
+    for (size_t i = g_live.size(); i-- > 0;) {
+      const auto unit = g_new_units.find({g_live[i].chr, g_live[i].key});
+      if (unit != g_new_units.end() && g_live[i].slot == (unit->second.routine ? kRoutineList : kStateList) && !gameHas(g_live[i].chr, g_live[i].key)) continue;
+      std::string why;
+      if (liveRemove(g_live[i], why)) { g_live.erase(g_live.begin() + static_cast<ptrdiff_t>(i)); continue; }
+      if (!g_live[i].said) {
+        g_live[i].said = true;
+        COMBO_LOG("script & boxes: " + g_live[i].chr + " " + g_live[i].key + ": can't be taken out of the game's list yet (" + why + "): tried again");
+      }
+    }
+    for (auto it = g_live_note.begin(); it != g_live_note.end();) it = g_new_units.count(it->first) ? std::next(it) : g_live_note.erase(it);
+    for (auto it = g_live_wait.begin(); it != g_live_wait.end();) it = g_new_units.count(it->first) ? std::next(it) : g_live_wait.erase(it);
+    for (auto it = g_live_rescan.begin(); it != g_live_rescan.end();) {
+      const uint8_t* file = *it;
+      if (g_table_copies.count(file) || g_table_scans.count(file)) { it = g_live_rescan.erase(it); continue; }
+      bool started = false;
+      for (int i = 0; i < 2 && !started; i++)
+        if (ents[i] && g_states[i].buf == file) {
+          startScan(g_states[i], g_states[1 - i].buf != file ? g_states[1 - i].buf : nullptr, sideChr(ents[i]));
+          started = true;
+        }
+      for (const auto& [c, ef] : g_ef)
+        for (const States& f : ef.files)
+          if (!started && f.buf == file) {
+            startScan(f, nullptr, c + "'s object script");
+            started = true;
+          }
+      it = started ? g_live_rescan.erase(it) : std::next(it);
+    }
+    if (!engine || !ents[0] || !ents[1]) return;
+    for (const auto& [k, nu] : g_new_units) {
+      if (isShared(k.second)) continue;
+      std::string note;
+      bool unread = false;
+      if (!isObj(k.second))
+        for (int i = 0; i < 2; i++) if (sideChr(ents[i]) == k.first && (!g_states[i].buf || g_states[i].names.empty())) unread = true;
+      if (unread) continue;
+      if (!inFight(k.first, ents)) note = "its fighter isn't in this fight";
+      else if (gameHas(k.first, k.second)) note = "the game's own script has one of that name in this fight, so it is left alone";
+      else {
+        if (const auto w = g_live_wait.find(k); w != g_live_wait.end() && GetTickCount64() < w->second) continue;
+        std::vector<const uint8_t*> holders;
+        if (isObj(k.second)) {
+          wantEf(k.first, ents);
+          for (const uint8_t* h : routineHolders(k, ents, engine)) {
+            const uint8_t* f = readable(h, 0x10) ? *reinterpret_cast<const uint8_t* const*>(h) : nullptr;
+            if (efFile(k.first, f) && *reinterpret_cast<const uint8_t* const*>(h + 8) == f + 4 + static_cast<size_t>(u32(f)) * 36) holders.push_back(h);
+          }
+        } else {
+          for (int i = 0; i < 2; i++)
+            if (ents[i] && sideChr(ents[i]) == k.first && ents[i]->bbs_file && std::find(holders.begin(), holders.end(), reinterpret_cast<const uint8_t*>(ents[i]->bbs_file)) == holders.end())
+              holders.push_back(reinterpret_cast<const uint8_t*>(ents[i]->bbs_file));
+        }
+        int on = 0, waiting = 0;
+        std::string bad;
+        for (const uint8_t* h : holders) {
+          std::string why;
+          const int res = liveEnsure(k.first, k.second, nu, h, why);
+          if (res == 1) on++;
+          else if (res == 2) waiting++;
+          else if (bad.empty()) bad = why;
+        }
+        if (on && bad.empty() && !waiting) note = "in the game";
+        else if (on) note = "in the game for " + std::to_string(on) + " of its script's " + std::to_string(holders.size()) + " copies" + (bad.empty() ? std::string() : " (" + bad + ")");
+        else if (waiting) note = "waiting for memory near the script";
+        else if (holders.empty() && isObj(k.second)) note = "waiting for the object script to be found (put one of its objects out)";
+        else note = "not in the game: " + (bad.empty() ? std::string("its script wasn't found") : bad);
+        if (!bad.empty()) g_live_wait[k] = GetTickCount64() + 3000;
+        else g_live_wait.erase(k);
+      }
+      std::string& said = g_live_note[k];
+      if (said != note) {
+        said = note;
+        COMBO_LOG("script & boxes: " + k.first + " " + k.second + " (new): " + note);
+      }
+    }
+  }
+  void commitNew(const SReq& r, const std::string& chr, std::vector<uint8_t> out, const std::string& done, bool by_hand) {
+    const auto it = g_new_units.find({chr, r.state});
+    if (it == g_new_units.end()) return;
+    NewUnit& nu = it->second;
+    const std::string name = objName(r.state);
+    if (out.size() < 40 || i32(out.data()) != (nu.routine ? 15 : 0) || cstr(out.data() + 4, 32) != name) {
+      refuse(r, chr, "Not changed: " + name + " is new, and the game finds it by the name on its first line, so that line stays as it is.");
+      return;
+    }
+    if (out == nu.code) { g_smsg = done; if (!by_hand) nu.edited = false; return; }
+    nu.edited = by_hand;
+    g_code_gen++;
+    std::vector<uint8_t*> blocks;
+    bool live = false, wrote = out.size() == nu.code.size();
+    for (const LiveAdd& rec : g_live) {
+      if (rec.chr != chr || rec.key != r.state) continue;
+      live = true;
+      uint8_t* b = const_cast<uint8_t*>(rec.block);
+      if (!writable(b, nu.code.size()) || std::memcmp(b, nu.code.data(), nu.code.size()) != 0) wrote = false;
+      else if (std::find(blocks.begin(), blocks.end(), b) == blocks.end()) blocks.push_back(b);
+    }
+    wrote = wrote && live;
+    if (wrote) for (uint8_t* b : blocks) std::memcpy(b, out.data(), out.size());
+    const size_t before = nu.code.size();
+    nu.code = std::move(out);
+    g_live_wait.erase({chr, r.state});
+    g_live_tried = 0;
+    g_sel_cache[0] = Sel{};
+    g_sel_cache[1] = Sel{};
+    g_smsg = done + (live ? std::string() : " It isn't in the running game yet: the \"new\" count says why.");
+    COMBO_LOG("script & boxes: " + chr + " " + r.state + " (new): changed in the editor (" + std::to_string(before) + " -> " + std::to_string(nu.code.size()) + " bytes, " +
+              (wrote ? "written where it is" : live ? "put in a new place" : "not in the game yet") + ")");
+  }
   std::vector<std::pair<std::string, std::string>> fileBlocks(const std::string& text) {
     std::vector<std::pair<std::string, std::string>> out;
     static const std::pair<const char*, const char*> kKeys[] = {{"beginState", ""}, {"beginSubroutine", ""}, {"preSubroutineBegin", " (pre)"}, {"postSubroutineBegin", " (post)"}};
@@ -3154,7 +5655,7 @@ namespace {
   void fileJobDone(const std::string& lead) {
     FileJob& j = g_file_job;
     g_smsg = lead + j.stem + ".bbs: " + std::to_string(j.loaded) + " changed, " + std::to_string(j.same) + " the same as what is on" +
-             (j.fresh ? ", " + std::to_string(j.fresh) + " new (not in the game's file: they go into the pak that \"Make mod pak\" writes and work after a restart with it)" : std::string()) +
+             (j.fresh ? ", " + std::to_string(j.fresh) + " new (not in the game's file: the \"new\" count says for each one whether it is in the running game; they also go into the pak that \"Make mod pak\" writes)" : std::string()) +
              (j.failed ? ", " + std::to_string(j.failed) + " not loaded (" + j.first_fail + ")" : std::string()) +
              (j.kept ? ", " + std::to_string(j.kept) + " changed in the editor and kept as they are" : std::string()) +
              (j.other ? ", " + std::to_string(j.other) + " put back or loaded from somewhere else since, left as they are (load the file again to take them)" : std::string()) + ".";
@@ -3163,6 +5664,18 @@ namespace {
     j = FileJob{};
   }
   void versionRequest(const SReq& r, const std::string& chr, int kind, asw_entity* const ents[2]);
+  bool takeNew(const std::string& chr, const std::string& key, const std::string& text, const std::string& stem, std::string& err) {
+    const std::string name = objName(key);
+    const bool routine = trim(text).rfind("beginState", 0) != 0;
+    if (isShared(key) || name.find(" (") != std::string::npos || name.size() > 31) { err = name + ": the game has no such " + std::string(routine ? "routine" : "state") + " and it can't be added as new"; return false; }
+    std::vector<uint8_t> code;
+    if (!assemble(text, name, routine, code, err) || code.size() < 40) { err = name + ": " + (err.empty() ? std::string("couldn't be read") : err); return false; }
+    g_new_units[{chr, key}] = NewUnit{stem, std::move(code), routine};
+    g_code_gen++;
+    g_sel_cache[0] = Sel{};
+    g_sel_cache[1] = Sel{};
+    return true;
+  }
   void wholeFile(const SReq& r, const std::string& chr, asw_entity* const ents[2]) {
     const std::string prefix = r.state, stem = r.folder;
     if (g_file_job.on) { g_smsg = "Still loading " + g_file_job.stem + ".bbs: wait for it to finish."; return; }
@@ -3184,7 +5697,7 @@ namespace {
     FileWatch* watch = watchOf(chr, prefix, stem);
     for (auto it = g_new_units.begin(); it != g_new_units.end();) {
       const bool same_place = it->first.first == chr && it->second.stem == stem && isObj(it->first.second) == isObj(prefix + "x") && isShared(it->first.second) == isShared(prefix + "x");
-      it = same_place ? g_new_units.erase(it) : std::next(it);
+      it = same_place && !(g_file_reload && it->second.edited) ? g_new_units.erase(it) : std::next(it);
     }
     g_last_paste = LastPaste{};
     FileJob& j = g_file_job;
@@ -3204,11 +5717,9 @@ namespace {
       std::vector<uint8_t> code;
       std::string err;
       if (!unitExists(r.side, chr, key)) {
-        const bool routine = trim(text).rfind("beginState", 0) != 0;
-        if (isShared(key) || name.find(" (") != std::string::npos || name.size() > 31) { fail(name + ": the game has no such " + std::string(routine ? "routine" : "state") + " and it can't be added as new"); continue; }
-        if (!assemble(text, name, routine, code, err) || code.size() < 40) { fail(name + ": " + (err.empty() ? std::string("couldn't be read") : err)); continue; }
-        g_new_units[{chr, key}] = NewUnit{stem, std::move(code), routine};
-        j.fresh++;
+        if (const auto held = g_new_units.find({chr, key}); j.reload && held != g_new_units.end() && held->second.edited) { j.kept++; continue; }
+        if (takeNew(chr, key, text, stem, err)) j.fresh++;
+        else fail(err);
         continue;
       }
       const int kind = unitKind(r.side, chr, key);
@@ -3278,16 +5789,303 @@ namespace {
     else g_smsg = "Loading " + j.stem + ".bbs: " + std::to_string(j.at) + " of " + std::to_string(j.items.size()) + " changed blocks put on...";
     return true;
   }
+  // Stage all requested collision changes before a single script/history
+  // request. A rejected pose or cancelled leg export never touches a box.
+  using StrikeShapes=std::map<ShapeKey,std::vector<hitbox>>;
+  std::string prepareStrikes(const SReq& r,const std::string& chr,asw_entity* actor,StrikeShapes& staged) {
+    const auto& p=r.posePlan;
+    const auto h=pose_guide::history();
+    if(!actor || !orig_ReadBoxes || g_shape_full || !Timeline::instance().isPaused() ||
+        !combo_trials::trainingMode() || combo_trials::stockFight() || onNexus(actor) ||
+        !h.id || h.id!=p.strikeCapture || h.fighter!=chr || h.side!=r.side || h.move!=r.state ||
+        h.detached || h.waiting || h.unavailable || !pose::inBounds(p))
+      return "Pause the captured move in Training first.";
+    auto* col=colOf(actor);
+    if(!col)return "No collision file for the fighter.";
+    std::vector<pose::Pose> values;
+    auto err=pose::preview(p,values);
+    if(!err.empty())return err;
+    std::map<std::string,int> uses;
+    for(auto at:p.sprites) {
+      if(at>p.before.size() || p.before.size()-at<40 || ops::rd(p.before.data()+at)!=2)
+        return "Sprite order changed.";
+      ++uses[cstr(p.before.data()+at+4,32)];
+    }
+    for(int j:p.strikeSprites) {
+      if(j<p.draft.first || j>=p.draft.stop)return "Active sprite changed.";
+      const auto name=cstr(p.before.data()+p.sprites[j]+4,32);
+      if(name.empty() || name.find(kMoveSep)!=std::string::npos || uses[name]!=1)
+        return "Repeated or unnamed sprite. Use manual boxes.";
+      auto sp=col->sprites.find(name);
+      if(sp==col->sprites.end())return "Missing boxes for "+name+".";
+      const auto& src=sp->second;
+      if(!src.rec || !src.boxes || g_old_map.count(src.rec) || !readable(src.rec,src.rec_size))
+        return "No current collision entry for "+name+".";
+      for(const auto& [other,record]:col->sprites)if(other!=name && record.rec==src.rec)
+        return "Shared collision record for "+name+".";
+      for(const auto& item:g_shapes)if(item.first.first==chr && shapeSprite(item.first)==name)
+        return "Existing box layout on "+name+". Reset it first or keep your manual boxes.";
+      for(const auto& [key,ed]:g_edits)if(key.chr==chr && key.sprite==name && !sameBox(ed->orig,ed->now))
+        return "Existing box edits on "+name+". Reset them first or keep your manual boxes.";
+      size_t count=0;
+      for(int n:src.counts)count+=size_t(n);
+      if(!count || count>256 || !readable(src.boxes,count*sizeof(hitbox)))
+        return "Unsupported collision layout on "+name+".";
+      int first=0;
+      for(int k=0;k<j;k++) first+=p.duration[k];
+      const pose_guide::Sample* sample=nullptr;
+      for(int k=first;k>=0 && k<first+p.duration[j] && k<int(h.frames.size());k++) {
+        const auto& f=h.frames[k];
+        if(f && f->frame==k && f->sprite==name){sample=f.get();break;}
+      }
+      if(!sample)return "Capture "+name+" first.";
+      auto motion=pose_guide::strikeMotion(*sample,p.original[j],values[j-p.draft.first]);
+      if(!motion.ok)return "Use one arm or leg on "+name+".";
+      std::vector<hitbox> boxes(count);
+      std::memcpy(boxes.data(),src.boxes,count*sizeof(hitbox));
+      int moved=pose_guide::shiftStrike(motion,boxes);
+      if(moved<0)return "No single nearby strike to shift on "+name+".";
+      staged.emplace(ShapeKey{chr,name},std::move(boxes));
+    }
+    // A sprite-wide COL entry is safe only when the sprite belongs
+    // exclusively to this move. Never rename an animation for export.
+    auto inUse=[&](const uint8_t* ptr,int op,int size) {
+      return op==2 && size>=36 && staged.count(ShapeKey{chr,cstr(ptr+4,32)});
+    };
+    bool shared=false;
+    auto scan=[&](const States& states,bool player){
+      bool other=true;
+      walkCode(states.code,[&](const uint8_t* ptr,int op,int size) {
+        if(op==0 || op==8 || op==15 || op==77 || op==78)
+          other=!player || op!=0 || size<36 || cstr(ptr+4,32)!=r.state;
+        if(other && inUse(ptr,op,size))shared=true;
+        return !shared;
+      });
+    };
+    scan(g_states[r.side],true);
+    const auto ef=g_ef.find(chr);
+    if(ef==g_ef.end() || ef->second.files.empty())return "Play the attack once to load the object script.";
+    for(const auto& file:ef->second.files)scan(file,false);
+    auto custom=[&](const ops::Bytes& bytes){
+      for(auto at:ops::lineStarts(ctx(),bytes))if(at+36<=bytes.size() && inUse(bytes.data()+at,ops::rd(bytes.data()+at),36))shared=true;
+    };
+    for(const auto& [key,sw]:g_swaps)if(key.first==chr && key.second!=r.state)custom(sw.code);
+    for(const auto& [key,rs]:g_rswaps)if(key.first==chr)custom(rs.sw.code);
+    for(const auto& [key,nu]:g_new_units)if(key.first==chr)custom(nu.code);
+    if(shared)return "Another move or routine uses this sprite. Use manual boxes.";
+    return {};
+  }
+  void applyStrikePose(const SReq& r,const std::string& chr,asw_entity* const ents[2]) {
+    StrikeShapes staged;
+    auto error=prepareStrikes(r,chr,ents[r.side],staged);
+    if(!error.empty()) {
+      g_smsg="Nothing applied. "+error+" Uncheck Move strike hitbox to apply only the pose.";
+      COMBO_LOG("strike follow: "+g_smsg);return;
+    }
+    const auto& p=r.posePlan;
+    const bool leg=pose::legs(p);
+    ops::Bytes expected;
+    if(!leg) {
+      const auto change=pose::edit(ctx(),p);
+      if(!change.err.empty() || change.sp.empty()){g_smsg="Nothing applied. "+change.err;return;}
+      expected=ops::applied(p.before,change.sp);
+      if(expected.empty() || expected==p.before){g_smsg="Nothing applied. Pose unchanged.";return;}
+    }
+    lineEdit(r,chr,ents);
+    if(leg) {
+      if(!g_smsg.starts_with("Saved export/"))return;
+    } else {
+      auto it=g_swaps.find({chr,r.state});
+      if(it==g_swaps.end() || it->second.code!=expected)return;
+    }
+    for(const auto& [key,boxes]:staged)for(const auto& b:boxes)if(int(b.type)==1)
+      COMBO_LOG("strike follow: "+key.second+" "+num(b.x)+","+num(b.y)+" "+num(b.w)+"x"+num(b.h));
+    auto count=staged.size();
+    g_shapes.merge(staged);
+    g_shapes_dirty=true;
+    g_smsg+=" Moved "+std::to_string(count)+" strike hitbox"+(count==1?".":"es.");
+    if(leg)g_smsg+=" Export project gameplay to include the boxes.";
+  }
+  bool linkReady(const std::string& chr,const std::string& key) {
+    auto found=g_new_units.find({chr,key});
+    if(found==g_new_units.end() || found->second.routine || isShared(key) || isCmnObj(key) || gameHas(chr,key))return false;
+    const auto note=g_live_note.find({chr,key});
+    return note!=g_live_note.end() && note->second=="in the game" &&
+      std::any_of(g_live.begin(),g_live.end(),[&](const auto& live){return live.chr==chr && live.key==key && live.slot==kStateList;});
+  }
+  bool usedByCustomState(const std::string& chr,const std::string& target){
+    const auto c=ctx();
+    for(auto& [key,nu]:g_new_units)if(key.first==chr)
+      for(auto at:ops::lineStarts(c,nu.code)){
+        auto ptr=nu.code.data()+at;const int op=ops::rd(ptr);
+        if(at+36<=nu.code.size() && ops::sizeOf(c,op)>=36 && ops::nameOf(c,op).rfind("createObject",0)==0 &&
+           ops::cstr(ptr+4,32)==target)return true;
+      }
+    return false;
+  }
+  bool forkStreak(const SReq& r,const std::string& chr,UnitCode& u,const ops::Change& ch,ops::Bytes body,
+                   const std::string& source,ops::Bytes effect,asw_entity* const ents[2]){
+    namespace pf=pose::follow;
+    if(!g_open || !combo_trials::trainingMode() || combo_trials::stockFight() || g_file_job.on ||
+       !g_pending.empty() || source.size()>26 || !project_pack::stateName(source) ||
+       !pf::privateSource(source).empty() || u.kind!=kMove || newHeld(chr,r.state) ||
+       effect.size()>kMaxCode || !codeWalks(effect) || body.empty() || !codeWalks(body))return false;
+    std::string key,name;
+    for(int id=1;id<=9;++id){
+      auto token="SLF"+std::to_string(id)+"_"+source;
+      auto object="obj:"+token;
+      if(gameHas(chr,object) || newHeld(chr,object) || g_swaps.count({chr,object}) ||
+         sharedVisual(r.side,chr,r.state,token) || usedByCustomState(chr,token))continue;
+      key=object;name=token;break;
+    }
+    if(key.empty() || !pf::redirectEffect(ctx(),source,name,body) || !pf::renameEffect(source,name,effect) ||
+       !codeWalks(body) || !codeWalks(effect))return false;
+    // Leg rotations are baked, so the live script needs only the private
+    // effect reference. Validate the fork before writing the leg package.
+    std::string savedLeg;
+    if(pose::legs(r.posePlan)){
+      savedLeg=exportLegPose(r,chr,ents,{},{},"Leg animation only.");
+      if(!savedLeg.starts_with("Saved export/")){
+        g_smsg=savedLeg+" No effect link applied.";
+        return true;
+      }
+    }
+    // Both changes live in the editor's single request/undo snapshot.
+    auto inserted=g_new_units.emplace(std::make_pair(chr,key),NewUnit{name,std::move(effect),false,true});
+    if(!inserted.second)return false;
+    commitUnit(r,chr,u,body,ch.done,ch.sp,ents);
+    auto it=g_swaps.find({chr,r.state});
+    if(it==g_swaps.end() || it->second.code!=body){
+      g_new_units.erase(inserted.first);
+      if(savedLeg.empty())return false;
+      g_smsg=savedLeg+" Could not link the effect. Original streak kept.";return true;
+    }
+    g_live_wait.erase({chr,key});g_live_tried=0;++g_code_gen;
+    g_sel_cache[0]=Sel{};g_sel_cache[1]=Sel{};
+    if(!savedLeg.empty()){
+      const auto end=savedLeg.find(".pak.");
+      g_smsg=savedLeg.substr(0,end==std::string::npos?savedLeg.size():end+5)+
+        " Build with gameplay edits and the leg file in Projects. Restart to see both.";
+    }
+    g_smsg+=" Copied "+source+" as "+name+" for this move.";
+    COMBO_LOG("private streak: "+chr+" "+r.state+" "+g_smsg);
+    return true;
+  }
+  void authorState(const SReq& r,const std::string& chr,asw_entity* const ents[2]) {
+    if(!g_open || !combo_trials::trainingMode() || combo_trials::stockFight() || !ents[r.side] ||
+       r.folder!=chr || chr.size()!=3 || r.field!=mod_projects::current.load()) {
+      g_smsg="The fighter or project changed. Open New state again.";return;
+    }
+    const auto name=objName(r.state);
+    if(!project_pack::stateName(name) || isShared(r.state) || isCmnObj(r.state)) {
+      g_smsg="Use 1 to 31 letters, digits or underscores for the state name.";return;
+    }
+    if(g_file_job.on || !g_pending.empty()){g_smsg="Finish the pending script edits first.";return;}
+    if(isObj(r.state)) {
+      wantEf(chr,ents);
+      if(!g_ef.count(chr) || g_ef.at(chr).files.empty()){g_smsg="Wait for the object script to load.";return;}
+    }
+    if(gameHas(chr,r.state) || newHeld(chr,r.state) || g_swaps.count({chr,r.state})){
+      g_smsg="That state or routine already exists. Choose a new name.";return;
+    }
+    ops::Bytes body;std::string why;
+    if(r.value==1){
+      UnitCode source;
+      if(isObj(r.text)!=isObj(r.state) || !unitNow(r.side,chr,r.text,source,why) ||
+         (source.kind!=kMove && source.kind!=kObjState) || source.code.size()<40 || i32(source.code.data())!=0) {
+        g_smsg="Select a fighter or object state to copy.";return;
+      }
+      body=source.code;
+      std::memset(body.data()+4,0,32);
+      std::memcpy(body.data()+4,name.data(),name.size());
+    }else{
+      if(trim(r.text).empty()){g_smsg="Enter the lines that go inside the new state.";return;}
+      auto src="beginState: s32'"+name+"'\n"+r.text+"\nendState: \n";
+      if(!assemble(src,name,false,body,why)){g_smsg="New state failed. "+why;return;}
+    }
+    if(body.size()<40 || body.size()>kMaxCode || !codeWalks(body) || i32(body.data())!=0 ||
+       cstr(body.data()+4,32)!=name || i32(body.data()+body.size()-4)!=1){
+      g_smsg="The state did not assemble as one complete block.";return;
+    }
+    auto starts=ops::lineStarts(ctx(),body);
+    for(auto at:starts)if(at && at+4<body.size()){
+      int op=i32(body.data()+at);
+      if(op==0 || op==1 || op==8 || op==15 || op==16 || op==77 || op==78){
+        g_smsg="Enter only the body of one state.";return;
+      }
+    }
+    g_new_units.emplace(std::make_pair(chr,r.state),NewUnit{name,std::move(body),false,true});
+    g_live_wait.erase({chr,r.state});g_live_tried=0;++g_code_gen;
+    g_sel_cache[0]=Sel{};g_sel_cache[1]=Sel{};
+    selectState(r.side,r.state);
+    g_smsg="Created "+r.state+". Select a sprite in another fighter move and choose Link new state.";
+    COMBO_LOG("new state: "+chr+" "+r.state+" "+std::to_string(g_new_units.at({chr,r.state}).code.size())+" bytes");
+  }
+  // Resolve the entire requested range before committing the script. If
+  // a grip or a channel is missing, keep the draft editable in the panel.
+  void applyWithReplay(const SReq& r,const std::string& chr,asw_entity* const ents[2]){
+    auto refusePreview=[](const std::string& why){
+      g_smsg="Draft kept. "+why;COMBO_LOG("weapon preview: "+g_smsg);
+    };
+    const auto& p=r.posePlan;
+    if(p.opening || p.weaponCapture || pose::legs(p) || !ents[1-r.side] ||
+       sideChr(ents[1-r.side])==chr || onNexus(ents[r.side]) || pose_guide::active()!=r.side){
+      refusePreview("Use an upper body draft in Training against another fighter.");return;
+    }
+    const auto change=pose::edit(ctx(),p);
+    if(!change.err.empty() || change.sp.empty()){refusePreview(change.err.empty()?"Pose unchanged.":change.err);return;}
+    auto expected=ops::applied(p.before,change.sp);
+    if(expected.empty() || expected==p.before || !codeWalks(expected)){refusePreview("No valid pose change.");return;}
+    std::vector<pose::Pose> rows;
+    auto err=pose::preview(p,rows);
+    if(!err.empty() || p.draft.first<0 || size_t(p.draft.first)+rows.size()>=p.original.size()){
+      refusePreview("Choose a range with a release sprite.");return;
+    }
+    auto replay=r;
+    auto& q=replay.posePlan;
+    std::copy(rows.begin(),rows.end(),q.original.begin()+p.draft.first);
+    q.draft.first=0;q.draft.stop=int(q.original.size())-1;
+    q.savedMotion=true;q.weaponCapture=p.replayCapture;q.replayCapture=0;
+    bool prepared=false;
+    const auto status=armReplay(replay,chr,&prepared);
+    if(!prepared || weaponReplay.side!=r.side || weaponReplay.clips.empty() || weaponReplay.code!=p.before ||
+       weaponReplay.state!=r.state || replayRunning){
+      refusePreview(status);return;
+    }
+    for(auto& clip:weaponReplay.clips)if(!clip.find(clip.before,false)){
+      weaponReplay.reset();refusePreview("Weapon unavailable. Use Export with weapon.");return;
+    }
+    weaponReplay.code=expected;
+    if(!p.strikeSprites.empty())applyStrikePose(r,chr,ents);else lineEdit(r,chr,ents);
+    auto result=g_swaps.find({chr,r.state});
+    if(result==g_swaps.end() || result->second.code!=expected){
+      weaponReplay.reset();return;
+    }
+    COMBO_LOG("weapon preview: prepared "+r.state);
+  }
   void handleUnit(const SReq& r, const std::string& chr, asw_entity* const ents[2]) {
     if (r.side < 0 || r.side > 1 || !ents[r.side]) return;
     if (!bbscript::scriptReaderAvailable() || !bbscript::instruction_sizes) return;
     for (int i = 0; i < 2; i++)
       if (ents[i] && !g_states[i].buf) readStates(ents[i], g_states[i]);
+    if (r.t == SReq::AuthorState) { authorState(r,chr,ents);return; }
+    if(r.t==SReq::Paste && r.value==1){
+      const auto& target=r.posePlan.state;
+      if(!g_open || !combo_trials::trainingMode() || combo_trials::stockFight() || onNexus(ents[r.side]) ||
+          r.folder!=chr || r.field!=mod_projects::current.load() || !linkReady(chr,target) ||
+          r.text.empty() || r.text!=author::link(r.state,target)){
+        g_smsg="The target or fight changed. Reopen Link new state.";return;
+      }
+    }
     if (r.t == SReq::File) { wholeFile(r, chr, ents); return; }
     const int kind = unitKind(r.side, chr, r.state);
     if (g_last_paste.chr == chr && g_last_paste.state == r.state) g_last_paste = LastPaste{};
-    if (r.t == SReq::Insert || r.t == SReq::Copy || r.t == SReq::Remove || r.t == SReq::Paste) { lineEdit(r, chr, ents); return; }
+    if(r.t==SReq::PoseEdit && r.value==0 && r.posePlan.replayCapture){applyWithReplay(r,chr,ents);return;}
+    if(r.t==SReq::PoseEdit && r.value==0 && !r.posePlan.strikeSprites.empty()) {applyStrikePose(r,chr,ents);return;}
+    if (r.t == SReq::Insert || r.t == SReq::Copy || r.t == SReq::Remove || r.t == SReq::Paste || r.t == SReq::Transfer || r.t == SReq::PoseEdit || r.t == SReq::ExRotation) { lineEdit(r, chr, ents); return; }
     if (r.t == SReq::Version) { versionRequest(r, chr, kind, ents); return; }
+    const bool fresh_unit = newUnit(chr, r.state);
+    if (fresh_unit && (r.t == SReq::Reset || r.t == SReq::ResetLine)) { g_smsg = objName(r.state) + " is new: there is no game's own to go back to. Load its file again to get the file's lines back."; return; }
     if (r.t == SReq::Reset) {
       for (auto it = g_swaps.begin(); it != g_swaps.end();) {
         if (it->first.first == chr && it->first.second == r.state) { putBackSwap(it->second); it = g_swaps.erase(it); g_states[0] = States{}; g_states[1] = States{}; }
@@ -3341,7 +6139,7 @@ namespace {
       const SKey rk{chr, r.state, r.offset, 0, on_copy};
       auto rep = g_sedits.find(rk);
       const int was = rep != g_sedits.end() ? rep->second.op : op;
-      const bool in_place = !shared && replaceable(was, false) && (r.value == was || (replaceable(r.value, true) && r.value >= 0 && r.value < static_cast<int>(bbscript::opcode::MAX) && bbscript::instruction_sizes[r.value] == size));
+      const bool in_place = !shared && !fresh_unit && replaceable(was, false) && (r.value == was || (replaceable(r.value, true) && r.value >= 0 && r.value < static_cast<int>(bbscript::opcode::MAX) && bbscript::instruction_sizes[r.value] == size));
       if (!in_place) {
         if (r.value == op) return;
         if (rep != g_sedits.end()) { putBackSEdit(rep->second); g_sedits.erase(rep); }
@@ -3448,7 +6246,7 @@ namespace {
       done = std::string("Attack level set to ") + name + ".";
     }
     if (loud) COMBO_LOG("script & boxes: warned " + chr + " " + r.state + " (" + reqWords(r) + "): " + done);
-    if (shared) { patchUnit(r, chr, r.offset + k.field, now, done, ents); return; }
+    if (shared || fresh_unit) { patchUnit(r, chr, r.offset + k.field, now, done, ents); return; }
     if (k.field > 0) {
       auto rep = g_sedits.find(SKey{chr, r.state, r.offset, 0, on_copy});
       if (rep != g_sedits.end()) {
@@ -3716,11 +6514,11 @@ namespace {
     return b;
   }
   std::string fnum(float f) { char b[32]; snprintf(b, sizeof b, "%.9g", f); return b; }
-  std::filesystem::path editsDir() { return g_dir / "edits"; }
-  std::string ioSave(const std::string& name) {
+  std::filesystem::path editsDir() { return mod_projects::scripts(g_dir) / "edits"; }
+  std::string ioSave(const std::string& name,const std::filesystem::path& output={}) {
     std::error_code ec;
-    std::filesystem::create_directories(editsDir(), ec);
-    const std::filesystem::path dst = editsDir() / (name + ".txt");
+    if(output.empty()) std::filesystem::create_directories(editsDir(), ec);
+    const std::filesystem::path dst = output.empty()?editsDir() / (name + ".txt"):output;
     std::filesystem::path tmp = dst;
     tmp += ".new";
     std::ofstream f(tmp, std::ios::trunc);
@@ -3746,7 +6544,7 @@ namespace {
       nv++;
     }
     for (const auto& [k, nu] : g_new_units) {
-      f << "new\t" << k.first << "\t" << k.second << "\t" << nu.stem << "\t" << hexOf(nu.code) << "\t" << (nu.routine ? 1 : 0) << "\n";
+      f << "new\t" << k.first << "\t" << k.second << "\t" << nu.stem << "\t" << hexOf(nu.code) << "\t" << (nu.routine ? 1 : 0) << "\t" << (nu.edited ? 1 : 0) << "\n";
       nv++;
     }
     int nr = 0;
@@ -3772,8 +6570,8 @@ namespace {
     COMBO_LOG("script & boxes: " + msg);
     return msg;
   }
-  std::string ioLoad(const std::string& name, asw_entity* const ents[2]) {
-    std::ifstream f(editsDir() / (name + ".txt"));
+  std::string ioLoad(const std::string& name, asw_entity* const ents[2],const std::filesystem::path& source={},bool* ok=nullptr) {
+    std::ifstream f(source.empty()?editsDir() / (name + ".txt"):source);
     if (!f) return "Couldn't read " + name + ".txt";
     int nb = 0, ns = 0, nv = 0, bad = 0, off = 0;
     std::vector<std::vector<std::string>> rows;
@@ -3807,7 +6605,7 @@ namespace {
     }
     for (const std::vector<std::string>& c : rows) {
       if (c[0] == "new" && c.size() >= 6) {
-        NewUnit nu{c[3], bytesOf(c[4]), c[5] == "1"};
+        NewUnit nu{c[3], bytesOf(c[4]), c[5] == "1", c.size() >= 7 && c[6] == "1"};
         if (isShared(c[2]) || c[2].find(" (") != std::string::npos || objName(c[2]).size() > 31 || nu.code.size() < 40 || i32(nu.code.data()) != (nu.routine ? 15 : 0) || cstr(nu.code.data() + 4, 32) != objName(c[2]) || !codeWalks(nu.code)) { bad++; continue; }
         g_new_units[{c[1], c[2]}] = std::move(nu);
         nv++;
@@ -3950,6 +6748,7 @@ namespace {
     syncScripts(ents);
     g_sel_cache[0] = Sel{};
     g_sel_cache[1] = Sel{};
+    if(ok) *ok=!bad && f.eof() && !f.bad() && size_t(nb+ns+nv+nr)==rows.size();
     const std::string msg = "Loaded " + name + ": " + std::to_string(nb) + " boxes, " + std::to_string(ns) + " script lines, " + std::to_string(nv) + " versions" +
                             (nr ? ", " + std::to_string(nr) + (nr == 1 ? " shared routine" : " shared routines") : std::string()) +
                             (bad ? " (" + std::to_string(bad) + " lines not understood)" : std::string()) +
@@ -4102,7 +6901,98 @@ namespace {
     out_head.insert(out_head.end(), data.begin(), data.end());
     return script_pak::wrapPayload(u, a, out_head, U, A, err);
   }
-  std::string exportScriptPak(int side, asw_entity* const ents[2]) {
+  // Decode the individual effect edits in a previous leg export. Never let a
+  // whole BBS_EF file replace other edits made in this project.
+  struct Combined {
+    project_pack::Files files;
+    std::vector<script_pak::Block> effects,poses;
+    std::vector<std::string> log;
+    std::vector<std::pair<std::string,std::string>> added;
+    int boxes=0,boss=0;
+  };
+  void collectLegs(Combined& batch,const std::string& chr,const std::filesystem::path& dir,
+                   const std::vector<std::string>& chosen) {
+    using project_pack::fail;
+    if(chosen.empty())return;
+    auto options=project_pack::choices(dir,chr);
+    const auto root="RED/Content/Chara/"+chr+"/";
+    const auto anim=project_pack::folded(root+"Costume01/Animation/Default/Body/"+chr);
+    const auto folder=project_pack::folded(root+"Costume01/Animation/Default/");
+    const auto fighter=root+"Common/Data/BBS_"+chr,effect=fighter+"EF";
+    for(const auto& name:chosen) {
+      if(std::find(options.begin(),options.end(),name)==options.end())fail("Leg export changed. Reopen Projects.");
+      const auto src=dir/name;
+      project_pack::Files in,legs;
+      std::string why;
+      if(!bake::readPak(src.wstring(),in,why))fail("Could not read "+name+". "+why);
+      bake::Bytes eu,ea,fu,fa;
+      std::map<std::string,int> pairs;
+      for(auto& f:in) {
+        auto lower=project_pack::folded(f.name);
+        if(f.data.empty())fail("Empty entry in "+name);
+        if(f.name==effect+".uexp" && eu.empty()) eu=std::move(f.data);
+        else if(f.name==effect+".uasset" && ea.empty()) ea=std::move(f.data);
+        else if(f.name==fighter+".uexp" && fu.empty()) fu=std::move(f.data);
+        else if(f.name==fighter+".uasset" && fa.empty()) fa=std::move(f.data);
+        else {
+          size_t weaponStart=0;
+          for(const auto& family:weaponFamilies){
+            const auto prefix=folder+project_pack::folded(std::string(family.folder)+"/"+chr);
+            const auto suffix="_"+project_pack::folded(family.suffix)+"01.";
+            if(lower.starts_with(prefix) && (lower.ends_with(suffix+"uexp") || lower.ends_with(suffix+"uasset"))){
+              weaponStart=prefix.size()-3;break;
+            }
+          }
+          if(chr=="BED")for(std::string part:{"warms","wlegs"}){
+            auto prefix=folder+"bed_"+part+"/bed",suffix="_"+part+"01.";
+            if(lower.starts_with(prefix) && (lower.ends_with(suffix+"uexp") || lower.ends_with(suffix+"uasset")))weaponStart=prefix.size()-3;
+          }
+          const bool weapon=weaponStart!=0;
+          bool body=lower.starts_with(anim) && (lower.ends_with("_body01.uexp") || lower.ends_with("_body01.uasset"));
+          if(!weapon && !body)fail("Unexpected asset in "+name);
+          auto id=lower.substr(0,lower.rfind('.'));
+          if(!project_pack::stateName(id.substr(weapon?weaponStart:anim.size()-3)))fail("Unexpected clip name.");
+          auto& mask=pairs[id];int type=lower.ends_with(".uexp")?1:2;
+          if(mask&type)fail("Duplicate asset in "+name);
+          mask|=type;
+          legs.push_back(std::move(f));
+        }
+      }
+      if(pairs.empty() || std::any_of(pairs.begin(),pairs.end(),[](auto& p){return p.second!=3;}))fail("Incomplete leg export "+name);
+      project_pack::combine(batch.files,std::move(legs));
+      batch.log.push_back("Animation "+name);
+      auto merge=[&](const std::string& asset,const bake::Bytes& u,const bake::Bytes& a,bool player){
+        if(u.empty() && a.empty())return;
+        auto base=L"../../../"+std::wstring(asset.begin(),asset.end());
+        bake::Bytes source,header;
+        if(!pak_mount::readFile(base+L".uexp",source) || !pak_mount::readFile(base+L".uasset",header) ||
+           u.size()<60 || a.empty() || source.size()<60)fail("Cannot read the original script for "+name);
+        ops::Bytes old(source.begin()+52,source.end()-4),now(u.begin()+52,u.end()-4);
+        int count=i32(old.data());
+        if(count<1 || count>8000 || count!=i32(now.data()) || 4+36*size_t(count)>old.size() || 4+36*size_t(count)>now.size())
+          fail("Script table changed since "+name+". Export that kick again.");
+        std::vector<script_pak::Block> changed;
+        for(int i=0;i<count;++i){
+          std::string state=cstr(old.data()+4+i*36,32);
+          if(state!=cstr(now.data()+4+i*36,32))fail("Different script table in "+name);
+          auto before=stateBytes(old,state),after=stateBytes(now,state);
+          if(before==after)continue;
+          if(before.empty() || after.empty() || !codeWalks(after))fail("Unreadable state "+state);
+          if(player && !pose::upperOnly(ctx(),before,after))fail("Unexpected fighter script in "+name);
+          changed.push_back({0,state,std::move(after)});
+        }
+        script_pak::Result rebuilt;
+        if(changed.size()!=1 || !script_pak::rebuild(source,header,bbscript::instruction_sizes,
+           static_cast<int>(bbscript::opcode::MAX),changed,{},rebuilt,why) ||
+           rebuilt.uexp!=u || rebuilt.uasset!=a)fail("The script in "+name+" no longer matches the source. Export this animation again.");
+        project_pack::addEffects(player?batch.poses:batch.effects,changed[0]);
+        batch.log.push_back(std::string(player?"Upper body ":"Animation effect ")+changed[0].name);
+      };
+      merge(fighter,fu,fa,true);
+      merge(effect,eu,ea,false);
+    }
+  }
+  std::string exportScriptPak(int side, asw_entity* const ents[2],Combined* batch=nullptr) {
     if (side < 0 || side > 1 || !ents[side]) return "No fighter to export.";
     if (!pak_mount::found()) return "Can't export: the game's pak mount wasn't found (see combo_log.txt).";
     if (!bbscript::scriptReaderAvailable() || !bbscript::instruction_sizes) return "Can't export: the game's script reader wasn't found.";
@@ -4146,9 +7036,24 @@ namespace {
       if (k.first == "CMN") files[2].swaps.push_back({op, base, r.sw.code});
       else files[isObj(k.second) ? 1 : 0].swaps.push_back({op, base, r.sw.code});
     }
-    const std::filesystem::path out = g_dir / "export" / chr;
+    if(batch) {
+      if(batch->boss && !batch->poses.empty())return "Use the same script base for the body animation and the project.";
+      for(const auto& body:batch->poses){
+        for(const auto& ln:files[0].edits)if(ln.name==body.name)return "A script edit overlaps the animation for "+body.name;
+        for(const auto& sw:files[0].swaps)if(sw.name==body.name && (sw.add || sw.code!=body.code))
+          return "A move edit overlaps the animation for "+body.name;
+        project_pack::addEffects(files[0].swaps,body);
+      }
+      for(const auto& fx:batch->effects){
+        for(const auto& ln:files[1].edits)if(ln.name==fx.name)return "An effect edit conflicts with "+fx.name;
+        project_pack::addEffects(files[1].swaps,fx);
+      }
+      for(const auto& [id,nu]:g_new_units)if(id.first==chr && isShared(id.second))
+        return "Shared additions are not supported in a fighter build.";
+    }
+    const std::filesystem::path out = mod_projects::scripts(g_dir) / "export" / chr;
     std::error_code ec;
-    std::filesystem::create_directories(out, ec);
+    if(!batch)std::filesystem::create_directories(out, ec);
     std::vector<bake::PakFile> pak;
     std::vector<std::string> log;
     int moves = 0, lines = 0, routines = 0, left = 0;
@@ -4176,18 +7081,34 @@ namespace {
       const bool file_obj = &f == &files[1];
       bool wants_rename = false;
       for (const BoxVariant& bv : variants) wants_rename = wants_rename || (&f != &files[2] && isObj(bv.state) == file_obj);
-      if (f.swaps.empty() && f.edits.empty() && !wants_rename) continue;
+      bool boss=batch && batch->boss && &f!=&files[2];
+      if (!boss && f.swaps.empty() && f.edits.empty() && !wants_rename) continue;
       const int asked = static_cast<int>(f.swaps.size() + f.edits.size());
       const std::string rel = "Chara/" + f.folder + "/Common/Data/" + f.base;
       const std::wstring w = L"../../../RED/Content/" + std::wstring(rel.begin(), rel.end());
       std::vector<uint8_t> u, a;
       if (!pak_mount::readFile(w + L".uexp", u) || !pak_mount::readFile(w + L".uasset", a)) {
+        if(batch)return "Cannot read "+f.base+".";
         log.push_back(f.base + ": the game's file couldn't be read, " + std::to_string(asked) + " changes left out");
         left += asked;
         continue;
       }
       script_pak::Result r;
       std::string err;
+      if(boss) {
+        bake::Bytes src;
+        if(!pak_mount::readFile(w+L"_BOSS.uexp",src) || src.size()<60)
+          return "Boss script unavailable for "+f.base;
+        if(!file_obj) {
+          if(auto why=sol_rules::adapt(src,batch->boss);!why.empty())return why;
+        } else if(src.size()!=73716 || i32(src.data()+36)!=int(src.size()-56) ||
+           i32(src.data()+40)!=int(src.size()-56) || ops::rd(src.data()+src.size()-4)!=int(0x9e2a83c1u))
+          return "Boss object script version changed.";
+        bake::Bytes payload(src.begin()+52,src.end()-4),wrapped,header;
+        if(!script_pak::wrapPayload(u,a,payload,wrapped,header,err))return "Boss script failed. "+err;
+        u.swap(wrapped);a.swap(header);
+        log.push_back(f.base+(batch->boss==2?" Arcade EX":" Arcade boss"));
+      }
       if (f.swaps.empty() && f.edits.empty()) { r.uexp = u; r.uasset = a; }
       else if (!script_pak::rebuild(u, a, bbscript::instruction_sizes, static_cast<int>(bbscript::opcode::MAX), f.swaps, f.edits, r, err)) {
         log.push_back(f.base + ": " + err + ", " + std::to_string(asked) + " changes left out");
@@ -4200,6 +7121,11 @@ namespace {
       for (const std::string& s : r.left_out) log.push_back(f.base + ": left out: " + s);
       left += static_cast<int>(r.left_out.size());
       for (const std::string& s : r.notes) log.push_back(f.base + ": " + s);
+      if(batch)for(auto& block:f.swaps)if(block.add && block.kind==0) {
+        if(r.uexp.size()<60 || stateBytes(ops::Bytes(r.uexp.begin()+52,r.uexp.end()-4),block.name)!=block.code)
+          return "New state did not verify in the exported table. "+block.name;
+        batch->added.emplace_back(f.base,block.name);
+      }
       int renamed_here = 0;
       for (const BoxVariant& bv : variants) {
         if (&f == &files[2] || isObj(bv.state) != file_obj) continue;
@@ -4211,16 +7137,18 @@ namespace {
         } else
           log.push_back(f.base + ": " + objName(bv.state) + "'s own boxes for " + bv.sprite + " left out: " + (n < 0 ? "the move wasn't found in the script file" : "the move doesn't name that sprite in its own lines"));
       }
-      if (r.blocks + r.lines + renamed_here == 0) continue;
+      if (!boss && r.blocks + r.lines + renamed_here == 0) continue;
       (&f == &files[2] ? routines : moves) += r.blocks;
       lines += r.lines;
       log.push_back(f.base + ": " + std::to_string(r.blocks) + (&f == &files[2] ? " shared routines" : " moves and routines") + " replaced, " + std::to_string(r.lines) + " lines changed, " +
                     std::to_string(u.size()) + " -> " + std::to_string(r.uexp.size()) + " bytes");
+      if(!batch){
       const std::filesystem::path loose = out / "RED" / "Content" / std::filesystem::path(rel).parent_path();
       std::filesystem::create_directories(loose, ec);
       for (const auto& [ext, data] : {std::pair<const char*, const std::vector<uint8_t>*>{".uexp", &r.uexp}, {".uasset", &r.uasset}}) {
         std::ofstream o(loose / (f.base + ext), std::ios::binary | std::ios::trunc);
         o.write(reinterpret_cast<const char*>(data->data()), static_cast<std::streamsize>(data->size()));
+      }
       }
       pak.push_back({"RED/Content/" + rel + ".uasset", r.uasset});
       pak.push_back({"RED/Content/" + rel + ".uexp", r.uexp});
@@ -4245,15 +7173,27 @@ namespace {
       if (boxes && !bu.empty()) {
         const std::string rel = "Chara/" + chr + "/Common/Data/COL_" + chr;
         log.push_back("COL_" + chr + ": " + std::to_string(boxes) + " box changes, " + std::to_string(bu.size()) + " bytes");
-        const std::filesystem::path loose = out / "RED" / "Content" / std::filesystem::path(rel).parent_path();
+        if(!batch){
+      const std::filesystem::path loose = out / "RED" / "Content" / std::filesystem::path(rel).parent_path();
         std::filesystem::create_directories(loose, ec);
         for (const auto& [ext, data] : {std::pair<const char*, const std::vector<uint8_t>*>{".uexp", &bu}, {".uasset", &ba}}) {
           std::ofstream o(loose / ("COL_" + chr + ext), std::ios::binary | std::ios::trunc);
           o.write(reinterpret_cast<const char*>(data->data()), static_cast<std::streamsize>(data->size()));
         }
-        pak.push_back({"RED/Content/" + rel + ".uasset", ba});
+        }
+      pak.push_back({"RED/Content/" + rel + ".uasset", ba});
         pak.push_back({"RED/Content/" + rel + ".uexp", bu});
       } else boxes = 0;
+    }
+    if(batch){
+      if(prepost || other_layout || no_copy || left || boxes_left || boxes_failed || moves_left || (boxes_any && !boxes)) {
+        for(auto& line:log)COMBO_LOG("project build: "+line);
+        return "Build stopped. Some edits could not be included. "+(log.empty()?std::string("Check the boxes."):log.front());
+      }
+      batch->boxes=boxes;
+      batch->log.insert(batch->log.end(),log.begin(),log.end());
+      project_pack::combine(batch->files,std::move(pak));
+      return {};
     }
     auto writeLog = [&]() {
       std::ofstream o(out / "export_log.txt", std::ios::trunc);
@@ -4280,7 +7220,7 @@ namespace {
     if (no_sig) log.push_back("the game's .sig couldn't be copied: copy pakchunk0-WindowsNoEditor.sig next to the pak as " + chr + "_script_P.sig");
     writeLog();
     for (const std::string& l : log) COMBO_LOG("script & boxes: export pak: " + l);
-    return "Exported " + chr + "_script_P.pak to StriveLabs_scripts/export/" + chr + "/: " + std::to_string(moves) + (moves == 1 ? " move or routine, " : " moves and routines, ") + std::to_string(lines) +
+    return "Exported " + chr + "_script_P.pak to " + out.string() + ": " + std::to_string(moves) + (moves == 1 ? " move or routine, " : " moves and routines, ") + std::to_string(lines) +
            (lines == 1 ? " line" : " lines") + (routines ? ", " + std::to_string(routines) + (routines == 1 ? " shared routine (changes every character)" : " shared routines (change every character)") : std::string()) +
            (left ? ". " + std::to_string(left) + " left out (see export_log.txt)" : std::string()) +
            (prepost ? ". " + std::to_string(prepost) + " pre/post routines aren't in it (the pak export doesn't rebuild those)" : std::string()) +
@@ -4292,6 +7232,49 @@ namespace {
            (moves_left ? ". " + std::to_string(moves_left) + (moves_left == 1 ? " move-only box set was" : " move-only box sets were") + " left out (see export_log.txt)" : std::string()) + ".";
   }
 
+  std::string buildCombined(const mod_projects::Command& cmd,const mod_projects::Data& project,
+                            asw_entity* const ents[2],std::string& folder) {
+    using project_pack::fail;
+    const auto& chr=cmd.fighter;
+    if(cmd.side<0 || cmd.side>1 || !ents[cmd.side] || sideChr(ents[cmd.side])!=chr ||
+       !project.meta.id || project.meta.id!=mod_projects::current.load() || chr.size()!=3 ||
+       chr.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")!=std::string::npos ||
+       onNexus(ents[cmd.side]) || combo_trials::stockFight() || !combo_trials::trainingMode())
+      fail("Open a standard fighter in offline Training.");
+    if(!bbscript::instruction_sizes || !pak_mount::found())fail("Training data is not ready.");
+    Combined batch;
+    batch.boss=cmd.boss;
+    if(batch.boss && (chr!="SOL" || batch.boss<1 || batch.boss>2))fail("Choose Sol for the Arcade script.");
+    const auto root=mod_projects::home(project.meta.id);
+    batch.log.push_back(project.meta.name+"    revision "+std::to_string(project.revision));
+    batch.log.push_back("Fighter "+chr+"    includes shared edits used by other fighters");
+    collectLegs(batch,chr,root/"scripts"/"export"/chr/"legs",cmd.legs);
+    auto why=exportScriptPak(cmd.side,ents,&batch);
+    if(!why.empty())fail(why);
+    project_pack::Files colors;
+    why=mod_projects::collectColors(chr,colors);
+    if(!why.empty())fail(why);
+    int colorCount=int(colors.size());
+    project_pack::combine(batch.files,std::move(colors));
+    auto stem=project_pack::buildPrefix(project.meta.id,chr,batch.boss)+std::to_string(project.revision);
+    auto dst=root/"builds"/stem;
+    batch.log.push_back("Color files "+std::to_string(colorCount));
+    project_pack::publish(dst,stem,batch.files,batch.log);
+    folder=dst.string();
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr,exe,MAX_PATH);
+    const auto sig=std::filesystem::path(exe).parent_path().parent_path().parent_path()/"Content"/"Paks"/"pakchunk0-WindowsNoEditor.sig";
+    std::error_code ec;
+    std::filesystem::copy_file(sig,dst/(stem+"_P.sig"),ec);
+    auto msg="Verified "+std::to_string(batch.files.size())+" files. ";
+    if(batch.boxes)msg+=std::to_string(batch.boxes)+(batch.boxes==1?" box edit. ":" box edits. ");
+    if(!batch.added.empty())msg+=std::to_string(batch.added.size())+(batch.added.size()==1?" new state. ":" new states. ");
+    if(colorCount)msg+=std::to_string(colorCount)+" color files. ";
+    msg+="Saved builds/"+stem+"/"+stem+"_P.pak";
+    if(ec)msg+=". The companion .sig could not be copied.";
+    COMBO_LOG("project build: "+msg);
+    return msg;
+  }
   bool sEdited(const std::string& chr, const std::string& state, int offset, bool copy) {
     for (auto it = g_sedits.lower_bound(SKey{chr, state, offset, 0}); it != g_sedits.end() && it->first.chr == chr && it->first.state == state && it->first.offset == offset; ++it)
       if (it->first.copy == copy) return true;
@@ -4504,6 +7487,7 @@ namespace {
       }
       case Req::ResetSprite:
       case Req::ResetAll:
+        if(r.t==Req::ResetAll)finishLegTrial();
         if (r.t == Req::ResetSprite && !r.move.empty()) {
           if (g_shapes.erase(ShapeKey{r.chr, moveShapeName(r.sprite, r.move)})) g_shapes_dirty = true;
           return;
@@ -4540,6 +7524,7 @@ namespace {
   struct HistStep { std::string text, key; ULONGLONG when = 0; Snap after; };
   std::vector<HistStep> g_hist;
   int g_hist_at = 0;
+  bool projectTouched=false;
   bool g_hist_dirty = false;
   std::string g_hist_text, g_hist_key;
   Snap takeSnap() {
@@ -4570,7 +7555,7 @@ namespace {
       if (x->first != y->first || !sameShape(x->second, y->second)) return false;
     if (a.news.size() != b.news.size()) return false;
     for (auto x = a.news.begin(), y = b.news.begin(); x != a.news.end(); ++x, ++y)
-      if (x->first != y->first || x->second.stem != y->second.stem || x->second.routine != y->second.routine || x->second.code != y->second.code) return false;
+      if (x->first != y->first || x->second.stem != y->second.stem || x->second.routine != y->second.routine || x->second.edited != y->second.edited || x->second.code != y->second.code) return false;
     for (auto x = a.boxes.begin(), y = b.boxes.begin(); x != a.boxes.end(); ++x, ++y)
       if (x->first < y->first || y->first < x->first || !sameBox(x->second.now, y->second.now)) return false;
     for (auto x = a.sedits.begin(), y = b.sedits.begin(); x != a.sedits.end(); ++x, ++y)
@@ -4583,7 +7568,7 @@ namespace {
     g_hist_at = 0;
   }
   void histMark(const std::string& text, const std::string& key = std::string()) {
-    g_hist_dirty = true;
+    g_hist_dirty = true;projectTouched=true;
     g_hist_text = text;
     g_hist_key = key;
   }
@@ -4603,6 +7588,7 @@ namespace {
     }
     g_hist.resize(static_cast<size_t>(g_hist_at) + 1);
     g_hist.push_back({g_hist_text.empty() ? std::string("Change") : g_hist_text, g_hist_key, t, std::move(now)});
+    COMBO_LOG("script & boxes: step " + std::to_string(g_hist.size() - 1) + ": " + g_hist.back().text);
     if (g_hist.size() > 60) {
       g_hist[0].after = std::move(g_hist[1].after);
       g_hist.erase(g_hist.begin() + 1);
@@ -4680,7 +7666,8 @@ namespace {
     if (to < 0 || to >= static_cast<int>(g_hist.size()) || to == g_hist_at) return;
     const int from = g_hist_at;
     restoreSnap(g_hist[static_cast<size_t>(to)].after, ents);
-    g_hist_at = to;
+    if(!legActive && pose_guide::active()>=0)pose_guide::scriptRestored();
+    g_hist_at = to;projectTouched=true;
     g_hist_dirty = false;
     if (to == from - 1) v.status = "Undid: " + g_hist[static_cast<size_t>(from)].text;
     else if (to == from + 1) v.status = "Redid: " + g_hist[static_cast<size_t>(to)].text;
@@ -4697,6 +7684,12 @@ namespace {
       case SReq::Replace: return name + ": line replaced";
       case SReq::ResetLine: return name + ": line reset";
       case SReq::Reset: return name + ": reset";
+      case SReq::AuthorState:return "Created "+r.state;
+        case SReq::ExRotation:{
+          const auto& req=r.exRotation;
+          const auto key=pose::ex::commandAt(req.fighter,req.before,req.at);
+          return name+" / "+key.track+" "+pose::ex::property(req.op)+" +"+std::to_string(req.at);
+        }
       case SReq::File: return "Loaded file: " + r.folder + ".bbs";
       case SReq::Version:
         if (r.folder.empty()) return name + ": today's version";
@@ -4960,10 +7953,10 @@ std::map<std::string, std::string> moveLabels(const std::string& chr) {
 
 void init(const std::filesystem::path& ue4ss_dir) {
   g_dir = ue4ss_dir / "StriveLabs_scripts";
+  mod_projects::root=ue4ss_dir/"StriveLabs_projects";
   keepNearRoom();
   try {
-    const uintptr_t p = sigscan::get().scan("\x48\x83\xEC\x08\x4C\x8B\xC1\x48\x85\xD2\x0F\x85\x00\x00\x00\x00\x89\x91\x40\x01\x00\x00\xB0\x01\x48\x89\x91\x00\x01\x00\x00",
-                                            "xxxxxxxxxxxx????xxxxxxxxxxxxxxx");
+    const uintptr_t p = sigscan::get().scan(PAT_BOX_READER);
     auto* d = new PLH::x64Detour(p, reinterpret_cast<uint64_t>(&hook_ReadBoxes), reinterpret_cast<uint64_t*>(&orig_ReadBoxes));
     if (!d->hook()) orig_ReadBoxes = nullptr;
   } catch (...) {
@@ -4982,32 +7975,38 @@ void init(const std::filesystem::path& ue4ss_dir) {
   g_db.ok = readRon(db / "GGSTRonRemake.ron");
   readLabels(db / "labels.json");
   if (g_db.ok) readDescs(db / "idNameWithDescription.json");
-  std::lock_guard<std::mutex> lk(g_m);
-  g_view.db = g_db.ok;
-  g_view.db_note = g_db.ok ? std::to_string(g_db.instr.size()) + " instructions (BBScriptDX's database)"
-                           : "No instruction database (StriveLabs_scripts/db/GGSTRonRemake.ron): instructions show as numbers.";
-  COMBO_LOG("script & boxes: " + g_view.db_note);
+  const auto note = g_db.ok ? std::to_string(g_db.instr.size()) + " instructions (BBScriptDX's database)"
+                            : "No instruction database (StriveLabs_scripts/db/GGSTRonRemake.ron): instructions show as numbers.";
+  g_view.update([&](View& v) { v.db = g_db.ok; v.db_note = note; });
+  COMBO_LOG("script & boxes: " + note);
 }
 
 void toggle() {
   g_open = !g_open;
+  if(!g_open) { pose_guide::stop(); frame_pause::cancel(); }
   if (!g_open) { std::lock_guard<std::mutex> lk(g_req_m); g_reqs.clear(); }  // (one asked for as it closed would go in when it opens)
   if (!g_open) { std::lock_guard<std::mutex> lk(g_sreq_m); g_sreqs.clear(); }
-  std::lock_guard<std::mutex> lk(g_m);
-  g_view.open = g_open;
+  g_view.update([](View& v) { v.open = g_open.load(); });
 }
+void openForAnimation() { if (!g_open) toggle(); }
 bool isOpen() { return g_open && GetTickCount64() - g_ticked < 1000; }
-View view() { std::lock_guard<std::mutex> lk(g_m); return g_view; }
+std::shared_ptr<const View> viewSnapshot() { return g_view.read(); }
+View view() { return *viewSnapshot(); }
 void exportState(int side) { exportMove(side, std::string()); }
 void exportMove(int side, const std::string& name) {
   if (side < 0 || side > 1) return;
   { std::lock_guard<std::mutex> lk(g_export_m); g_export_name[side] = name; }
   g_export_state = side;
 }
+void exportCommonFile(int side) { exportMove(side,kWholeCommon); }
 void exportWholeFile(int side, bool objects) { exportMove(side, objects ? kWholeObjects : kWholeFighter); }
 void selectState(int side, const std::string& name) {
   if (side < 0 || side > 1) return;
   std::lock_guard<std::mutex> lk(g_sel_m);
+  if(g_sel_want[side]!=name) {
+    std::lock_guard<std::mutex> guard(frame_pause::guard);
+    if(frame_pause::request.player()==side) frame_pause::request.clear();
+  }
   g_sel_want[side] = name;
 }
 void setInline(int side, const std::vector<std::string>& keys) {
@@ -5017,6 +8016,15 @@ void setInline(int side, const std::vector<std::string>& keys) {
   if (g_inl_want[side].size() > 48) g_inl_want[side].resize(48);
 }
 void exportBoxes(int side) { g_export_boxes = side; }
+void linkState(int side,const std::string& chr,const std::string& move,int offset,const std::string& key,const std::vector<uint8_t>& before) {
+  SReq r;r.t=SReq::Paste;r.state=move;r.side=side;r.folder=chr;r.offset=offset;r.value=1;
+  r.field=mod_projects::current.load();r.posePlan.before=before;r.posePlan.state=key;
+  r.text=author::link(move,key);sask(std::move(r));
+}
+void newState(int side,const std::string& chr,const std::string& key,const std::string& text,bool copy) {
+  SReq r;r.t=SReq::AuthorState;r.state=key;r.side=side;r.folder=chr;r.value=copy?1:0;
+  r.field=mod_projects::current.load();r.text=text;sask(std::move(r));
+}
 void exportPak(int side) { g_export_pak = side; }
 void editBox(int side, const std::string& sprite, int index, const BoxView& b, bool undo_point, const std::string& move) {
   Req r;
@@ -5033,6 +8041,291 @@ void copyBox(int side, const std::string& sprite, int index, int fields, const s
   ask(std::move(r));
 }
 void resetSprite(const std::string& chr, const std::string& sprite, const std::string& move) { Req r; r.t = Req::ResetSprite; r.chr = chr; r.sprite = sprite; r.move = move; ask(std::move(r)); }
+#if defined(STRIVELABS_MOTION_SELF_TEST)
+// Dedicated no-render game-thread check against the mounted packages.
+// No live animation, actor, input, project or game settings are touched.
+template<class Run> static void motionCases(Run run){
+  for(std::string who:{"SOL","KAO","CHP","ELP","FAU","INO","SIN","UNI","VEN"})
+    for(std::string suffix:{"200","232","254"})run(who,suffix);
+  for(std::string who:{"ABA","ABS","ANJ","AXL","BKN","COS","JHN","KYK","NAG","TST"})run(who,"200");
+  run("JKO","205");run("LEO","270");run("RAM","232");run("RAM","233");run("BGT","232");
+  run("KAO","410");run("KYK","232");
+  run("MLL","530");run("MAY","271");run("MAY","320");
+  run("GLD","200");run("MAY","200");run("MLL","200");
+  run("JHN","640");run("KYK","071");run("ABA","202");run("ABA","501cs");
+  run("JHN","213");run("JKO","234");run("UNI","033");run("UNI","068");run("UNI","082");
+}
+// Hidden diagnostic only. The engine owns the test objects. Inspect their
+// compressed streams through the same resolver as the Training preview.
+// No channel on a loaded object is changed by this test.
+void motionNative(){
+  using namespace RC::Unreal;
+  if(!IsInGameThread() || !pak_mount::found()){COMBO_LOG("motion native: unavailable");return;}
+  try{
+    auto* registry=static_cast<UAssetRegistry*>(UAssetRegistryHelpers::GetAssetRegistry().ObjectPointer);
+    if(!registry){COMBO_LOG("motion native: registry unavailable");return;}
+    // Optional comparison of an installed project in the hidden check.
+    wchar_t exe[MAX_PATH]{};
+    if(GetModuleFileNameW(nullptr,exe,MAX_PATH)){
+      std::wistringstream args(GetCommandLineW());std::wstring arg;
+      while(args>>arg){
+        const auto file=project_pack::checkPakArgument(arg);
+        if(file.empty())continue;
+        const auto base=std::filesystem::path(exe).parent_path().parent_path().parent_path();
+        try{
+          auto result=project_pack::checkMounted(base/"Content"/"Paks"/"~mods"/file,pak_mount::readFile);
+          COMBO_LOG("motion project: "+result.summary());
+        }catch(const std::exception& e){COMBO_LOG("motion project: "+std::string(e.what()));}
+      }
+    }
+
+    int matched=0,total=0;
+    auto run=[&](const std::string& who,const std::string& stem){
+      WeaponSet set;
+      if(!set.load(who,stem)){++total;COMBO_LOG("motion native: missing "+stem);return;}
+      for(const auto& part:set.items){
+        ++total;
+        const auto& asset=part.asset;
+        const auto& b=asset.package.uexp;const auto& l=asset.weapon;
+        const auto full="/Game/"+part.path+"."+part.path.substr(part.path.rfind('/')+1);
+        TrainingLeg clip;
+        clip.path.assign(full.begin(),full.end());
+        clip.trackMap.assign(b.begin()+l.map,b.begin()+l.map+4*l.n);
+        clip.before.assign(b.begin()+l.first,b.begin()+l.end);
+        auto data=registry->GetAssetByObjectPath(FName(clip.path.c_str(),FNAME_Add));
+        const auto label=stem+" "+part.part;
+        if(!data.PackageName().GetComparisonIndex()){COMBO_LOG("motion native: no registry entry "+label);continue;}
+        auto* loaded=UAssetRegistryHelpers::GetAsset(data);
+        if(!loaded){COMBO_LOG("motion native: load failed "+label);continue;}
+        if(!clip.find(clip.before,false)){COMBO_LOG("motion native: stream unavailable "+label);continue;}
+        auto wrong=clip.before;wrong.back()^=1;
+        if(clip.find(wrong,false)){COMBO_LOG("motion native: mismatch guard failed "+label);continue;}
+        ++matched;COMBO_LOG("motion native: matched "+label+" bytes="+std::to_string(clip.before.size()));
+      }
+    };
+    motionCases([&](const std::string& who,const std::string& suffix){run(who,foldedWeapon(who)+suffix);});
+    COMBO_LOG("motion native: complete "+std::to_string(matched)+"/"+std::to_string(total));
+  }catch(...){COMBO_LOG("motion native: registry check unavailable");}
+}
+
+
+void motionCheck(const std::filesystem::path& catalog){
+  // Audit script boundaries with the same size table the in-game editor
+  // uses. Missing database descriptions must never shorten the walk.
+  if(pak_mount::found()){
+    bbscript::BBSInitializeFunctions();
+    ops::Db db;
+    if(bbscript::scriptReaderAvailable() && ops::readRon(catalog,db)){
+      std::map<int,int> missing;
+      int files=0,total=0,states=0;
+      for(const auto& actor:gameinfo::roster)for(const char* suffix:{"","EF"}){
+        const std::string who=actor.code;
+        bake::Bytes a,b;
+        ++total;
+        if(!readWeaponPair("Chara/"+who+"/Common/Data/BBS_"+who+suffix,a,b) || b.size()<60)continue;
+        int n=ops::rd(b.data()+52);
+        if(n<=0 || n>8000 || 60+size_t(n)*36>b.size())continue;
+        size_t k=56+size_t(n)*36,end=b.size()-4;
+        while(k+4<=end){
+          int op=ops::rd(b.data()+k);
+          if(op<0 || op>=int(bbscript::opcode::MAX))break;
+          int length=bbscript::instruction_sizes[op];
+          if(length<4 || length%4 || size_t(length)>end-k)break;
+          auto it=db.instr.find(op);
+          if(it==db.instr.end() || it->second.size!=length)missing[op]=length;
+          k+=length;
+        }
+        if(k==end){++files;states+=n;}
+        else COMBO_LOG("motion script: incomplete "+who+suffix+" at "+std::to_string(k));
+      }
+      for(auto& [op,size]:missing)COMBO_LOG("motion script: size "+std::to_string(op)+" "+std::to_string(size));
+      COMBO_LOG("motion script: complete "+std::to_string(files)+"/"+std::to_string(total)+" states="+std::to_string(states));
+    }else COMBO_LOG("motion script: unavailable");
+  }
+  if(!pak_mount::found()){COMBO_LOG("motion self-test: file reader unavailable");return;}
+  // Read and rebuild in temporary buffers, using the game's mounted body
+  // clips, including a shared key and an evenly spaced rotation channel.
+  auto legCheck=[](const std::string& who,const std::string& suffix,int time)->bool{
+    auto code=foldedWeapon(who),root="Chara/"+who+"/Costume01/";
+    bake::Package sk,clip,verify;
+    bake::Bytes a,b;std::string why;std::vector<std::string> bones;
+    if(!(readWeaponPair(root+"Mesh/"+code+"_body_Skeleton",a,b) ||
+         readWeaponPair(root+"Mesh/"+code+"/"+code+"_body_Skeleton",a,b)) ||
+       !sk.parse(a,b,why) || !leg_bake::skeleton(sk,bones) ||
+       !readWeaponPair(root+"Animation/Default/body/"+code+suffix+"_body01",a,b) ||
+       !clip.parse(a,b,why))return false;
+    const auto it=std::find(bones.begin(),bones.end(),"G_thigh_L");
+    if(it==bones.end())return false;
+    int id=int(it-bones.begin());
+    std::vector<leg_bake::Edit> edits={{"G_thigh_L",time,{6,-4,9}}};
+    wp::Layout start,finish;wp::Channel first,last;
+    if(!start.parse(b,int(bones.size())) || !start.channel(b,id,1,first))return false;
+    if(!wp::isolateLegKeys(clip,bones,edits,a,b,false).empty() ||
+       !leg_bake::apply(b,bones,edits).empty() || !verify.parse(a,b,why) ||
+       !finish.parse(b,int(bones.size())) || !finish.channel(b,id,1,last))return false;
+    for(int t=0;t<start.frames && t<=start.endFrame;t+=5){
+      auto dist=(first.sample(t,true)-last.sample(t,true)).length();
+      if(t==time ? dist<.001f : dist!=0.f)return false;
+    }
+    return true;
+  };
+  for(auto example:{std::pair{"SOL","200"},std::pair{"ZAT","200"},std::pair{"USG","045"}}){
+    const bool ok=legCheck(example.first,example.second,std::string(example.first)=="SOL"?25:0);
+    COMBO_LOG("motion leg: "+std::string(example.first)+example.second+(ok?" PASS":" FAILED"));
+  }
+
+  int passed=0,total=0,poses=0,files=0,arms=0,replays=0,replayKeys=0;
+  auto test=[&](const std::string& who,const std::string& stem)->std::string{
+    auto lower=foldedWeapon(who);
+    WeaponSet set;
+    if(!set.load(who,stem))return "weapon unavailable";
+    bake::Package sk;bake::Bytes a,b;std::string why;
+    wp::BodyRig rig;
+    if(!readWeaponPair("Chara/"+who+"/Costume01/Mesh/"+lower+"_body_Skeleton",a,b) ||
+       !sk.parse(a,b,why) || !rig.load(sk))return "body unavailable";
+    int automatic=0,held=0,n=0,branches=0;
+    std::string parts;
+    for(auto& item:set.items){
+      auto& c=item.asset;
+      parts+=" "+item.part;
+      for(auto& bone:item.branches){
+        if(!item.choose(bone.id))return "branch";
+        ++branches;
+        for(int t=0;t<c.weapon.endFrame;t+=5){
+          pose_guide::Sample s;
+          if(!rig.sample(c,t,s))return "arm hierarchy unavailable at "+std::to_string(t);
+          wp::Binding link;
+          if(bone.automatic && c.bind(s,t,wp::Automatic,link))++automatic;
+          else if(!c.bind(s,t,(bone.id%2?wp::Left:wp::Right),link))return "root unavailable";
+          pose_guide::Angles v{};v[4]={6,11,-7};v[5]={4,-10,7};
+          wp::Transform delta;
+          if(!link.delta(pose_guide::rotate(s,v),delta))return "invalid pose delta";
+          if(!c.track.exact(t))++held;
+          bake::Bytes changed;std::vector<size_t> keys;
+          if(!c.preview(t,delta,changed,keys))return "preview failed";
+          auto copy=c.package.uexp;auto first=c.weapon.first;
+          for(auto k:keys)std::memcpy(copy.data()+first+k,changed.data()+k,12);
+          wp::Track view;
+          if(!view.readFrom(c.weapon,copy,bone.id) || !wp::serializedNear(view.at(t),delta*c.track.at(t)))return "preview mismatch";
+          for(auto k:keys)std::memcpy(copy.data()+first+k,c.package.uexp.data()+first+k,12);
+          if(copy!=c.package.uexp)return "restore mismatch";
+          if(t%10==0)item.edits[bone.id][t]=delta;
+          ++n;
+        }
+      }
+      TrainingLeg trial;
+      if(item.planReplay(trial)){
+        auto copy=trial.before;
+        trial.write(copy.data(),trial.after);
+        if(copy!=trial.after)return "replay mismatch";
+        trial.write(copy.data(),trial.before);
+        if(copy!=trial.before)return "replay restore mismatch";
+        ++replays;for(const auto& entry:item.edits)replayKeys+=int(entry.second.size());
+      }
+      if(!item.build(a,b,why))return "export "+item.part+" "+why;
+    }
+    poses+=n;arms+=branches;files+=int(set.items.size());
+    COMBO_LOG("motion self-test: "+stem+" PASS poses="+std::to_string(n)+" branches="+std::to_string(branches)+
+              " near="+std::to_string(automatic)+" held="+std::to_string(held)+parts);
+    return {};
+  };
+  auto run=[&](std::string who,std::string suffix){
+    ++total;auto stem=foldedWeapon(who)+suffix;
+    auto why=test(who,stem);
+    if(why.empty())++passed;
+    else COMBO_LOG("motion self-test: "+stem+" SKIP "+why);
+  };
+  motionCases(run);
+  COMBO_LOG("motion self-test: complete, "+std::to_string(passed)+"/"+std::to_string(total)+" clips, "+std::to_string(files)+
+            " files, "+std::to_string(arms)+" branches, "+std::to_string(poses)+" poses, replay files="+std::to_string(replays)+" edits="+std::to_string(replayKeys));
+}
+#endif
+
+void beforeAdvance() {
+  pose_guide::cancelRestore();
+  if(!releaseBorrowed())finishLegTrial();
+  if(grip.written)grip.release();
+  for(auto& cell:frozenCell)if(cell.actor)cell={};
+  if(still.capture)clearStill();
+  std::lock_guard<std::mutex> guard(stillMutex);
+  desiredStill={};
+}
+int pose::onFrame(unsigned capture,int frame,const pose::Pose& base,const pose::Pose& value) {
+  StillRequest req;req.capture=capture;req.frame=frame;req.time=GetTickCount64();
+  req.playing=base;req.wanted=value;
+  {std::lock_guard<std::mutex> guard(stillMutex);desiredStill=req;}
+  return stillState.load();
+}
+int pose::smearMode(unsigned id,int set){
+  static std::atomic<uint64_t> selection{0};
+  if(set>=0 && set<=4)selection=(uint64_t(id)<<32)|unsigned(set);
+  const uint64_t current=selection.load();
+  return (current>>32)==id?int(current&255):0;
+}
+int pose::gripMode(unsigned id,const std::string& sprite,int set){
+  if(set<0 || set>wp::RightGuided)return handMode(id,sprite);
+  std::lock_guard<std::mutex> lock(handMutex);
+  if(id!=handCapture){handCapture=id;handOverrides.clear();}
+  if(set==0)handOverrides.erase(sprite);else handOverrides[sprite]=set;
+  gripRevision.fetch_add(1);
+  return set;
+}
+std::vector<std::string> pose::weaponParts(unsigned id,const std::string& sprite){
+  std::lock_guard<std::mutex> lock(handMutex);
+  auto it=partList.find(sprite);
+  return partCapture==id && it!=partList.end()?it->second:std::vector<std::string>{};
+}
+int pose::gripStatus(){return handStatus.load();}
+bool pose::replayingWeapon(){return replayRunning.load();}
+void pose::stopWeapon(){stopReplay=true;}
+void pose::exportMotion(int side,Plan p,unsigned id,bool saved,bool replay){
+  if(side<0 || side>1 || !id || p.state.empty() || p.opening || p.sprites.empty() ||
+     p.original.size()!=p.sprites.size() || p.duration.size()!=p.sprites.size())return;
+  if(saved){p.draft.first=0;p.draft.stop=int(p.sprites.size())-1;}
+  else if(!pose::validatePose(p).empty())return;
+  p.weaponCapture=id;p.savedMotion=saved;
+  SReq r;r.t=SReq::PoseEdit;r.side=side;r.state=p.state;r.value=replay?-2:-1;r.posePlan=std::move(p);sask(std::move(r));
+}
+bool pose::testingLeg(){return legActive.load();}
+void pose::undoLeg(){legUndo=true;}
+void pose::saveLegPreview(unsigned capture){if(legActive && capture)legSave=capture;}
+void pose::ex::apply(int side,const SideView& view,const Key& key,const Values& values){
+  if(side<0 || side>1 || !key || (view.sel_kind!=kMove && view.sel_kind!=kRoutine) || view.sel_code.size()>(1u<<20) ||
+     key.at>=view.sel_code.size() || key.value==values || !valid(values,key.op))return;
+  SReq r;
+  r.t=SReq::ExRotation;r.side=side;r.state=view.selected;r.offset=int(key.at);
+  r.field=mod_projects::current.load();
+  r.value=view.sel_kind;
+  r.exRotation={view.move_owner,view.selected,view.move_version,view.sel_code,key.at,values,key.op};
+  sask(std::move(r));
+}
+void pose::tryLeg(int side,pose::Plan p,int frame) {
+  if(side<0 || side>1 || frame<0 || frame>=360 || !pose::validatePose(p).empty())return;
+  if(p.fighter=="BED"){
+    if(p.armAnimation || !pose::allowsLegs(p))return;
+  }else if(p.armAnimation ? (pose::legs(p) || !pose::armKeyError(p).empty()) : !pose::legs(p))return;
+  SReq r;r.t=SReq::PoseEdit;r.side=side;r.state=p.state;r.value=2+frame;r.posePlan=std::move(p);sask(std::move(r));
+}
+void pose::apply(int side, pose::Plan p, bool alignOnly) {
+  if (side<0 || side>1 || p.state.empty() || (alignOnly ? !p.error.empty() : !pose::validatePose(p).empty())) return;
+  if(!alignOnly && p.fighter!="BED" && (pose::changesForearm(p) || (p.keysOnly && pose::changesUpper(p))))p.armAnimation=true;
+  SReq r;
+  r.t=SReq::PoseEdit;
+  r.value=alignOnly?1:0;
+  r.side=side;
+  r.state=p.state;
+  r.posePlan=std::move(p);
+  sask(std::move(r));
+}
+void transfer::apply(int side, transfer::Plan p) {
+  if (!p.mask || side < 0 || side > 1 || p.state.empty()) return;
+  SReq r;
+  r.t = SReq::Transfer;
+  r.side = side;
+  r.state = p.state;
+  r.plan = std::move(p);
+  sask(std::move(r));
+}
 void resetAll() { Req r; r.t = Req::ResetAll; ask(std::move(r)); }
 void setFrames(int side, const std::string& state, int offset, int frames) { SReq r; r.t = SReq::Frames; r.side = side; r.state = state; r.offset = offset; r.value = frames; sask(std::move(r)); }
 void setLevel(int side, const std::string& state, int offset, int level) { SReq r; r.t = SReq::Level; r.side = side; r.state = state; r.offset = offset; r.value = level; sask(std::move(r)); }
@@ -5109,6 +8402,7 @@ std::vector<std::pair<std::string, std::string>> moveFiles(const std::string& ch
       if (e.path().extension() != ".bbs") continue;
       try {
         const std::string stem = e.path().stem().string();
+        if(shared && stem=="CMNEF_whole")continue;  // combined export, not a routine preset
         for (const std::string& n : moveFileNames(e.path())) out.push_back({stem, shared ? kSharedPrefix + n : cmn_obj ? kCommonObjPrefix + n : obj ? kObjectPrefix + n : n});
       } catch (...) {}
     }
@@ -5173,24 +8467,29 @@ void setOldHurtboxes(bool on) { g_old_want = on; }
 
 namespace { bool g_holding = false; }
 void outsideTraining() {
+  weaponReplay.reset();grip.reset();clearStill();finishLegTrial();legUndo=false;legSave=0;
+  g_sclear=true;g_smsg.clear();
+  pose_guide::stop(); frame_pause::cancel();
   if (g_old_live.load(std::memory_order_relaxed) || g_old_base[0] || g_old_base[1]) oldBoxesOff();
   if (g_shape_live.load(std::memory_order_relaxed) || !g_shape_map.empty()) shapesOff(asw_engine::get());
   g_shape_cols = 0;
   g_shapes_dirty = !g_shapes.empty();
   g_file_job = FileJob{};
-  if (!g_keep && !g_holding && !combo_trials::stockFight()) { g_shapes.clear(); g_new_units.clear(); }
+  if (!g_keep && !mod_projects::current.load() && !g_holding && !combo_trials::stockFight()) { g_shapes.clear(); g_new_units.clear(); }
   { std::lock_guard<std::mutex> lk(g_io_m); g_io_save.clear(); g_io_load.clear(); }  // (not carried into the next training)
   g_reload_at = 0;
   { std::lock_guard<std::mutex> lk(g_sreq_m); g_sreqs.clear(); }
   // In case a COL file outlives training (into an online fight, a replay, versus): the game's boxes go back before the
   // fight runs. Kept edits are picked up again in training, on the copies they find there. The same for script edits.
   if (!g_pending.empty()) keepPending("when training was left");
+  liveOff();
   for (auto& kv : g_sedits) putBackSEdit(kv.second);
   for (auto& kv : g_swaps) putBackSwap(kv.second);
   putBackRoutines();
-  if (!g_keep && !g_holding && !combo_trials::stockFight()) { g_sedits.clear(); g_swaps.clear(); g_rswaps.clear(); g_hist.clear(); g_hist_at = 0; g_hist_dirty = false; }
+  if (!g_keep && !mod_projects::current.load() && !g_holding && !combo_trials::stockFight()) { g_sedits.clear(); g_swaps.clear(); g_rswaps.clear(); g_hist.clear(); g_hist_at = 0; g_hist_dirty = false; }
   dropScans();  // (the game may build its move lists again: found again in training)
   g_ef.clear();
+  g_previewScripts[0] = g_previewScripts[1] = {};
   g_shared = SharedCache{};
   g_code_len.clear();
   if (g_edits.empty()) return;
@@ -5200,7 +8499,7 @@ void outsideTraining() {
     ed.at.clear();
   }
   g_cols.clear();
-  if (!g_keep && !g_holding && !combo_trials::stockFight()) { g_edits.clear(); g_undo.clear(); }
+  if (!g_keep && !mod_projects::current.load() && !g_holding && !combo_trials::stockFight()) { g_edits.clear(); g_undo.clear(); }
 }
 
 void showObject(int side, const void* id) { if (side >= 0 && side < 2) g_show[side] = id; }
@@ -5224,6 +8523,9 @@ namespace {
   }
 }
 
+namespace {
+#include "project_session.inc"
+}
 void tick() {
   {
     static bool held = false;
@@ -5236,6 +8538,9 @@ void tick() {
     held = hold;
     if (hold) return;
   }
+  if(stopReplay.exchange(false) && replayRunning){weaponReplay.reset();g_smsg="Stopped weapon replay.";}
+  if(legUndo.exchange(false))finishLegTrial(true);
+  if(legActive && legTrial.project!=mod_projects::current.load())finishLegTrial();
   g_ticked = GetTickCount64();
   asw_engine* engine = asw_engine::get();
   asw_entity* ents[2] = {};
@@ -5250,6 +8555,9 @@ void tick() {
       if (f != files[i]) { fresh = true; files[i] = f; }
     }
     if (fresh) {
+      pose_guide::cancelRestore();
+      weaponReplay.reset();grip.reset();clearStill();finishLegTrial();
+      frame_pause::cancel();
       {
         static ULONGLONG taken = 0;
         std::vector<std::string> got = combo_trials::takeServedToday();
@@ -5268,11 +8576,13 @@ void tick() {
       g_col_tried[0].clear();
       g_col_tried[1].clear();
       g_ef.clear();
+      g_previewScripts[0] = g_previewScripts[1] = {};
       g_shared = SharedCache{};
       g_code_len.clear();
       if (!g_pending.empty()) keepPending("when the fight was loaded again");
       // Put back first, where the memory still holds our values (a file that outlived the fight must not keep them),
       // then the records go: picked up again on the new files
+      liveOff();
       for (auto& kv : g_sedits) putBackSEdit(kv.second);
       for (auto& kv : g_swaps) putBackSwap(kv.second);
       putBackRoutines();
@@ -5281,7 +8591,7 @@ void tick() {
         for (hitbox* p : ed.at) if (writable(p, sizeof(hitbox)) && static_cast<int>(p->type) == ed.orig.kind && same(*p, ed.now)) put(p, ed.orig);
         ed.at.clear();
       }
-      if (!g_keep) { g_new_units.clear(); g_shapes.clear(); g_edits.clear(); g_undo.clear(); g_sedits.clear(); g_swaps.clear(); g_rswaps.clear(); g_hist.clear(); g_hist_at = 0; g_hist_dirty = false; g_file_watch.clear(); }
+      if (!g_keep && !mod_projects::current.load()) { g_new_units.clear(); g_shapes.clear(); g_edits.clear(); g_undo.clear(); g_sedits.clear(); g_swaps.clear(); g_rswaps.clear(); g_hist.clear(); g_hist_at = 0; g_hist_dirty = false; g_file_watch.clear(); }
       g_file_queue.clear();
     }
     {
@@ -5323,7 +8633,7 @@ void tick() {
       }
       const std::string note = g_db.ok ? std::to_string(g_db.instr.size()) + " instructions (BBScriptDX's database)"
                                        : "No instruction database (StriveLabs_scripts/db/GGSTRonRemake.ron): instructions show as numbers.";
-      { std::lock_guard<std::mutex> lk(g_m); g_view.db = g_db.ok; g_view.db_note = note; }
+      g_view.update([&](View& v) { v.db = g_db.ok; v.db_note = note; });
       g_smsg = "Database read again: " + note;
       g_sel_cache[0] = Sel{};
       g_sel_cache[1] = Sel{};
@@ -5333,6 +8643,7 @@ void tick() {
       COMBO_LOG("script & boxes: " + g_smsg);
     }
     if (!g_pending.empty()) resolvePending(ents);
+    liveSync(engine, ents);
     oldBoxesTick(ents, fresh);
     shapesTick(engine, ents, fresh);
   }
@@ -5340,6 +8651,21 @@ void tick() {
   {  // Script edits asked for by the UI
     std::vector<SReq> sreqs;
     { std::lock_guard<std::mutex> lk(g_sreq_m); sreqs.swap(g_sreqs); }
+    if(auto capture=legSave.exchange(0);capture && legActive){
+      auto h=pose_guide::history();
+      if(!g_open || h.id!=capture || capture!=legTrial.capture || h.side!=legTrial.side ||
+         h.fighter!=legTrial.previewPlan.fighter || h.move!=legTrial.previewPlan.state ||
+         legTrial.project!=mod_projects::current.load() || !Timeline::instance().isPaused()){
+        g_smsg="Preview changed. Pause the edited move again before exporting.";
+      }else{
+        // Restore the live animation before passing the same checked draft
+        // to the standard export path. Never package a preview twice.
+        SReq r;r.t=SReq::PoseEdit;r.side=h.side;r.state=h.move;r.value=0;
+        r.posePlan=legTrial.previewPlan;
+        if(finishLegTrial())sreqs.push_back(std::move(r));
+        else g_smsg="The preview clip changed. No file exported.";
+      }
+    }
     size_t reload_from = sreqs.size();
     bool reloading = false;
     int reload_kept = 0;
@@ -5466,7 +8792,8 @@ void tick() {
   if (g_open || std::any_of(g_sedits.begin(), g_sedits.end(), [](const auto& kv) { return isObj(kv.first.state); }) ||
       std::any_of(g_swaps.begin(), g_swaps.end(), [](const auto& kv) { return isObj(kv.first.second); }) ||
       std::any_of(g_rswaps.begin(), g_rswaps.end(), [](const auto& kv) { return isObj(kv.first.second); })) {
-    for (int i = 0; i < 2; i++) if (ents[i]) wantEf(sideChr(ents[i]), ents);
+    ScriptObjects objects;
+    for (int i = 0; i < 2; i++) if (ents[i]) wantEf(sideChr(ents[i]), ents, &objects);
     wantCommonEf(engine);
     if (engine) {
       const std::string chrs[2] = {sideChr(ents[0]), sideChr(ents[1])};
@@ -5493,7 +8820,8 @@ void tick() {
     g_ver_note.clear();
   }
   syncAll(engine);  // (open or closed: the edits stay, and go back on the copies a new fight loads as their sprites show)
-  if (!g_open) return;
+  if(legActive && !g_open && (!legTrial.borrowed.empty() || !machineTrial.stem.empty()))finishLegTrial();
+  if (!g_open) {weaponReplay.reset();grip.reset();clearStill();return;}
   // What each side shows: the fighter, or the object asked for while it's still out
   asw_entity* shown[2] = {ents[0], ents[1]};
   std::vector<ObjView> objects[2];
@@ -5520,26 +8848,35 @@ void tick() {
     if (object[i] < 0) g_show[i] = nullptr;  // (gone: back to the fighter, and a later object in its slot isn't taken for it)
     g_ent[i] = shown[i];
   }
-  View v;
+  editor_view::Store<View>::Draft nextView;
+  auto& v = nextView.get();
+  if(legActive || pose_guide::active()<0)pose_guide::cancelRestore();
+  bool previewReady=true;
   for (const auto& kv : sharedRoutines(engine)) v.shared_routines.push_back(kv.first);
   if (const auto ce = g_ef.find("CMN"); ce != g_ef.end() && !ce->second.files.empty()) v.shared_objects = ce->second.files.front().names;
   v.open = true;
   v.db = g_db.ok;
   {
-    std::lock_guard<std::mutex> lk(g_m);
-    v.db_note = g_view.db_note;
-    v.status = g_view.status;
+    const auto previous = viewSnapshot();
+    v.db_note = previous->db_note;
+    if(previous->side[0].chr==sideChr(ents[0]) && previous->side[1].chr==sideChr(ents[1]))
+      v.status = previous->status;
   }
   for (int i = 0; i < 2; i++) {
     SideView& s = v.side[i];
+    const bool restoring=pose_guide::restorePending() && pose_guide::active()==i;
     asw_entity* e = shown[i];
-    if (!e) continue;
+    if (!e) {
+      std::lock_guard<std::mutex> lk(frame_pause::guard);
+      if(frame_pause::request.player()==i) frame_pause::request.clear();
+      continue;
+    }
     s.present = true;
     s.objects = std::move(objects[i]);
     s.object = object[i];
     const char* sn = e->get_sprite_name();
     s.sprite = std::string(sn, strnlen(sn, 32));
-    s.chr = chrOf(s.sprite);
+    s.chr = (e==ents[i] && s.sprite=="null") ? sideChr(e) : chrOf(s.sprite);
     s.sprite_frame = e->sprite_duration;
     s.sprite_frames = e->sprite_total_duration;
     s.sx = e->scale_x < 0 ? -1 : 1;
@@ -5569,11 +8906,24 @@ void tick() {
       if (st.buf != buf || st.names.empty() || states_of[i] != fe) { readStates(fe, st); states_of[i] = fe; }  // (a new fighter too)
       s.states = st.names;
       s.routines = st.routines;
+      s.ex_scripts=st.ex_scripts;
       wantEf(fchr, ents);
+      bool ef_found = false;
       if (auto ef = g_ef.find(fchr); ef != g_ef.end() && !ef->second.files.empty()) {
         s.obj_states = ef->second.files.front().names;
         s.obj_routines = ef->second.files.front().routines;
-      } else s.obj_note = ef != g_ef.end() && ef->second.tries > 1 ? std::string(kEfWait) : std::string("Looking for this fighter's object script...");
+        ef_found = true;
+      }
+      for (const auto& [nk, nu] : g_new_units) {
+        if (nk.first != fchr || isShared(nk.second) || gameHas(nk.first, nk.second)) continue;
+        std::vector<std::string>& to = isObj(nk.second) ? (nu.routine ? s.obj_routines : s.obj_states) : (nu.routine ? s.routines : s.states);
+        const std::string n = objName(nk.second);
+        if (std::find(to.begin(), to.end(), n) == to.end()) to.push_back(n);
+        s.new_keys.push_back(nk.second);
+        if(linkReady(fchr,nk.second))s.links.push_back(nk.second);
+      }
+      if (const auto ef = g_ef.find(fchr); !ef_found) s.obj_note = ef != g_ef.end() && ef->second.tries > 1 ? std::string(kEfWait) : std::string("Looking for this fighter's object script...");
+      pose_guide::selectFirst(i,s);
       std::string want;
       { std::lock_guard<std::mutex> lk(g_sel_m); want = g_sel_want[i]; }
       Sel& sel = g_sel_cache[i];
@@ -5586,11 +8936,14 @@ void tick() {
         sel.start = start;
         readScriptAt(start, sel.c);
       }
+      s.move_owner = fchr;
+      s.move_version = copyVer(fchr);
       s.selected = sel.name;
-      s.sel_script = sel.c.script;
       if (sel.start) {
         const ULONGLONG now_ms = GetTickCount64();
         if (sel.code_at != sel.start || sel.gen != g_code_gen || now_ms - sel.read >= 250) {
+          // An incomplete decode at this same address also needs a retry.
+          if(restoring && sel.code_at==sel.start)readScriptAt(sel.start,sel.c);
           sel.code = unitBytes(sel.start);
           sel.code_at = sel.start;
           sel.gen = g_code_gen;
@@ -5598,6 +8951,7 @@ void tick() {
         }
         s.sel_code = sel.code;
       }
+      s.sel_script = sel.c.script;
       {
         static MarkCache sel_marks[2];
         unitMarks(sel_marks[i], i, un.chr, sel.name.empty() ? std::string() : un.state, s.sel_code, s.sel_script, s.sel_added, s.sel_paste_id);
@@ -5629,6 +8983,19 @@ void tick() {
           const std::string& f = sw->second.folder;
           const std::string off = sw->second.at.empty() ? std::string(" (not on)") : std::string();
           if (!off.empty() && !sw->second.no.empty()) s.sel_off = sw->second.no;
+          // The script view may already contain the edit while the game's
+          // own move list is still being prepared by the existing loader.
+          if(kind==kMove && f.rfind("edit:",0)==0 && off.empty()) {
+            const auto* file=g_states[i].buf;
+            s.playback=g_table_scans.count(file) ? SideView::Playback::Preparing : SideView::Playback::Unconfirmed;
+            if(auto copies=g_table_copies.find(file); copies!=g_table_copies.end()) {
+              for(const auto& entry:sw->second.at) if(entry.ptr) {
+                const auto addr=reinterpret_cast<uintptr_t>(entry.entry);
+                for(const auto& table:copies->second) if(entry.ptr==table.ptr && addr>=table.base && addr-table.base<table.size)
+                  s.playback=SideView::Playback::Ready;
+              }
+            }
+          }
           if (f.rfind("file:", 0) == 0) { s.sel_file = f.substr(5); s.sel_loaded = s.sel_file + ".bbs" + off; }
           else if (f.rfind("edit:", 0) == 0) { s.sel_file = f.substr(5); s.sel_loaded = "lines changed" + off; }
           else s.sel_loaded = verLabel(f) + off;
@@ -5682,7 +9049,7 @@ void tick() {
           COMBO_LOG("script & boxes: its lines open in " + fchr + " " + sel.name + ": " + (l.empty() ? std::string("none") : l));
         }
       }
-      if (sel.start && reinterpret_cast<const char*>(sel.start) == e->first_script_cmd)  // it's the move playing
+      if (sel.start && (reinterpret_cast<const char*>(sel.start) == e->first_script_cmd || liveBlockOf(un.chr, un.state, reinterpret_cast<const uint8_t*>(e->first_script_cmd))))  // it's the move playing
         for (size_t k = 0; k < s.sel_script.size(); k++) if (s.sel_script[k].offset == next) { s.sel_current = static_cast<int>(k); break; }
       if (s.sel_current >= 0) {
         const int next_line = s.sel_current;
@@ -5692,6 +9059,13 @@ void tick() {
           if (in.op != 2) continue;
           if (k < next_line) any_before = k;
           if (in.sprite == s.sprite) { named_last = k; if (k < next_line) named_before = k; }
+        }
+        // A hit event can display a future pose before its own script
+        // instruction runs. Do not record that hit-stop image as the
+        // editable boundary. The regular strip still tracks the sprite.
+        s.earlyContact=false;
+        if(named_before<0 && any_before>=0 && named_last>=next_line && pose_guide::active()==i){
+          s.earlyContact=pose::aheadOfBoundary(s,next_line,named_last);
         }
         s.sel_current = named_before >= 0 ? named_before : named_last >= 0 ? named_last : any_before >= 0 ? any_before : next_line;
       }
@@ -5707,12 +9081,95 @@ void tick() {
         const std::string tried = s.selected + who;
         if (!col && q && g_col_tried[i] != tried) { g_col_tried[i] = tried; col = colOf(e); }
         s.sel_frames = buildFrames(s.sel_script, col);
+        if (col && s.object < 0 && s.sel_kind == kMove)
+          s.sel_frames.bodySamples = col->bodySamples;
         if (s.sel_current >= 0) {
           const CellView* at = nullptr;
           for (const CellView& c : s.sel_frames.cells) if (c.line == s.sel_current) at = &c;
           if (!at) for (const CellView& c : s.sel_frames.cells) if (c.line < s.sel_current && (!at || c.line > at->line)) at = &c;
           if (at) s.sel_frames.now = at->first + (std::min)((std::max)(static_cast<int>(e->sprite_duration), 0), at->dur - 1);
         }
+      }
+      // Use the same position as the white cursor on the move strip.
+      // Also track a selected object script when the panel shows its owner.
+      {
+        std::lock_guard<std::mutex> lk(frame_pause::guard);
+        auto& r=frame_pause::request;
+        if(r.player()==i) {
+          if(!r.matches(i,s) || g_side_shown.load()!=i || pose_guide::active()>=0 || !sel.start) r.clear();
+          else {
+            std::vector<frame_pause::Instance> live;
+            auto observe=[&](asw_entity* actor) {
+              if(!actor) return;
+              auto* base=reinterpret_cast<const uint8_t*>(actor->first_script_cmd);
+              if(!base || (base!=sel.start && !liveBlockOf(un.chr,un.state,base))) return;
+              int frame=-1;
+              if(actor==e) frame=s.sel_frames.now;
+              else {
+                const auto pc=reinterpret_cast<uintptr_t>(actor->next_script_cmd);
+                const auto begin=reinterpret_cast<uintptr_t>(base);
+                if(pc>=begin && pc-begin<=s.sel_code.size()) {
+                  const char* name=actor->get_sprite_name();
+                  const std::string sprite(name,strnlen(name,32));
+                  for(const auto& cell:s.sel_frames.cells) {
+                    if(cell.line<0 || size_t(cell.line)>=s.sel_script.size()) continue;
+                    const auto offset=s.sel_script[cell.line].offset;
+                    if(offset>=0 && size_t(offset)<pc-begin && cell.sprite==sprite)
+                      frame=cell.first+std::clamp(int(actor->sprite_duration),0,cell.dur-1);
+                  }
+                }
+              }
+              live.push_back({actor,actor->action_time,frame});
+            };
+            if(s.sel_kind==kMove) observe(fe);
+            else if(engine && fe && s.sel_kind==kObjState) {
+              for(int j=0;j<(std::min)(engine->entity_count,107);++j) {
+                auto* o=engine->entities[j];
+                if(o && !o->is_player && o->parent_ply==fe) observe(o);
+              }
+            }
+            auto& timeline=Timeline::instance();
+            const int target=r.frame();
+            auto result=r.tick(i,s,live,timeline.isPaused());
+            if(result==frame_pause::Request::Resume) timeline.setPaused(false);
+            if(result==frame_pause::Request::Pause) {
+              timeline.setPaused(true);
+              COMBO_LOG("script & boxes: frame pause P"+std::to_string(i+1)+" "+s.selected+" F"+std::to_string(target+1));
+            }
+          }
+        }
+      }
+    }
+    auto& hold=frozenCell[i];
+    auto& clock=Timeline::instance();
+    if(pose_guide::active()==i && s.present && s.object<0 && clock.isPaused() &&
+       (s.selected==s.state || (restoring && s.selected.empty())) &&
+       !clock.canAdvanceFrame() && e==ents[i] && e->first_script_cmd && e->next_script_cmd && !s.sprite.empty()) {
+      int elapsed=int(e->sprite_duration);
+      if(s.sel_frames.now>=0) {
+        hold={};
+        for(const auto& cell:s.sel_frames.cells)if(cell.sprite==s.sprite && cell.first<=s.sel_frames.now && s.sel_frames.now<cell.first+cell.dur){
+          hold={e,e->first_script_cmd,e->next_script_cmd,s.move_owner,s.state,s.sprite,s.sel_frames.now,cell.first,cell.dur,elapsed};
+          break;
+        }
+      } else if(hold.actor==e && hold.first==e->first_script_cmd && hold.next==e->next_script_cmd &&
+                hold.elapsed==elapsed && hold.owner==s.move_owner && hold.state==s.state && hold.sprite==s.sprite) {
+        for(const auto& cell:s.sel_frames.cells)if(cell.sprite==hold.sprite && cell.first==hold.start && cell.dur==hold.dur){
+          s.sel_frames.now=hold.frame;
+          break;
+        }
+        // A transient selection or decode gap must not lose the only
+        // verified actor and timing while its script pointer is frozen.
+        if(s.sel_frames.now<0 && !restoring)hold={};
+      } else hold={};
+    } else hold={};
+    if(pose_guide::active()==i){
+      pose_guide::refreshCamera(i);
+      if(!still.capture || (still.clip.keys.empty() && (!still.machine || still.machine->preview.active<0)))
+        pose_guide::observe(i,s);
+      if(restoring){
+        auto readAt=copyOff(s.move_owner,s.selected)?0:g_sel_cache[i].read;
+        previewReady=pose_guide::restoreReady(i,s,readAt);
       }
     }
   }
@@ -5763,7 +9220,10 @@ void tick() {
     for (const auto& kv : g_shapes)
       v.edits.push_back({kv.first.first, shapeSprite(kv.first), isMoveShape(kv.first) ? "its own boxes in " + objName(shapeState(kv.first)) : std::string("boxes added, removed or retyped"), shapeState(kv.first)});
     v.new_units.clear();
-    for (const auto& kv : g_new_units) v.new_units.push_back(kv.first.first + " " + kv.first.second + " (" + kv.second.stem + ".bbs)");
+    for (const auto& kv : g_new_units) {
+      const auto note = g_live_note.find(kv.first);
+      v.new_units.push_back(kv.first.first + " " + kv.first.second + " (" + kv.second.stem + ".bbs): " + (isShared(kv.first.second) ? std::string("for the pak only") : note == g_live_note.end() ? std::string("being added") : note->second));
+    }
     for (const auto& kv : g_edits) {
       if (sameBox(kv.second->now, kv.second->orig)) continue;
       if (v.edits.empty() || v.edits.back().chr != kv.first.chr || v.edits.back().sprite != kv.first.sprite) v.edits.push_back({kv.first.chr, kv.first.sprite, ""});
@@ -5784,6 +9244,7 @@ void tick() {
     if (g_sclear) { v.status.clear(); g_sclear = false; }
     if (!g_smsg.empty()) { v.status = g_smsg; g_smsg.clear(); }  // (a script request's result)
     histRecord();
+    projectTick(ents,v.status);
     v.can_undo = g_hist_at > 0;
     v.can_redo = g_hist_at + 1 < static_cast<int>(g_hist.size());
     v.history_at = g_hist_at;
@@ -5798,6 +9259,27 @@ void tick() {
     if (which == 0) {
       std::string state_name;
       { std::lock_guard<std::mutex> lk(g_export_m); state_name.swap(g_export_name[side]); }
+      if(state_name==kWholeCommon){
+        std::string text;
+        auto readUnit=[&](bool routine,const std::string& n){
+          auto start=moveStart(side,"CMN",std::string(routine?kSharedPrefix:kObjectPrefix)+n);
+          return start?unitBytes(start):ops::Bytes{};
+        };
+        auto err=ops::commonText(ctx(),v.shared_objects,v.shared_routines,readUnit,text);
+        if(!err.empty()){v.status=err;continue;}
+        auto file=g_dir/"CMN"/"CMNEF_whole.bbs";
+        std::error_code ec;std::filesystem::create_directories(file.parent_path(),ec);
+        std::string kept;
+        if(ec || !keepOld(file,text,kept)){
+          v.status="Could not prepare CMN/CMNEF_whole.bbs. Nothing overwritten.";continue;
+        }
+        writeFile(file,text,v.status);
+        if(v.status.rfind("Saved",0)==0)
+          v.status="Saved StriveLabs_scripts/CMN/CMNEF_whole.bbs ("+std::to_string(v.shared_objects.size())+
+            " states, "+std::to_string(v.shared_routines.size())+" routines)."+
+            (kept.empty()?std::string{}:" Previous file kept as "+kept+".");
+        COMBO_LOG("CMNEF export: "+v.status);continue;
+      }
       if (state_name == kWholeFighter || state_name == kWholeObjects) {
         const bool objects = state_name == kWholeObjects;
         const std::string fchr = sideChr(ents[side]);
@@ -5815,6 +9297,7 @@ void tick() {
         std::string first_missed;
         for (const std::string& key : keys) {
           const URef eu = unitOf(fchr, key);
+          if (g_new_units.count({eu.chr, eu.state}) && !gameHas(eu.chr, eu.state)) continue;
           const uint8_t* start = moveStart(side, eu.chr, eu.state);
           const std::vector<uint8_t> code = start ? unitBytes(start) : std::vector<uint8_t>();
           if (code.empty()) { missed++; if (first_missed.empty()) first_missed = objName(key); continue; }
@@ -5908,7 +9391,15 @@ void tick() {
     if (!note.empty() && v.status.rfind(note, 0) != 0) v.status = v.status.empty() ? note : note + " " + v.status;
     was = note;
   }
-  std::lock_guard<std::mutex> lk(g_m);
-  g_view = std::move(v);
+  driveBorrowed(v,ents);
+  // A history request may have arrived after this view was constructed.
+  if(pose_guide::restorePending())previewReady=false;
+  if(previewReady)driveStill(v,ents);else clearStill();
+  // An applied pose can still be held on its original paused frame.
+  // Keep that body preview alive when arming the weapon for playback.
+  if(!weaponReplay.drive(v,ents)){
+    if(previewReady)driveGrip(v,ents);else grip.reset();
+  }
+  g_view.publish(std::move(nextView), &g_open);
 }
 }  // namespace box_editor

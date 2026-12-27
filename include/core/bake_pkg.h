@@ -77,6 +77,8 @@ namespace bake {
                        const Prop* model = nullptr);
   // The material's import of package `oldPath` pointing at `newPath` (same object name inside)
   bool repoint(Package& mic, const std::string& oldPath, const std::string& newPath, Bytes& outA, Bytes& outE, std::string& why);
+  // Recalculate cooked Texture2D positions in a new output buffer. Non-texture exports are left alone.
+  bool refreshTextureOffsets(const Bytes& a, Bytes& e, std::string& why, const Bytes* bulk = nullptr);
   // A texture package copied to `newPath` (same object name): its own path is its one name entry
   bool renameTexture(Package& tex, const std::string& newPath, Bytes& outA, Bytes& outE, std::string& why);
   // An effect color of a slot's palette (PTCColorAndMaterial): every RGB of its color-over-life table, MinValueVec

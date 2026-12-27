@@ -3,8 +3,24 @@
 #include <cstring>
 #include <stdexcept>
 #include <fstream>
+#include <mutex>
+#include <atomic>
 #include <Windows.h>
 #include <Psapi.h>
+
+namespace {
+	std::atomic<int> g_searched{0};
+	std::mutex g_missing_m;
+	std::vector<std::string> g_missing;
+}
+
+int sigscan::searched() { return g_searched.load(); }
+
+std::vector<std::string> sigscan::missing()
+{
+	std::lock_guard<std::mutex> lock(g_missing_m);
+	return g_missing;
+}
 
 const sigscan &sigscan::get()
 {
@@ -35,8 +51,9 @@ sigscan::sigscan(const char *name)
 }
 
 #pragma comment(lib,"user32")
-uintptr_t sigscan::scan(const char *sig, const char *mask) const
+uintptr_t sigscan::scan(const char *sig, const char *mask, const char *name) const
 {
+	g_searched++;
 	const size_t len = strlen(mask);
 	const auto last_scan = end - len + 1;
 	const auto matches = [&](uintptr_t addr) {
@@ -65,5 +82,10 @@ uintptr_t sigscan::scan(const char *sig, const char *mask) const
 	for (auto addr = start; addr < last_scan; addr++)
 		if (matches(addr))
 			return addr;
+	{
+		std::lock_guard<std::mutex> lock(g_missing_m);
+		const std::string n = name ? name : "(unnamed)";
+		if (std::find(g_missing.begin(), g_missing.end(), n) == g_missing.end()) g_missing.push_back(n);
+	}
 	throw std::runtime_error("Sigscan failed");
 }

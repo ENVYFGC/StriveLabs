@@ -1,5 +1,10 @@
 #include "menu.h"
+#include "theme_names.h"
 #include "keybinds.h"
+#include "editor_shortcuts.h"
+#include "shot_tools.h"
+namespace box_editor { void openForAnimation(); }
+#include "bind_watcher.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -14,13 +19,17 @@
 #include "update_check.h"
 #include "hud_hide.h"
 #include <cctype>
+#include <charconv>
+#include "minimum_wall_damage.h"
+#include <type_traits>
 #include <cstring>
 #include <mutex>
 #include <atomic>
-#include <thread>
-#include <commdlg.h>
 
 #include <set>
+#include <array>
+#include <map>
+#include <string_view>
 #include <vector>
 #include <string>
 #include <filesystem>
@@ -31,6 +40,7 @@
 #include <sstream>
 #include <ctime>
 #include <string>
+#include "offsets.h"
 
 // Color Stuff
 float OneOver255 = 1.0f / 255.0f;
@@ -53,12 +63,15 @@ struct OptionData {
   const wchar_t *title;
   size_t count;
   std::array<const wchar_t *, 8> values;
+  const wchar_t* const* extended = nullptr;
+  const wchar_t* label(size_t i) const { return extended ? extended[i] : values[i]; }
 };
 
 struct SettingsEntry {
   const OptionData display;
   const std::string id_;
   size_t value;
+  const size_t default_value = value;
 };
 
 // Float settings
@@ -79,13 +92,6 @@ struct FloatSetting {
   const double step;
 
   void reset() { value = default_value; }
-};
-
-struct MinimumWallDamageSetting {
-  const char* id;
-  int value = -1;
-
-  void set(int damage) { value = std::clamp(damage, -1, 10000); }
 };
 
 // Write a double to the config file with fixed 6-decimal precision.
@@ -285,12 +291,27 @@ namespace Settings {
   SettingsEntry UI_HIDE_WINDOW_DECORATIONS = SettingsEntry{
       OptionData{L"Hide Decorations When Menu Is Closed:", 2, {L"<  Disabled  >", L"<  Enabled   >"}},
       "ui_hide_window_decorations", 0};
-  std::array<SettingsEntry *, 57> settings = {
+  SettingsEntry TIMELINE_TITLE = {
+      OptionData{L"Timeline Title:", 4, {L"Default", L"Shown", L"Line only", L"Hidden"}}, "timeline_title", 0};
+  SettingsEntry TIMELINE_PANEL = {
+      OptionData{L"Timeline Background:", 3, {L"Default", L"Shown", L"Hidden"}}, "timeline_background", 0};
+  SettingsEntry UI_SPACING = {
+      OptionData{L"Window spacing", 2, {L"Standard", L"Compact"}}, "ui_window_spacing", 0};
+  SettingsEntry UI_THEME = {
+      OptionData{L"Theme", std::size(sl_themes::names), {}, sl_themes::names}, "ui_theme", 0};
+  // Changing themes never overwrites the original StriveLabs accent.
+  SettingsEntry UI_THEME_ACCENT = {
+      OptionData{L"Accent color", 8, {L"Theme", L"Red", L"Blue", L"Teal", L"Purple", L"Gold", L"White", L"Custom"}},
+      "ui_theme_accent", 0};
+  SettingsEntry& activeAccent() { return UI_THEME.value ? UI_THEME_ACCENT : UI_ACCENT; }
+  void useCustomAccent() { auto& entry = activeAccent(); entry.value = entry.display.count - 1; }
+  std::array settings = {
       &FRAMEBAR, &HITBOXES, &FADE, &DELIM, &COLOR_SCHEME, &BAR_POSITION,
       &SHOW_DASH_FRAMES, &CROSSUP_ENABLED, &PAUSE_TYPE, &DELAY_AMOUNT,
       &TENSION_ENABLED, &TENSION_GAIN, &TENSION_ADVANTAGE,
       &TENSION_ADV_CHANGE, &TENSION_BURST, &TENSION_PULSE, &TENSION_PENALTY, &TENSION_CURRENT, &WALL_DAMAGE, &TENSION_SIDE, &METERS_DECIMALS, &METERS_SNAP, &UI_ACCENT, &TIMELINE_ON, &TIMELINE_REPLAY,
-      &UI_HIDE_WINDOW_DECORATIONS, &INPUT_BAR, &STATUS_LINE, &BAR_TITLE, &BAR_PANEL, &BAR_ROWS, &BAR_FOLD_AFTER, &BAR_UNFOLD, &BAR_COMPACT, &BAR_UNFOLD_REC, &VERSION_SHOWN, &METERS_TITLE, &DAMAGE_TITLE, &DAMAGE_BG, &VERSION_TITLE, &VERSION_BG, &BAR_BLOCKS, &BAR_PERFECT, &BAR_HITS, &BAR_GAPS, &BAR_COUNTDOWN, &METERS_PANEL, &METERS_SPLIT, &DAMAGE_PANEL, &DAMAGE_HIDE_GAME, &DAMAGE_AT_GAME, &BAR_KNOCKDOWN, &OLD_HURTBOXES, &OLD_RISC_DAMAGE, &EDITS_KEEP_TODAY, &INPUT_DELAY, &HUD_KEEPS_EDITORS
+      &UI_HIDE_WINDOW_DECORATIONS, &INPUT_BAR, &STATUS_LINE, &BAR_TITLE, &BAR_PANEL, &BAR_ROWS, &BAR_FOLD_AFTER, &BAR_UNFOLD, &BAR_COMPACT, &BAR_UNFOLD_REC, &VERSION_SHOWN, &METERS_TITLE, &DAMAGE_TITLE, &DAMAGE_BG, &VERSION_TITLE, &VERSION_BG, &BAR_BLOCKS, &BAR_PERFECT, &BAR_HITS, &BAR_GAPS, &BAR_COUNTDOWN, &METERS_PANEL, &METERS_SPLIT, &DAMAGE_PANEL, &DAMAGE_HIDE_GAME, &DAMAGE_AT_GAME, &BAR_KNOCKDOWN, &OLD_HURTBOXES, &OLD_RISC_DAMAGE, &EDITS_KEEP_TODAY, &INPUT_DELAY, &HUD_KEEPS_EDITORS,
+      &TIMELINE_TITLE, &TIMELINE_PANEL, &UI_SPACING, &UI_THEME, &UI_THEME_ACCENT
   };
 
   // Layout float settings
@@ -330,6 +351,13 @@ namespace Settings {
   FloatSetting UI_CUSTOM_R = {"ui_custom_r", 1.00, 1.00, 0.00, 1.00, 0.01};
   FloatSetting UI_CUSTOM_G = {"ui_custom_g", 0.00, 0.00, 0.00, 1.00, 0.01};
   FloatSetting UI_CUSTOM_B = {"ui_custom_b", 0.00, 0.00, 0.00, 1.00, 0.01};
+  FloatSetting UI_THEME_R = {"ui_theme_r", 1.00, 1.00, 0.00, 1.00, 0.01};
+  FloatSetting UI_THEME_G = {"ui_theme_g", 0.00, 0.00, 0.00, 1.00, 0.01};
+  FloatSetting UI_THEME_B = {"ui_theme_b", 0.00, 0.00, 0.00, 1.00, 0.01};
+  auto customChannels() {
+    return UI_THEME.value ? std::array{&UI_THEME_R,&UI_THEME_G,&UI_THEME_B}
+                          : std::array{&UI_CUSTOM_R,&UI_CUSTOM_G,&UI_CUSTOM_B};
+  }
   // Per window sizes. UI_SCALE above is the menu's.
   FloatSetting UI_SCALE_METERS   = {"ui_scale_meters",   1.00, 1.00, 0.50, 2.00, 0.05};
   FloatSetting UI_SCALE_BAR      = {"ui_scale_bar",      1.00, 1.00, 0.50, 2.00, 0.05};
@@ -349,7 +377,20 @@ namespace Settings {
   FloatSetting UI_NOTE_BG = {"ui_note_bg", 0.84, 0.84, 0.0, 1.0, 0.05};
   bool g_saw_damage_bg = false;
 
-  std::array<FloatSetting *, 29> float_settings = {
+  FloatSetting UI_TIMELINE_BG = {"ui_timeline_bg", 0.94, 0.94, 0.0, 1.0, 0.01};
+  FloatSetting UI_SCALE_DAMAGE = {"ui_scale_damage", 1.00, 1.00, 0.50, 2.00, 0.05};
+  FloatSetting UI_SCALE_VERSION = {"ui_scale_version", 1.00, 1.00, 0.50, 2.00, 0.05};
+  // WM_CLOSE can flush pending preferences from the window thread while
+  // the game thread is changing a section. Serialize file writes and edits.
+  std::mutex config_mutex;
+  std::set<std::string, std::less<>> open_sections;
+  bool setSection(const char* key, bool open) {
+    std::lock_guard<std::mutex> lock(config_mutex);
+    return open ? open_sections.emplace(key).second : open_sections.erase(key) != 0;
+  }
+  std::vector<std::string> passthrough;
+
+  std::array float_settings = {
       &BAR_CENTER_X_RATIO,    // 0
       &BAR_CENTER_Y_RATIO,    // 1
       &TENSION_LEFT_OFFSET,   // 2
@@ -379,10 +420,13 @@ namespace Settings {
       &UI_DAMAGE_BG,          // 26
       &UI_NOTE_BG,            // 27
       &FREE_CAMERA_FOV,       // 28
+      &UI_TIMELINE_BG, &UI_SCALE_DAMAGE, &UI_SCALE_VERSION,
+      &UI_THEME_R, &UI_THEME_G, &UI_THEME_B,
   };
 
   const std::filesystem::path WORKING_DIRECTORY = UE4SSProgram::get_program().get_working_directory();
   const auto CONFIG_PATH = WORKING_DIRECTORY / "StriveLabs.txt";
+  unsigned active_preset = 0;
 
   // Font for the meters and frame bar: a file the player picked, kept in
   // ue4ss/StriveLabs_fonts. Empty means Barlow. Read by the render thread.
@@ -425,29 +469,50 @@ namespace Settings {
   }
 
   void readConfig() {
+    std::lock_guard<std::mutex> lock(config_mutex);
     std::ifstream configFile(CONFIG_PATH);
     if (!configFile) return;
 
+    bool saw_timeline_bg = false, saw_damage_scale = false, saw_version_scale = false;
+    for (auto& entry : MINIMUM_WALL_DAMAGE) entry.reset();
+    open_sections.clear();
+    passthrough.clear();
+    g_saw_damage_bg = false;
     std::string line;
     while (std::getline(configFile, line)) {
       size_t pos = line.find('=');
-      if (pos == std::string::npos) continue;
+      if (pos == std::string::npos) { passthrough.push_back(line); continue; }
 
       std::string key = line.substr(0, pos);
       std::string val_str = line.substr(pos + 1);
 
+      if (key == "keybind_preset_id") {
+        unsigned id = 0;
+        const auto last = val_str.data() + val_str.size();
+        const auto parsed = std::from_chars(val_str.data(), last, id);
+        if (parsed.ec == std::errc{} && parsed.ptr == last) active_preset = id;
+        continue;
+      }
+      if (key == "ui_open_sections") {
+        std::istringstream ids(val_str);
+        for (std::string id; std::getline(ids, id, ','); )
+          if (id.size() && id.size() <= 64 && id.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") == std::string::npos)
+            open_sections.insert(id);
+        continue;
+      }
       if (key == "overlay_font") { setOverlayFont(val_str); continue; }
       if (key == "color_file_tips") { file_tips = val_str != "0"; continue; }
-
-      for (auto& entry : MINIMUM_WALL_DAMAGE) {
-        if (key != entry.id) continue;
-        try { entry.set(std::stoi(val_str)); } catch (...) {}
-        break;
-      }
 
       {
         int index = indexById(key);
         if (index != -1) {
+          if (settings[index] == &UI_THEME || settings[index] == &UI_THEME_ACCENT) {
+            auto& entry = *settings[index];
+            size_t parsed = 0;
+            auto [end, error] = std::from_chars(val_str.data(), val_str.data() + val_str.size(), parsed);
+            entry.value = error == std::errc{} && end == val_str.data() + val_str.size() && parsed < entry.display.count ? parsed : 0;
+            continue;
+          }
           try {
             const auto parsed = static_cast<size_t>(std::stoi(val_str));
             settings[index]->value = std::min(parsed, settings[index]->display.count - 1);
@@ -456,6 +521,15 @@ namespace Settings {
           continue;
         }
       }
+
+      bool wall_key = false;
+      for (auto& entry : MINIMUM_WALL_DAMAGE) {
+        if (key != entry.id) continue;
+        entry.load(val_str);
+        wall_key = true;
+        break;
+      }
+      if (wall_key) continue;
 
       if (binds::loadLine(key, val_str)) continue;
 
@@ -467,24 +541,33 @@ namespace Settings {
             auto *f = float_settings[index];
             f->value = std::max(f->min_value, std::min(f->max_value, v));
             if (f == &UI_DAMAGE_BG) g_saw_damage_bg = true;
+            if (f == &UI_TIMELINE_BG) saw_timeline_bg = true;
+            if (f == &UI_SCALE_DAMAGE) saw_damage_scale = true;
+            if (f == &UI_SCALE_VERSION) saw_version_scale = true;
           } catch (...) {}
           continue;
         }
       }
 
+      passthrough.push_back(line);  // preserve other builds' keys and comments
     }
 
     configFile.close();
+    // Migrate existing window appearance once. New controls are independent thereafter.
+    if (!saw_timeline_bg) UI_TIMELINE_BG.value = UI_OPACITY.value;
+    if (!saw_damage_scale) UI_SCALE_DAMAGE.value = UI_SCALE_METERS.value;
+    if (!saw_version_scale) UI_SCALE_VERSION.value = UI_SCALE_METERS.value;
     if (!g_saw_damage_bg) UI_DAMAGE_BG.value = UI_OVERLAY_BG.value;
   }
 
-  void saveConfig() {
+  bool saveConfig(const binds::Mapping* next = nullptr, unsigned next_id = 0) {
+    std::lock_guard<std::mutex> lock(config_mutex);
     auto tmpPath = CONFIG_PATH;
     tmpPath += ".new";
     std::ofstream configFile(tmpPath, std::ios::trunc);
     if (!configFile) {
       RC::Output::send<LogLevel::Error>(STR("Unable to save config file\n"));
-      return;
+      return false;
     }
 
     for (auto &entry : settings) {
@@ -496,7 +579,15 @@ namespace Settings {
     for (const auto& entry : MINIMUM_WALL_DAMAGE) {
       configFile << entry.id << "=" << entry.value << "\n";
     }
-    binds::save(configFile);
+    configFile << "ui_open_sections=";
+    for (auto i = open_sections.begin(); i != open_sections.end(); ++i)
+      configFile << (i == open_sections.begin() ? "" : ",") << *i;
+    configFile << "\n";
+    for (const auto& line : passthrough) configFile << line << "\n";
+    const unsigned id = next ? next_id : active_preset;
+    if (id) configFile << "keybind_preset_id=" << id << "\n";
+    if (next) binds::save(configFile, *next);
+    else binds::save(configFile);
     configFile << "overlay_font=" << overlayFont() << "\n";
     configFile << "color_file_tips=" << (file_tips ? 1 : 0) << "\n";
     configFile.flush();
@@ -507,9 +598,14 @@ namespace Settings {
     if (!written || ec) {
       std::filesystem::remove(tmpPath, ec);
       RC::Output::send<LogLevel::Error>(STR("Unable to save config file\n"));
-      return;
+      return false;
+    }
+    if (next) {
+      active_preset = next_id;
+      binds::applyMapping(*next);  // switch live inputs only after the write succeeds
     }
     RC::Output::send<LogLevel::Verbose>(STR("Saved config file\n"));
+    return true;
   }
 
   void resetLayout() {
@@ -595,11 +691,8 @@ namespace {
   constexpr size_t kOnlineFilters = 12;
   bool onlinePageRow() { return !combo_online::results().empty() || g_online_page > 0; }
   size_t onlineHead() { return kOnlineFirstFilter + kOnlineFilters + (onlinePageRow() ? 1 : 0); }
-  const char* const kCharaNames[] = {"Sol", "Ky", "May", "Axl", "Chipp", "Potemkin", "Faust", "Millia", "Zato-1", "Ramlethal",
-                                     "Leo", "Nagoriyuki", "Giovanna", "Anji", "I-No", "Goldlewis", "Jack-O'", "Happy Chaos",
-                                     "Baiken", "Testament", "Bridget", "Sin", "Bedman?", "Asuka", "Johnny", "Elphelt", "A.B.A",
-                                     "Slayer", "Dizzy", "Venom", "Unika", "Lucy", "Jam", "Robo-Ky", "Ragna"};
-  constexpr int kCharaCount = static_cast<int>(sizeof(kCharaNames) / sizeof(kCharaNames[0]));
+  const auto& kCharaNames = gameinfo::chara_names;
+  constexpr int kCharaCount = gameinfo::chara_count;
   struct OnlineFilterRow { int* value; int count; };
   std::vector<OnlineFilterRow> onlineFilterRows() {
     return {{&g_online_nexus, 3}, {&g_online_vs, kCharaCount + 1}, {&g_online_vs_nexus, 3}, {&g_online_ver, 2}, {&g_online_type, 3},
@@ -672,7 +765,7 @@ namespace {
   std::wstring versionName(int index);
   // Online version choices: off, then every version newest first (the current one isn't
   // needed: that's off).
-  constexpr int kNewestVersion = 40;
+  constexpr int kNewestVersion = gameinfo::newest_version;
   std::vector<int> onlineChoices() {
     std::vector<int> c{0};
     for (int k = kNewestVersion - 1; k >= 1; k--) c.push_back(k);
@@ -802,14 +895,18 @@ namespace {
   }
 
   // ---- Recordings page state ----------------------------------------------
-  // Slot, save, file, browse, side, load, stream, capture side, capture.
-  constexpr size_t RECORDINGS_ROW_COUNT = 9;
+  // Profiles, slot, save, file, browse, side, load, stream, capture side, capture.
+  constexpr size_t RECORDINGS_ROW_COUNT = 10;
+  size_t visibleRecordingRows() {
+    return Timeline::instance().mode()==2 ? RECORDINGS_ROW_COUNT : RECORDINGS_ROW_COUNT-2;
+  }
 
   std::vector<std::filesystem::path> g_rec_files;
   size_t       g_rec_file_idx = 0;
   int          g_rec_slot     = 0;               // 0-based; shown as 1-5
   int32_t      g_rec_side     = recordings::kDirLeft;   // dummy is P2 by default
   std::wstring g_rec_status   = L"";
+  std::filesystem::path g_stream_file;
 
   // buildValueWidth() only measures static strings, so long filenames overrun.
   // Elide the front: the tail identifies the recording.
@@ -819,97 +916,20 @@ namespace {
   }
 
   void refreshRecordingFiles() {
+    const auto was=recordings::streamMix() && !g_stream_file.empty()?g_stream_file:
+        (g_rec_file_idx<g_rec_files.size()?g_rec_files[g_rec_file_idx]:std::filesystem::path{});
     g_rec_files = recordings::scanDir(Settings::recordingsDir());
+    if (!was.empty()) {
+      const auto where=std::find(g_rec_files.begin(),g_rec_files.end(),was);
+      if(where!=g_rec_files.end())g_rec_file_idx=static_cast<size_t>(where-g_rec_files.begin());
+      else if(recordings::streamMix()){g_rec_file_idx=g_rec_files.size();g_rec_files.push_back(was);}
+    }
     if (g_rec_file_idx >= g_rec_files.size()) g_rec_file_idx = 0;
   }
 
-  // ---- Browse: Windows file picker for a recording ------------------------
-  // Runs on its own thread so the game keeps running while it is open. The pick
-  // is handed back and applied on the game thread in ModMenu::update().
-  std::mutex g_browse_mutex;
-  std::filesystem::path g_browse_pick;
-  std::atomic<bool> g_browse_open{false};
-  std::atomic<bool> g_browse_font{false};  // picking the overlay font, not a recording
-
-  std::filesystem::path fontsDir() { return Settings::WORKING_DIRECTORY / "StriveLabs_fonts"; }
-
-  std::atomic<int> g_file_window_want{0};
-
-  void startBrowse(bool font = false) {
-    if (imgui_overlay::running()) {
-      g_file_window_want = font ? 2 : 1;
-      return;
-    }
-    if (g_browse_open.exchange(true)) return;  // already open
-    g_browse_font = font;
-    const std::wstring dir = (font ? fontsDir() : Settings::recordingsDir()).wstring();
-    std::thread([dir, font] {
-      // Give it its own invisible, always-on-top owner window. The picker then opens in front of a fullscreen game, and
-      // the game's window isn't the owner (a modal picker disables its owner, so the game would get no input until it
-      // closes).
-      HWND owner = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-      if (owner) SetForegroundWindow(owner);
-      wchar_t file[MAX_PATH] = L"";
-      OPENFILENAMEW ofn{};
-      ofn.lStructSize = sizeof(ofn);
-      ofn.hwndOwner = owner;
-      ofn.lpstrFilter = font ? L"Fonts (*.ttf;*.otf)\0*.ttf;*.otf\0All files\0*.*\0"
-                             : L"Recordings (*.txt)\0*.txt\0All files\0*.*\0";
-      ofn.lpstrFile = file;
-      ofn.nMaxFile = MAX_PATH;
-      ofn.lpstrInitialDir = dir.c_str();
-      ofn.lpstrTitle = font ? L"Pick a font for the meters and frame bar" : L"Pick a recording";
-      ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
-      if (GetOpenFileNameW(&ofn)) {
-        std::lock_guard<std::mutex> lock(g_browse_mutex);
-        g_browse_pick = file;
-      }
-      if (owner) DestroyWindow(owner);
-      g_browse_open = false;
-    }).detach();
-  }
-
-  std::string utf8(const std::wstring& w);
-
-  // Game thread: use the picked font for the meters and frame bar. A font from
-  // elsewhere is copied into StriveLabs_fonts, so the setting keeps working.
-  void applyFontPick(const std::filesystem::path& pick) {
-    std::error_code ec;
-    std::filesystem::create_directories(fontsDir(), ec);
-    if (!std::filesystem::equivalent(pick.parent_path(), fontsDir(), ec)) {
-      ec.clear();
-      std::filesystem::copy_file(pick, fontsDir() / pick.filename(),
-                                 std::filesystem::copy_options::overwrite_existing, ec);
-      if (ec) { COMBO_LOG("overlay font: could not copy the picked file"); return; }
-    }
-    Settings::setOverlayFont(utf8(pick.filename().wstring()));
-    Settings::saveConfig();
-  }
-
-  // Game thread: select the picked file. Files from elsewhere are copied into the
-  // recordings folder so they stay in the File list.
-  void applyBrowsePick() {
-    std::filesystem::path pick;
-    {
-      std::lock_guard<std::mutex> lock(g_browse_mutex);
-      pick.swap(g_browse_pick);
-    }
-    if (pick.empty()) return;
-    if (g_browse_font) { applyFontPick(pick); return; }
-    const auto dir = Settings::recordingsDir();
-    std::error_code ec;
-    auto target = pick;
-    if (!std::filesystem::equivalent(pick.parent_path(), dir, ec)) {
-      target = dir / pick.filename();
-      if (!std::filesystem::exists(target, ec))
-        std::filesystem::copy_file(pick, target, ec);
-      if (ec) { g_rec_status = L"Could not copy " + pick.filename().wstring(); return; }
-    }
-    refreshRecordingFiles();
-    for (size_t i = 0; i < g_rec_files.size(); i++)
-      if (g_rec_files[i].filename() == target.filename()) { g_rec_file_idx = i; break; }
-    g_rec_status = L"Picked " + target.filename().wstring();
-  }
+  #include "menu/file_import.inc"
+  void beginRecordingStream(recordings::ParseResult parsed, const std::filesystem::path& source);
+  #include "menu/recording_profiles.inc"
 
   // Slot -> .txt. Independent of GGST's save system, which only flushes on exit.
   void saveSelectedSlot() {
@@ -1004,22 +1024,43 @@ namespace {
 
   void streamSelectedRecording() {
     if (recordings::streamActive() || recordings::streamArmed()) {
+      const bool was_mix = recordings::streamMix();
       recordings::streamStop();
       combo_trials::streamRestore(true);
-      g_rec_status = L"Stream stopped";
+      g_stream_file.clear();
+      refreshRecordingFiles();
+      g_rec_status = was_mix ? L"Mix stopped" : L"Stream stopped";
       return;
     }
     if (g_rec_files.empty()) { g_rec_status = L"No recordings found"; return; }
-    auto parsed = recordings::parseFile(g_rec_files[g_rec_file_idx], g_rec_side);
+    if (!Timeline::instance().inTraining()) { g_rec_status=L"Open Training to stream to the dummy."; return; }
+    auto parsed = recordings::parseFile(g_rec_files[g_rec_file_idx], g_rec_side, recordings::Destination::Stream);
     if (!parsed.ok()) { g_rec_status = parsed.error; return; }
-    recordings::streamArm(std::move(parsed.frames));
+    beginRecordingStream(std::move(parsed),g_rec_files[g_rec_file_idx]);
+  }
+
+  void beginRecordingStream(recordings::ParseResult parsed, const std::filesystem::path& source) {
+    g_stream_file=source;
+    recordings::streamArm(std::move(parsed.frames),std::move(parsed.mix));
+    if (recordings::streamMix() && !g_stream_file.empty())refreshRecordingFiles();
     const bool dummy_on_left = g_rec_side == recordings::kDirRight;
-    g_rec_status = combo_trials::streamSetup(dummy_on_left)
-        ? std::wstring(L"Round Call on, dummy on the ") + (dummy_on_left ? L"P1" : L"P2") + L" side. Starts with the round call"
-        : std::wstring(L"Ready, starts with the round");
+    const bool mix = recordings::streamMix();
+    COMBO_LOG(mix ? (g_stream_file.empty() ? "mix: armed from recorded slots" : "mix: armed from weighted TXT")
+                  : "stream to dummy: armed one fixed TXT");
+    const bool reset = combo_trials::streamSetup(dummy_on_left,!mix);
+    if (mix) {
+      g_rec_status=L"Mix ready";
+    } else {
+      g_rec_status = reset
+          ? std::wstring(L"Fixed TXT. Round Call on, dummy on the ") + (dummy_on_left ? L"P1" : L"P2") + L" side."
+          : std::wstring(L"Fixed TXT ready. Reset to start playback.");
+      if (parsed.timing_cues) g_rec_status+=L" Menu and beep cues only count time.";
+    }
   }
 
   void loadSelectedRecording() {
+    if (!Timeline::instance().inTraining()) { g_rec_status=L"Open Training to load a slot."; return; }
+    if (recordings::streamArmed() || recordings::streamActive()) { g_rec_status=L"Stop the dummy stream before loading a slot."; return; }
     char dbg[512];
     if (g_rec_files.empty()) {
       COMBO_LOG("LOAD: no .txt files");
@@ -1052,6 +1093,8 @@ namespace {
       return;
     }
     g_rec_status = L"Loaded into slot " + std::to_wstring(g_rec_slot + 1);
+    if (parsed.mix) g_rec_status+=L". One route saved. Open Mixtree recordings to roll on each playback.";
+    if (parsed.timing_cues) g_rec_status+=L" Menu and beep cues only count time.";
   }
 
   struct RootPageDef {
@@ -1158,7 +1201,7 @@ namespace {
     int w = 0;
     for (const auto &e : Settings::settings)
       for (size_t i = 0; i < e->display.count; i++)
-        w = std::max<int>(w, static_cast<int>(std::wstring_view(e->display.values[i]).size()));
+        w = std::max<int>(w, static_cast<int>(std::wstring_view(e->display.label(i)).size()));
     w = std::max<int>(w, static_cast<int>(std::wstring_view(L"<< open >>").size()));
     w = std::max<int>(w, static_cast<int>(std::wstring_view(L"<< back >>").size()));
     w = std::max<int>(w, static_cast<int>(std::wstring_view(L"<< disabled >>").size()));
@@ -1253,7 +1296,7 @@ namespace {
 
   // Row order, section headings and actions share one definition for mouse,
   // keyboard/controller navigation and both menu renderers. Config IDs stay put.
-  enum class SettingsAction { None, ResetWindows, PickColor, PickFont, ResetFont, TakeoverToggle, CopyDiagnostics, Notice, TrainingVersion };
+  enum class SettingsAction { None, ResetWindows, PickColor, PickFont, ResetFont, TakeoverToggle, CopyDiagnostics, Notice, TrainingVersion, LayoutUndo, LayoutRedo, Group, ResetSection, ResetPosition, Legend, KeyPresets };
   ULONGLONG g_diag_copied_at = 0;
   ULONGLONG g_diag_failed_at = 0;
 
@@ -1428,7 +1471,12 @@ namespace {
     FloatSetting* number = nullptr;
     SettingsAction action = SettingsAction::None;
     int capture = -1;  // stable binds::Action or GAME_BASE + GameAction ID
+    unsigned id = 0;
+    const char* group = "";
+    const char* keywords = "";
+    imgui_overlay::Window window = imgui_overlay::Window::FrameBar;
     MinimumWallDamageSetting* wall_damage = nullptr;
+    bool wall_mode = false;
   };
 
   constexpr binds::Action TAKEOVER_HOTKEYS[] = {binds::SAVE, binds::TAKEOVER_P1, binds::TAKEOVER_P2, binds::LOAD};
@@ -1437,7 +1485,8 @@ namespace {
     return std::find(std::begin(TAKEOVER_HOTKEYS), std::end(TAKEOVER_HOTKEYS), action) != std::end(TAKEOVER_HOTKEYS);
   }
 
-  std::vector<SettingsRowDef> settingsRowsForPage(MenuPage page) {
+  // Keep the legacy HUD renderer usable if the ImGui overlay cannot start.
+  std::vector<SettingsRowDef> hudSettingsRows(MenuPage page) {
     using namespace Settings;
     if (page == MenuPage::FrameBar) {
       std::vector<SettingsRowDef> rows = {
@@ -1445,36 +1494,15 @@ namespace {
         {L"", L"Dash frames", &SHOW_DASH_FRAMES},
         {L"", L"Crossups", &CROSSUP_ENABLED},
         {L"", L"Rows", &BAR_ROWS},
+        {L"Folding", L"Fold after", &BAR_FOLD_AFTER},
+        {L"", L"Unfold last frames", &BAR_UNFOLD},
+        {L"Appearance", L"Color scheme", &COLOR_SCHEME},
+        {L"", L"Fade effect", &FADE},
+        {L"", L"Segment borders", &DELIM},
+        {L"", L"Position", &BAR_POSITION},
       };
-      if (imgui_overlay::running()) {
-        rows.insert(rows.end(), {SettingsRowDef{L"", L"Frame-perfect marks", &BAR_PERFECT},
-                                 SettingsRowDef{L"", L"Hit marks", &BAR_HITS},
-                                 SettingsRowDef{L"", L"Gap counts", &BAR_GAPS},
-                                 SettingsRowDef{L"", L"Stun countdown", &BAR_COUNTDOWN},
-                                 SettingsRowDef{L"", L"Knockdown colors", &BAR_KNOCKDOWN},
-                                 SettingsRowDef{L"", L"Input bar", &INPUT_BAR}});
-      }
-      rows.push_back({L"Folding", L"Fold after", &BAR_FOLD_AFTER});
-      if (imgui_overlay::running()) rows.push_back({L"", L"Compact", &BAR_COMPACT});
-      rows.push_back({L"", L"Unfold last frames", &BAR_UNFOLD});
-      if (imgui_overlay::running()) rows.push_back({L"", L"Unfold recovery only", &BAR_UNFOLD_REC});
-      rows.insert(rows.end(), {SettingsRowDef{L"Appearance", L"Color scheme", &COLOR_SCHEME},
-                               SettingsRowDef{L"", L"Fade effect", &FADE},
-                               SettingsRowDef{L"", L"Segment borders", &DELIM},
-                               SettingsRowDef{L"", L"Position", &BAR_POSITION}});
-      if (imgui_overlay::running()) {
-        rows.push_back({L"", L"Long moves as", &BAR_BLOCKS});
-        rows.push_back({L"", L"Title", &BAR_TITLE});
-        rows.push_back({L"", L"Background", &BAR_PANEL});
-        rows.push_back({L"", L"Opacity", nullptr, &UI_BAR_BG});
-      }
-      if (imgui_overlay::running()) {
-        rows.push_back({L"", L"Size", nullptr, &UI_SCALE_BAR});
-        rows.push_back({L"", L"Text size", nullptr, &UI_BAR_TEXT});
-      } else {
-        rows.push_back({L"", L"X position (screen ratio)", nullptr, &BAR_CENTER_X_RATIO});
-        rows.push_back({L"", L"Y position (screen ratio)", nullptr, &BAR_CENTER_Y_RATIO});
-      }
+      if (BAR_POSITION.value == 0) rows.push_back({L"", L"X position (screen ratio)", nullptr, &BAR_CENTER_X_RATIO});
+      rows.push_back({L"", L"Y position (screen ratio)", nullptr, &BAR_CENTER_Y_RATIO});
       return rows;
     }
     if (page == MenuPage::Hitboxes)
@@ -1482,17 +1510,16 @@ namespace {
     if (page == MenuPage::TimingInput) {
       std::vector<SettingsRowDef> rows = {{L"", L"Input delay", &INPUT_DELAY},
                                           {L"", L"Slow motion", &DELAY_AMOUNT},
-                                          {.section = L"Minimum Wall Damage", .label = L"P1", .wall_damage = &MINIMUM_WALL_DAMAGE[0]},
-                                          {.label = L"P2", .wall_damage = &MINIMUM_WALL_DAMAGE[1]},
                                           {L"Battle version", L"Training runs on", nullptr, nullptr, SettingsAction::TrainingVersion},
                                           {L"", L"Fighters with edits keep today's script", &EDITS_KEEP_TODAY},
                                           {L"Rules from older versions", L"Hurtboxes when hit or blocking", &OLD_HURTBOXES},
                                           {L"", L"R.I.S.C. rules", &OLD_RISC_DAMAGE}};
-      if (imgui_overlay::running()) {
-        rows.push_back({L"Battle version window", L"Show window", &VERSION_SHOWN});
-        rows.push_back({L"", L"Title", &VERSION_TITLE});
-        rows.push_back({L"", L"Background", &VERSION_BG});
-        rows.push_back({L"", L"Opacity", nullptr, &UI_VERSION_BG});
+      for (int side = 0; side < 2; ++side) {
+        auto* entry = &MINIMUM_WALL_DAMAGE[side];
+        rows.push_back({.section = side ? L"" : L"Minimum wall damage",
+                        .label = side ? L"P2" : L"P1", .wall_damage = entry, .wall_mode = true});
+        if (entry->mode() == 1)
+          rows.push_back({.label = side ? L"P2 minimum" : L"P1 minimum", .wall_damage = entry});
       }
       return rows;
     }
@@ -1512,27 +1539,10 @@ namespace {
         {L"", L"Position", &METERS_SNAP},
         {L"", L"Decimal places", &METERS_DECIMALS},
       };
-      if (imgui_overlay::running()) {
-        rows.push_back({L"", L"Size", nullptr, &UI_SCALE_METERS});
-        rows.push_back({L"", L"Title", &METERS_TITLE});
-        rows.push_back({L"", L"Background", &METERS_PANEL});
-        rows.push_back({L"", L"Opacity", nullptr, &UI_OVERLAY_BG});
-        rows.push_back({L"Damage panel", L"Show", &DAMAGE_PANEL});
-        rows.push_back({L"", L"Hide game's panel", &DAMAGE_HIDE_GAME});
-        rows.push_back({L"", L"Position", &DAMAGE_AT_GAME});
-        rows.push_back({L"", L"Title", &DAMAGE_TITLE});
-        rows.push_back({L"", L"Background", &DAMAGE_BG});
-        rows.push_back({L"", L"Opacity", nullptr, &UI_DAMAGE_BG});
-      }
       return rows;
     }
     if (page == MenuPage::Timeline) {
       std::vector<SettingsRowDef> rows = {{L"Settings", L"Timeline window", &TIMELINE_ON}, {L"Experimental", L"Run on replay startup", &TIMELINE_REPLAY}};
-      if (imgui_overlay::running()) {
-        rows.push_back({L"", L"Leaving it on uses about 450 MB more RAM in replays: the fight is saved about once a second so you can jump back.", nullptr, nullptr,
-                        SettingsAction::Notice});
-        rows.push_back({L"Appearance", L"Timeline size", nullptr, &UI_SCALE_TIMELINE});
-      }
       return rows;
     }
     if (page == MenuPage::Keybinds || page == MenuPage::Takeover) {
@@ -1564,16 +1574,12 @@ namespace {
         hotkey(binds::FREE_CAMERA_WIDER);
         rows.back().section = L"Free camera";
         hotkey(binds::FREE_CAMERA_NARROWER);
+        for(int a=binds::PRESET_NEXT;a<binds::ROW_COUNT;++a)hotkey(a);
+        for(const auto& x:binds::extras)if(x.group!=binds::Group::Animation && x.group!=binds::Group::Colors && x.group!=binds::Group::Script)hotkey(x.id);
         rows.push_back({L"", L"Field of view", nullptr, &FREE_CAMERA_FOV});
       } else {
         rows.push_back({L"Rewind", L"Playback delay", nullptr, &REWIND_DELAY_SECONDS});
         rows.push_back({L"", L"Replay assist", nullptr, &REPLAY_ASSIST_SECONDS});
-        if (imgui_overlay::running()) {
-          rows.push_back({L"", L"Status line", &STATUS_LINE});
-          rows.push_back({L"", L"Status opacity", nullptr, &STATUS_BG_OPACITY});
-          rows.push_back({L"", L"Status text size", nullptr, &STATUS_TEXT_SIZE});
-          rows.push_back({L"On-screen messages", L"Opacity", nullptr, &UI_NOTE_BG});
-        }
         const auto hotkeysBegin = rows.size();
         for (int action : TAKEOVER_HOTKEYS) hotkey(action);
         rows[hotkeysBegin].section = L"Hotkeys";
@@ -1585,19 +1591,6 @@ namespace {
       }
       return rows;
     }
-    if (page == MenuPage::Layout && imgui_overlay::running())
-      return {
-        {L"Style", L"Accent color", &UI_ACCENT},
-        {L"", L"Custom color", nullptr, nullptr, SettingsAction::PickColor},
-        {L"", L"Panel opacity", nullptr, &UI_OPACITY},
-        {L"Font", L"Overlay font", nullptr, nullptr, SettingsAction::PickFont},
-        {L"", L"Reset font", nullptr, nullptr, SettingsAction::ResetFont},
-        {L"Windows", L"Menu size", nullptr, &UI_SCALE},
-        {L"", L"Hide window frames", &UI_HIDE_WINDOW_DECORATIONS},
-        {L"", L"Editor panels while the HUD is hidden", &HUD_KEEPS_EDITORS},
-        {L"", L"Reset window positions", nullptr, nullptr, SettingsAction::ResetWindows},
-        {L"Report a problem", L"Copy diagnostics", nullptr, nullptr, SettingsAction::CopyDiagnostics},
-      };
     return {};
   }
 
@@ -1611,11 +1604,11 @@ namespace {
   const char* pageTip(MenuPage page) {
     switch (page) {
       case MenuPage::Layout:      return "How the menu and the overlay windows look: colors, font, size and window frames.";
-      case MenuPage::Keybinds:    return "Hotkeys. Right or a click on a row, then a key or pad button. Backspace clears. Takeover keys are on Takeover.";
+      case MenuPage::Keybinds:    return "Choose Key or Pad. Left edits a key, Right edits a controller button. Backspace clears just the selected binding.";
       case MenuPage::FrameBar:    return "The frame bar: startup, active and recovery as you play. Folded cells show how many frames they hold.";
       case MenuPage::Hitboxes:    return "Hitboxes and hurtboxes drawn on the fighters.";
       case MenuPage::Tension:     return "The meters window (tension, burst, wall damage) and the damage panel windows.";
-      case MenuPage::Recordings:  return "Save training slots as .txt files, load them back, or feed a file straight to the dummy.";
+      case MenuPage::Recordings:  return "Play Mixtree recordings, share five slots as a profile or stream a single TXT to the dummy.";
       case MenuPage::Takeover:    return "Replay takeover: jump into either side of a replay, with a rewind point to go back to.";
       case MenuPage::Timeline:    return "A small window with rewind, pause, frame step and record.";
       case MenuPage::TimingInput: return "Input delay for training, slow motion for training and replays, and the battle version window.";
@@ -1626,6 +1619,11 @@ namespace {
   }
 
   const char* bindTip(int action) {
+    if(action>=binds::LEGACY_COUNT && action<binds::COUNT)return binds::extras[action-binds::LEGACY_COUNT].tip;
+    if(action==binds::PRESET_NEXT)return "Switch to the next layout with the menu open or closed. This binding works in every preset.";
+    if(action==binds::PRESET_PREVIOUS)return "Switch to the previous layout. The list wraps at the first preset.";
+    if(action==binds::PRESET_LAST)return "Alternate between the two layouts you most recently used. This shortcut works across presets.";
+    if(action==binds::PRESET_DIRECT)return "Assign a shortcut for the active preset. Use that shortcut from any other layout to return here. It follows the preset when renamed.";
     switch (action) {
       case binds::FRAMEBAR:          return "Shows or hides the frame bar.";
       case binds::HITBOXES:          return "Shows or hides hitboxes and hurtboxes.";
@@ -1641,7 +1639,7 @@ namespace {
       case binds::LEFT:              return "Goes back, or changes a value down.";
       case binds::RIGHT:             return "Selects, or changes a value up.";
       case binds::TRAINING_RECORD:   return "The game's own Record button for the dummy, on a key or pad button of your choice.";
-      case binds::TRAINING_PLAYBACK: return "The game's own Playback button for the dummy, on a key or pad button of your choice.";
+      case binds::TRAINING_PLAYBACK: return "Plays the training dummy. In Mixtree recordings, each press makes a fresh weighted choice.";
       case binds::TRAINING_RESET:    return "The game's own Reset Position, on a key or pad button of your choice.";
       case binds::ONLINE_VERSION:    return "Opens or closes StriveLabs Online: the battle version for Park and room matches. Not in training or replays.";
       case binds::BOX_PAUSE:         return "Training and replays: holds the fight but keeps the game drawing, so the mouse and the editors still work. With the free camera on, this is what lets the keyboard move it (WASD, Q/E, R, arrows). Press again to let it go.";
@@ -1680,6 +1678,9 @@ namespace {
       {"color_scheme", "The colors of the bar's states. A legend shows under the settings when the menu is tall enough."},
       {"fade", "Each frame of a stretch is drawn a little darker than the one before."},
       {"delim", "Draws a line where one state ends and the next begins."},
+      {"ui_timeline_bg", "Set the Timeline background opacity. Playback buttons and labels stay readable."},
+      {"ui_scale_version", "Scale the battle version window and its text."},
+      {"ui_scale_damage", "Scale the damage panels and their text."},
       {"ui_bar_bg", "How dark the frame bar's background is."},
       {"ui_scale_bar", "The size of the frame bar window."},
       {"ui_bar_text", "The size of the numbers on the frame bar, without changing the bar itself."},
@@ -1706,7 +1707,7 @@ namespace {
       {"tension_side", "Moves the meters window left or right. On the frame bar it picks the bar's end. Not used with P1 and P2 windows."},
       {"meters_snap", "Free to drag, kept on top of the frame bar, or kept under the damage panel."},
       {"meters_decimals", "How many decimals the meter numbers show."},
-      {"ui_scale_meters", "The size of the meters, damage and battle version windows."},
+      {"ui_scale_meters", "Scale the meters window and its text."},
       {"ui_overlay_bg", "How dark the meters window's background is."},
       {"ui_damage_bg", "How dark the damage window's background is."},
       {"ui_note_bg", "How dark the box behind on-screen messages is (reloads, rewind points, prompts)."},
@@ -1719,10 +1720,13 @@ namespace {
       {"rewind_delay_seconds", "After Rewind, the fight stays paused this long. Training and replays. Not used with Replay Assist."},
       {"free_camera_fov", "The free camera's field of view, in degrees across the screen. Game's own keeps the view the game had when the camera was turned on."},
       {"replay_assist_seconds", "While taking over, Rewind goes back at least this much earlier. The replay plays both sides, then hands you control."},
-      {"status_line", "A line saying replay or training, the rewind point, Replay Assist and who you're taking over."},
+      {"status_line", "Shows Training, whether a mix is ready, playing or finished, the rewind point, Replay Assist and who you're taking over."},
       {"status_bg_opacity", "How dark the status line's background is."},
       {"status_text_size", "The size of the status line's text."},
       {"ui_accent", "The menu's highlight color."},
+      {"ui_theme", "Select the theme name to browse 48 ImThemes designs. Left and Right switch instantly. Choose StriveLabs to restore your original look."},
+      {"ui_theme_accent", "Theme uses the designer's accent. Choose a color to override it without changing your original StriveLabs accent."},
+      {"ui_window_spacing", "Compact uses less space around controls and keeps text the same size. Standard restores the usual spacing."},
       {"ui_opacity", "How see-through the menu's background is."},
       {"ui_scale", "The size of this menu."},
       {"ui_hide_window_decorations", "Menu closed: hides the overlay windows' title and background. A window's own Title or Background setting wins."},
@@ -1731,8 +1735,10 @@ namespace {
     if (def.capture >= 0) return bindTip(def.capture);
     switch (def.action) {
       case SettingsAction::ResetWindows:   return "Puts every window back to its default place and size.";
+      case SettingsAction::LayoutUndo:     return "Takes back the last change to a window's place or size, or to a look setting. Up to 20 steps, until the game closes.";
+      case SettingsAction::LayoutRedo:     return "Puts back the change Undo took away.";
       case SettingsAction::PickColor:      return "Pick any color for the highlight. Sets Accent color to Custom.";
-      case SettingsAction::PickFont:       return "The font of the overlay windows. Opens a file picker for a .ttf or .otf.";
+      case SettingsAction::PickFont:       return "Choose a TTF or OTF for the meters and frame bar. External fonts are copied into StriveLabs_fonts.";
       case SettingsAction::ResetFont:      return "Back to the Barlow font.";
       case SettingsAction::TakeoverToggle: return "During takeover, play with the buttons below. Off, the game's own button setup is used.";
       case SettingsAction::TrainingVersion: return "The battle version training runs on, from the next time it loads. Only versions both characters were in.";
@@ -1748,6 +1754,14 @@ namespace {
     for (const auto& t : tips) if (*id == t.id) return t.tip;
     return "";
   }
+
+  size_t rootIndexForPage(MenuPage page);
+  std::string clean(const wchar_t* w);
+  #include "menu/keybind_presets.inc"
+  #include "menu/settings_pages.inc"
+  void layoutMark();
+  #include "menu/settings_controls.inc"
+  #include "menu/settings_search.inc"
 
   size_t rowCountForPage(MenuPage page) {
     switch (page) {
@@ -1765,7 +1779,7 @@ namespace {
       case MenuPage::LayoutTension: return LAYOUT_TENSION_ROW_COUNT + 1;
       case MenuPage::LayoutDetail:  return LAYOUT_DETAIL_ROW_COUNT + 1;
       case MenuPage::LayoutMenu:    return LAYOUT_MENU_ROW_COUNT + 1;
-      case MenuPage::Recordings:    return RECORDINGS_ROW_COUNT + 1;
+      case MenuPage::Recordings:    return visibleRecordingRows() + 1;
       case MenuPage::ComboTrials:   return trialRows().size() + 1;
       case MenuPage::ComboSearch:
         if (g_detail >= 0 && g_detail < static_cast<int>(combo_online::results().size()))
@@ -1856,13 +1870,108 @@ void ModMenu::changeSetting(size_t idx, bool right) {
 }
 
 int g_picker_seq = 0;  // bumped to open the custom color picker
-unsigned long long g_number_unsaved = 0;
+std::atomic<unsigned long long> g_number_unsaved{0};
 
 void changeLayoutFloat(size_t float_idx, bool right) {
   auto *f = Settings::float_settings[float_idx];
   f->value += right ? f->step : -f->step;
   f->value = std::max(f->min_value, std::min(f->max_value, f->value));
   Settings::saveConfig();
+}
+
+namespace {
+  struct LayoutState {
+    std::vector<size_t> s;
+    std::vector<double> f;
+    std::vector<imgui_overlay::WinLayout> w;
+  };
+  constexpr size_t kLayoutSteps = 20;
+  std::vector<LayoutState> g_lay_undo, g_lay_redo;
+  LayoutState g_lay_at;
+  bool g_lay_have = false;
+  unsigned long long g_lay_settle = 0, g_lay_pushed = 0;
+
+  bool layoutCovers(const SettingsEntry* e) {
+    using namespace Settings;
+    return e != &FRAMEBAR && e != &HITBOXES && e != &PAUSE_TYPE && e != &DELAY_AMOUNT && e != &TIMELINE_ON &&
+           e != &TIMELINE_REPLAY && e != &OLD_HURTBOXES && e != &OLD_RISC_DAMAGE && e != &EDITS_KEEP_TODAY && e != &INPUT_DELAY;
+  }
+  bool layoutCovers(const FloatSetting* f) {
+    using namespace Settings;
+    return f != &REWIND_DELAY_SECONDS && f != &REPLAY_ASSIST_SECONDS && f != &FREE_CAMERA_FOV;
+  }
+  void layoutSettings(LayoutState& out) {
+    out.s.assign(Settings::settings.size(), 0);
+    out.f.assign(Settings::float_settings.size(), 0.0);
+    for (size_t i = 0; i < Settings::settings.size(); i++)
+      if (layoutCovers(Settings::settings[i])) out.s[i] = Settings::settings[i]->value;
+    for (size_t i = 0; i < Settings::float_settings.size(); i++)
+      if (layoutCovers(Settings::float_settings[i])) out.f[i] = Settings::float_settings[i]->value;
+  }
+  bool layoutWindowsDiffer(const std::vector<imgui_overlay::WinLayout>& a, const std::vector<imgui_overlay::WinLayout>& b) {
+    for (const auto& x : a)
+      for (const auto& y : b) {
+        if (x.id != y.id) continue;
+        if (x.collapsed != y.collapsed || std::fabs(x.x - y.x) > 0.5f || std::fabs(x.y - y.y) > 0.5f ||
+            std::fabs(x.w - y.w) > 0.5f || std::fabs(x.h - y.h) > 0.5f) return true;
+        break;
+      }
+    return false;
+  }
+  void layoutKeep(std::vector<LayoutState>& to, const LayoutState& st) {
+    to.push_back(st);
+    if (to.size() > kLayoutSteps) to.erase(to.begin());
+  }
+  void layoutMark() {
+    if (!g_lay_have) return;
+    layoutKeep(g_lay_undo, g_lay_at);
+    g_lay_redo.clear();
+    g_lay_pushed = GetTickCount64();
+    g_lay_settle = g_lay_pushed + 400;
+  }
+  void layoutTick() {
+    if (!imgui_overlay::running()) return;
+    LayoutState cur;
+    bool busy = false, touched = false;
+    layoutSettings(cur);
+    if (!imgui_overlay::windowLayout(cur.w, busy, touched)) return;
+    const unsigned long long now = GetTickCount64();
+    if (!g_lay_have) { g_lay_at = std::move(cur); g_lay_have = true; return; }
+    if (now < g_lay_settle) { if (!busy) g_lay_at = std::move(cur); return; }
+    if (busy) return;
+    const bool changed = cur.s != g_lay_at.s || cur.f != g_lay_at.f || (touched && layoutWindowsDiffer(cur.w, g_lay_at.w));
+    if (changed) {
+      if (g_lay_undo.empty() || now - g_lay_pushed > 500) layoutKeep(g_lay_undo, g_lay_at);
+      g_lay_redo.clear();
+      g_lay_pushed = now;
+    }
+    g_lay_at = std::move(cur);
+  }
+  void layoutStep(bool undo) {
+    auto& from = undo ? g_lay_undo : g_lay_redo;
+    auto& to = undo ? g_lay_redo : g_lay_undo;
+    if (from.empty() || !g_lay_have) return;
+    LayoutState cur;
+    bool busy = false, touched = false;
+    layoutSettings(cur);
+    if (!imgui_overlay::windowLayout(cur.w, busy, touched)) cur.w = g_lay_at.w;
+    layoutKeep(to, cur);
+    const LayoutState st = from.back();
+    from.pop_back();
+    for (size_t i = 0; i < Settings::settings.size() && i < st.s.size(); i++)
+      if (layoutCovers(Settings::settings[i]))
+        Settings::settings[i]->value = (std::min)(st.s[i], Settings::settings[i]->display.count - 1);
+    for (size_t i = 0; i < Settings::float_settings.size() && i < st.f.size(); i++)
+      if (layoutCovers(Settings::float_settings[i])) {
+        auto* f = Settings::float_settings[i];
+        f->value = std::max(f->min_value, std::min(f->max_value, st.f[i]));
+      }
+    Settings::saveConfig();
+    imgui_overlay::applyWindowLayout(st.w);
+    g_lay_at = st;
+    g_lay_settle = GetTickCount64() + 400;
+    COMBO_LOG(undo ? "layout: undo" : "layout: redo");
+  }
 }
 
 ModMenu &ModMenu::instance() {
@@ -1874,6 +1983,13 @@ ModMenu::~ModMenu() = default;
 ModMenu::ModMenu()
 : tool(CENTER_X_RATIO, CENTER_Y_RATIO) {
   Settings::readConfig();
+  key_presets.load();
+  binds::onAssign([](int row,binds::Device device,int code){
+    const bool ok=key_presets.assign(row,device,code);
+    if(!ok && !key_presets.error.empty())imgui_overlay::note(key_presets.error);
+    return ok;
+  });
+  if (binds::menuUnassigned()) binds::refreshFilter();
 }
 
 void changeLayoutFloat(size_t float_idx, bool right);
@@ -1884,17 +2000,20 @@ namespace {
   std::shared_ptr<const MenuView> g_view = std::make_shared<const MenuView>();
   std::vector<MenuClick> g_clicks;
   std::atomic<unsigned> g_popped{0};
-  std::atomic<bool> g_menu_minimized{false}, g_menu_restore{false};
+  std::atomic<bool> g_menu_minimized{false}, g_menu_restore{false}, g_preset_editing{false};
 }
 
 bool ModMenu::takesInput() const { return is_showing && (!g_menu_minimized || binds::capturing >= 0) && !hud_hide::hidden(); }
 void ModMenu::setMinimized(bool minimized) { g_menu_minimized = minimized; }
+void ModMenu::setPresetEditing(bool active) { g_preset_editing = active; }
 void ModMenu::replayStarted() { g_timeline_closed = false; }
 bool ModMenu::takeRestore() { return g_menu_restore.exchange(false); }
 
 bool ModMenu::replayTimeline() const { return replayTimelineOn(); }
 
 int ModMenu::takeFileWindow() { return g_file_window_want.exchange(0); }
+bool ModMenu::fileWindowOpen() const { return g_file_window_open.load(); }
+void ModMenu::setFileWindowOpen(bool open) { g_file_window_open = open; }
 
 std::filesystem::path ModMenu::fileWindowDir(bool font) const { return font ? fontsDir() : Settings::recordingsDir(); }
 
@@ -1904,14 +2023,18 @@ void ModMenu::fileWindowPick(const std::filesystem::path& file, bool font) {
   g_browse_font = font;
 }
 
+#include "menu/shortcut_dispatch.inc"
+
 void ModMenu::update(PressedKeys data) {
+  recording_profiles.tick();
   std::vector<MenuClick> clicks;
   {
     std::lock_guard<std::mutex> lock(g_view_mutex);
     clicks.swap(g_clicks);
   }
   for (const auto& c : clicks)
-    if (c.type == MenuClick::Type::Move || (c.type >= MenuClick::Type::TlRewind && c.type != MenuClick::Type::SetNumber) ||
+    if (c.type == MenuClick::Type::BindClear || c.type == MenuClick::Type::BindCancel ||
+        c.type == MenuClick::Type::CloseMenu || c.type == MenuClick::Type::Move || (c.type >= MenuClick::Type::TlRewind && c.type != MenuClick::Type::SetNumber) ||
         (binds::capturing < 0 && (is_showing || c.page >= 0))) applyClick(c);
   {
     std::wstring msg;
@@ -1923,14 +2046,38 @@ void ModMenu::update(PressedKeys data) {
   }
   applyBrowsePick();
   if (ReplayManager::instance().captureFull()) finishCapture();
+  // Capture can finish on the same tick as Close. Persist it even when the
+  // last click has already hidden Controls.
+  const bool bindsChanged = binds::consumeDirty();
+  const bool tipsChanged = Settings::file_tips_dirty.exchange(false);
+  if (bindsChanged || tipsChanged) Settings::saveConfig();
   updateInner(data);
+  if (bindsChanged || is_showing || !clicks.empty()) key_presets.edited();
+  layoutTick();
   buildView();
+}
+
+void ModMenu::openSearchResult(unsigned id) {
+  if (!id || !settings_search.contains(id)) return;
+  const auto page = static_cast<MenuPage>(id >> 16);
+  const auto* found = lookupSetting(page, id);
+  if (found && *found->group && Settings::setSection(found->group, true))
+    g_number_unsaved = GetTickCount64();
+  settings_search.clear();
+  ++settings_search.reveal;
+  current_page = static_cast<size_t>(page);
+  cursor_position = found ? restoreFocus(page, id) : (rowCountForPage(page) > 1 ? 1 : 0);
+  if (page == MenuPage::Recordings) refreshRecordingFiles();
+  if (page == MenuPage::ComboTrials || page == MenuPage::TimingInput) refreshTrials();
 }
 
 void ModMenu::updateInner(PressedKeys data) {
   if (data.toggle_framebar) changeSetting(Settings::FRAMEBAR_INDEX);
   if (data.toggle_hitbox)   changeSetting(Settings::HITBOX_INDEX);
   if (data.toggle_menu) {
+    g_preset_editing = false;
+    reset_review = 0;
+    settings_search.clear();
     // Keep the current page and cursor when reopening the menu.
     if (is_showing && g_menu_minimized) g_menu_restore = true;
     else {
@@ -1941,9 +2088,22 @@ void ModMenu::updateInner(PressedKeys data) {
 
   if (!is_showing) return;
 
-  if (binds::consumeDirty() | Settings::file_tips_dirty.exchange(false)) Settings::saveConfig();
+  if (binds::capturing >= 0 && g_menu_minimized) binds::cancelCapture();
   if (binds::capturing >= 0) return;  // waiting for a key/button; inputs go to the capture
-  if (g_menu_minimized) return;
+  if ((g_preset_editing || fileWindowOpen()) && imgui_overlay::running()) return;
+  if (g_menu_minimized || !imgui_overlay::running()) {
+    if (settings_search.active()) settings_search.clear();
+    reset_review = 0;
+    if (g_menu_minimized) return;
+  }
+  if (settings_search.active()) {
+    if (data.go_up) settings_search.step(-1);
+    if (data.go_down) settings_search.step(1);
+    if (data.rotate_left) settings_search.clear();
+    else if (data.rotate_right) openSearchResult(settings_search.selection());
+    return;
+  }
+  if (data.go_down || data.go_up) reset_review = 0;
 
   const auto page = static_cast<MenuPage>(current_page);
 
@@ -1988,22 +2148,56 @@ void ModMenu::updateInner(PressedKeys data) {
     const auto rows = settingsRowsForPage(page);
     if (local_idx >= rows.size()) return;
     const auto& row = rows[local_idx];
+    if (row.id != reset_review) reset_review = 0;
+    if (*blockedReason(row)) return;
+    if (row.action == Action::KeyPresets) {
+      key_presets.cycle(data.rotate_right);
+      return;
+    }
+    if (row.action == Action::Group) {
+      if (Settings::setSection(row.group, data.rotate_right)) g_number_unsaved = GetTickCount64();
+      return;
+    }
+    if (row.id && (row.action == Action::ResetSection || row.action == Action::ResetWindows)) {
+      reviewReset(page, row, data.rotate_left);
+      return;
+    }
+    if (row.action == Action::ResetPosition) {
+      layoutMark();
+      imgui_overlay::resetWindow(row.window);
+      return;
+    }
+    if (row.action == Action::Legend) {
+      if (data.rotate_left) {
+        Settings::setSection(row.group, false);
+        cursor_position = restoreFocus(page, row.id);
+        g_number_unsaved = GetTickCount64();
+      }
+      return;
+    }
+    if (row.setting == &Settings::TIMELINE_ON) {
+      setTimelineOn(!timelineOn());
+      return;
+    }
     if (row.capture >= 0)
-      binds::beginCapture(row.capture);
+      binds::beginCapture(row.capture, !row.id ? binds::Device::Either :
+          (data.rotate_right ? binds::Device::Controller : binds::Device::Keyboard));
     else if (row.setting)
       changeSetting(static_cast<size_t>(Settings::indexById(row.setting->id_)), data.rotate_right);
     else if (row.number)
       changeLayoutFloat(static_cast<size_t>(Settings::floatIndexById(row.number->id_)), data.rotate_right);
     else if (auto* damage = row.wall_damage) {
-      const int step = damage->value < 0 || (!data.rotate_right && damage->value == 0) ? 1 : 100;
-      damage->set(damage->value + (data.rotate_right ? step : -step));
+      if (row.wall_mode) damage->select(static_cast<int>(rotateVal(damage->mode(),data.rotate_right,3)));
+      else if (damage->mode() == 1) damage->set(std::max(0, damage->value + (data.rotate_right ? 100 : -100)));
       Settings::saveConfig();
     }
     else switch (row.action) {
-      case SettingsAction::ResetWindows: Settings::resetLayout(); imgui_overlay::resetWindows(); break;
-      case SettingsAction::PickColor: Settings::UI_ACCENT.value = 6; Settings::saveConfig(); g_picker_seq++; break;
+      case SettingsAction::ResetWindows: layoutMark(); Settings::resetLayout(); imgui_overlay::resetWindows(); break;
+      case SettingsAction::LayoutUndo: layoutStep(true); break;
+      case SettingsAction::LayoutRedo: layoutStep(false); break;
+      case SettingsAction::PickColor: Settings::useCustomAccent(); Settings::saveConfig(); g_picker_seq++; break;
       case SettingsAction::PickFont: startBrowse(true); break;
-      case SettingsAction::ResetFont: Settings::setOverlayFont(""); Settings::saveConfig(); break;
+      case SettingsAction::ResetFont: g_font_status.clear(); Settings::setOverlayFont(""); Settings::saveConfig(); break;
       case SettingsAction::TakeoverToggle: binds::use_mod_binds = !binds::use_mod_binds; Settings::saveConfig(); break;
       case SettingsAction::TrainingVersion: {
         const auto it = std::find(g_version_choices.begin(), g_version_choices.end(), g_trials_version);
@@ -2027,35 +2221,42 @@ void ModMenu::updateInner(PressedKeys data) {
     const bool right = data.rotate_right;
     const bool left  = data.rotate_left;
     if (!left && !right) return;
+    if (recordings::streamMix() && local_idx>=3 && local_idx<=5)return;
     switch (local_idx) {
-      case 0:                                   // Slot 1-5
+      case 0:
+        recording_profiles.open();
+        break;
+      case 1:                                   // Slot 1-5
         g_rec_slot = static_cast<int>(
             rotateVal(static_cast<size_t>(g_rec_slot), right, recordings::kSlotCount));
         break;
-      case 1:                                   // Save slot -> file
+      case 2:                                   // Save slot -> file
         saveSelectedSlot();
         break;
-      case 2:                                   // File
+      case 3:                                   // File
         if (g_rec_files.empty()) { refreshRecordingFiles(); break; }
         g_rec_file_idx = rotateVal(g_rec_file_idx, right, g_rec_files.size());
         break;
-      case 3:                                   // Browse for a file
+      case 4:                                   // Browse for a file
         startBrowse();
         break;
-      case 4:                                   // Side
+      case 5:                                   // Side
         g_rec_side = (g_rec_side == recordings::kDirLeft) ? recordings::kDirRight
                                                           : recordings::kDirLeft;
         break;
-      case 5:                                   // Load file -> slot
-        loadSelectedRecording();
+      case 6:                                   // Fixed slot, or replay the armed mix
+        if (recordings::streamMix() && Timeline::instance().inTraining()) {
+          recordings::streamPlayMix();
+          g_rec_status=L"Mix playing";
+        } else loadSelectedRecording();
         break;
-      case 6:                                   // Stream file -> dummy
+      case 7:                                   // Stream file -> dummy
         streamSelectedRecording();
         break;
-      case 7:                                   // Capture side
+      case 8:                                   // Capture side
         g_cap_side ^= 1;
         break;
-      case 8:                                   // Capture from replay: start / stop
+      case 9:                                   // Capture from replay: start / stop
         toggleCapture();
         break;
 
@@ -2338,12 +2539,13 @@ void ModMenu::draw() {
   };
 
   if (page == MenuPage::Recordings) {
-    const std::wstring file_val =
+    const std::wstring file_val = recordings::streamMix() && g_stream_file.empty() ? L"Recorded slots" :
         g_rec_files.empty()
             ? std::wstring(L"< no .txt files >")
             : (L"< " + fitValue(g_rec_files[g_rec_file_idx].stem().wstring()) + L" >");
     const std::wstring slot_no = std::to_wstring(g_rec_slot + 1);
     const std::wstring rows[RECORDINGS_ROW_COUNT][2] = {
+      {L"Mixtree recordings",          L">>  manage"},
       {L"Slot",                        L"<   " + slot_no + L"   >   " +
                                        recordings::describeSlot(g_rec_slot)},
       {L"Save Slot " + slot_no + L" into txt", L">>  save"},
@@ -2351,17 +2553,19 @@ void ModMenu::draw() {
       {L"Browse for a file",           L">>  browse"},
       {L"Player Side",                 g_rec_side == recordings::kDirLeft
                                            ? L"<     2P     >" : L"<     1P     >"},
-      {L"Load into Game's Slot " + slot_no, L">>  load"},
-      {L"Stream to Dummy",             (recordings::streamActive() || recordings::streamArmed())
+      {recordings::streamMix() ? L"Play mix" : L"Load into Game's Slot " + slot_no,
+       recordings::streamMix() ? L">>  play again" : L">>  load"},
+      {recordings::streamMix() ? L"Stop mix" : L"Stream to dummy", recordings::streamMix() ? std::wstring(L">>  stop") :
+                                        (recordings::streamActive() || recordings::streamArmed())
                                            ? (L">>  stop  (" + std::to_wstring(recordings::streamPos())
                                               + L"/" + std::to_wstring(recordings::streamLen()) + L")")
-                                           : std::wstring(L">>  start  (no length limit)")},
+                                           : std::wstring(L">>  start  (up to 1 h)")},
       {L"Capture Side",                g_cap_side == 0 ? L"<     1P     >" : L"<     2P     >"},
       {L"Capture from Replay",         ReplayManager::instance().captureActive()
                                            ? (L">>  stop  (" + secondsText(ReplayManager::instance().captureFrames()) + L" / 40 s)")
                                            : std::wstring(L">>  start  (40 s max)")},
     };
-    for (size_t i = 0; i < RECORDINGS_ROW_COUNT; i++) {
+    for (size_t i = 0; i < visibleRecordingRows(); i++) {
       drawSection(i);
       const bool sel = (static_cast<size_t>(cursor_position) == i + 1);
       if (sel) {
@@ -2373,10 +2577,12 @@ void ModMenu::draw() {
       tool.drawOutlinedText(value_left, cy + 8.0, FString(rows[i][1].c_str()), VALUE_SCALE);
       cy += OPTION_HEIGHT + OPTION_SPACING;
     }
-    if (!g_rec_status.empty()) {
+    const std::wstring recording_status=recordings::streamMix()
+      ? RecordingProfiles::widen(recordings::mixProgressText()) : g_rec_status;
+    if (!recording_status.empty()) {
       FLinearColor STATUS_COL{0.65f, 0.65f, 0.65f, 0.85f};
       tool.drawColoredText(static_cast<int>(label_left), static_cast<int>(cy + 6.0),
-                           FString(g_rec_status.c_str()), STATUS_COL, 0.85);
+                           FString(recording_status.c_str()), STATUS_COL, 0.85);
     }
     return;
   }
@@ -2394,14 +2600,16 @@ void ModMenu::draw() {
       const auto& row = rows[i];
       std::wstring value;
       if (row.capture >= 0) {
-        const bool game = row.capture >= binds::GAME_BASE;
-        const int id = game ? row.capture - binds::GAME_BASE : row.capture;
-        value = binds::capturing == row.capture ? L"< press input | Esc: cancel | Bksp: clear >"
-          : binds::keyName(game ? binds::gkey[id] : binds::key[id]) + L"  |  " +
-            binds::padName(game ? binds::gpad[id] : binds::pad[id]);
-      } else if (row.setting) value = row.setting->display.values[row.setting->value];
+        const auto pair=binds::row(row.capture);
+        value = binds::capturing == row.capture ? L"< Esc cancel | Bksp clear key | Ctrl+Bksp clear pad >"
+          : binds::keyName(pair.key) + L"  |  " + binds::padName(pair.pad);
+      } else if (row.setting) value = row.setting->display.label(row.setting->value);
       else if (row.number) value = formatMenuNumber(*row.number);
-      else if (row.wall_damage) value = row.wall_damage->value < 0 ? L"Off" : std::to_wstring(row.wall_damage->value);
+      else if (const auto* w = row.wall_damage) {
+        if (!row.wall_mode) value = std::to_wstring(w->value);
+        else if (w->mode() == 2) value = w->rolled < 0 ? L"Random" : L"Random  " + std::to_wstring(w->rolled);
+        else value = w->mode() == 1 ? L"Fixed" : L"Off";
+      }
       else if (row.action == SettingsAction::TakeoverToggle)
         value = binds::use_mod_binds ? L"<  Enabled   >" : L"<  Disabled  >";
       else if (row.action == SettingsAction::TrainingVersion)
@@ -2542,13 +2750,20 @@ void ModMenu::setFileTips(bool on) { Settings::file_tips = on; Settings::file_ti
 float ModMenu::barTextScale() { return static_cast<float>(Settings::UI_BAR_TEXT.value); }
 float ModMenu::uiScale(int which) {
   const FloatSetting* sizes[] = {&Settings::UI_SCALE, &Settings::UI_SCALE_METERS,
-                                           &Settings::UI_SCALE_BAR, &Settings::UI_SCALE_TIMELINE};
-  const auto* f = sizes[(which >= 0 && which < 4) ? which : 0];
+                                           &Settings::UI_SCALE_BAR, &Settings::UI_SCALE_TIMELINE,
+                                           &Settings::UI_SCALE_DAMAGE, &Settings::UI_SCALE_VERSION};
+  const auto* f = sizes[(which >= 0 && which < static_cast<int>(std::size(sizes))) ? which : 0];
   return static_cast<float>(std::clamp(f->value, f->min_value, f->max_value));
 }
 
 void ModMenu::hide() {
+  recording_profiles.close(true);
+  g_file_window_want = 0;
+  g_file_window_open = false;
+  g_preset_editing = false;
   rewind_point_notification_until = 0;
+  reset_review = 0;
+  if (settings_search.active()) settings_search.clear();
   // A bind left waiting for a key would take the next one pressed anywhere.
   if (binds::capturing >= 0) binds::cancelCapture();
   if (!is_showing) return;
@@ -2582,12 +2797,56 @@ void ModMenu::click(const MenuClick& c) {
 void ModMenu::setPopped(unsigned mask) { g_popped = mask; }
 
 void ModMenu::applyClick(const MenuClick& c) {
-  if (c.type == MenuClick::Type::CloseMenu) { is_showing = false; return; }
+  using Type = MenuClick::Type;
+  if (c.type>=Type::ProfileSave && c.type<=Type::ProfileClose) {
+    recording_profiles.handle(c);
+    return;
+  }
+  if (c.type >= Type::PresetUse && c.type <= Type::PresetUndo) {
+    if (!is_showing || g_menu_minimized || settings_search.active() || binds::capturing >= 0 || !imgui_overlay::running()) return;
+    reset_review = 0;
+    key_presets.perform(c.type, c.a, c.b, c.id, c.query);
+    return;
+  }
+  if (c.type == Type::BindClear || c.type == Type::BindCancel) {
+    if (!is_showing || binds::capturing < 0 || !c.id) return;
+    const auto* target = lookupSetting(static_cast<MenuPage>(c.id >> 16), c.id);
+    const auto device = c.b ? binds::Device::Controller : binds::Device::Keyboard;
+    if (!target || target->capture != binds::capturing || device != binds::captureDevice()) return;
+    if (c.type == Type::BindClear) binds::clearBinding(target->capture, device);
+    binds::cancelCapture();
+    return;
+  }
+  if (c.type == Type::CloseMenu) {
+    g_preset_editing = false;
+    if (binds::capturing >= 0) binds::cancelCapture();
+    is_showing = false;
+    reset_review = 0;
+    settings_search.clear();
+    return;
+  }
+  if (c.type == Type::Find || c.type == Type::FindStep || c.type == Type::FindOpen || c.type == Type::FindClear) {
+    if (!is_showing || g_menu_minimized || !imgui_overlay::running() || binds::capturing >= 0) return;
+    reset_review = 0;
+    if (c.type == Type::Find) settings_search.find(c.query);
+    else if (c.type == Type::FindStep) settings_search.step(c.b);
+    else if (c.type == Type::FindOpen) openSearchResult(c.id ? c.id : settings_search.selection());
+    else settings_search.clear();
+    return;
+  }
+  if (c.type == Type::OpenNav) { settings_search.clear(); reset_review = 0; }
+  if (c.type == Type::Row || c.type == Type::SetNumber || c.type == Type::SetChoice) {
+    if (settings_search.active() && c.page < 0) return;
+    if (reset_review != c.id) reset_review = 0;
+  }
   if (c.type == MenuClick::Type::SetColor) {
-    Settings::UI_CUSTOM_R.value = ((c.a >> 16) & 0xFF) / 255.0;
-    Settings::UI_CUSTOM_G.value = ((c.a >> 8) & 0xFF) / 255.0;
-    Settings::UI_CUSTOM_B.value = (c.a & 0xFF) / 255.0;
-    Settings::UI_ACCENT.value = 6;
+    // Discard a delayed drag from the picker for the previous palette.
+    if (c.b != static_cast<int>(Settings::UI_THEME.value)) return;
+    auto [red,green,blue] = Settings::customChannels();
+    red->value = ((c.a >> 16) & 0xFF) / 255.0;
+    green->value = ((c.a >> 8) & 0xFF) / 255.0;
+    blue->value = (c.a & 0xFF) / 255.0;
+    Settings::useCustomAccent();
     Settings::saveConfig();
     return;
   }
@@ -2632,6 +2891,11 @@ void ModMenu::applyClick(const MenuClick& c) {
     const size_t saved_page = current_page;
     const int saved_cursor = cursor_position;
     const bool saved_showing = is_showing;
+    unsigned saved_id = 0;
+    if (saved_page == static_cast<size_t>(c.page) && saved_cursor > 0 && isSettingsPage(static_cast<MenuPage>(saved_page))) {
+      const auto before = settingsRowsForPage(static_cast<MenuPage>(saved_page));
+      if (static_cast<size_t>(saved_cursor) <= before.size()) saved_id = before[saved_cursor - 1].id;
+    }
     const bool saved_minimized = g_menu_minimized.exchange(false);
     current_page = static_cast<size_t>(c.page);
     is_showing = true;  // the timeline works with the F5 menu closed
@@ -2639,7 +2903,7 @@ void ModMenu::applyClick(const MenuClick& c) {
     inner.page = -1;
     applyClick(inner);
     current_page = saved_page;
-    cursor_position = saved_cursor;
+    cursor_position = saved_id ? restoreFocus(static_cast<MenuPage>(saved_page), saved_id) : saved_cursor;
     is_showing = saved_showing;
     g_menu_minimized = saved_minimized;
     return;
@@ -2659,6 +2923,25 @@ void ModMenu::applyClick(const MenuClick& c) {
     return;
   }
   if (page == MenuPage::Root) return;
+  if (c.id) {
+    if (!isSettingsPage(page) || !imgui_overlay::running()) return;
+    const auto defs = settingsRowsForPage(page);
+    const int at = visibleIndex(defs, c.id);
+    if (at < 1 || *blockedReason(defs[at - 1])) return;
+    if (c.a != at) {
+      MenuClick target = c;
+      target.a = at;
+      applyClick(target);
+      return;
+    }
+    const auto action = defs[at - 1].action;
+    if ((action == Action::ResetSection || action == Action::ResetWindows) && c.type == Type::SetChoice) {
+      if (reset_review == c.id) reviewReset(page, defs[at - 1], c.b == 1);
+      return;
+    }
+  } else if (isSettingsPage(page) && imgui_overlay::running() && c.a > 0) {
+    return;  // a stale click without a settings identity
+  }
   if (c.a < 0 || static_cast<size_t>(c.a) >= rowCountForPage(page)) return;
   cursor_position = c.a;
   if (c.type == MenuClick::Type::SetNumber && page == MenuPage::ComboSearch) {
@@ -2676,6 +2959,7 @@ void ModMenu::applyClick(const MenuClick& c) {
     const size_t k = static_cast<size_t>(c.a) - 1;
     if (k >= defs.size()) return;
     if (auto* damage = defs[k].wall_damage) {
+      if (defs[k].wall_mode || damage->mode() != 1) return;
       damage->set(c.b);
       Settings::saveConfig();
       return;
@@ -2727,14 +3011,20 @@ void ModMenu::applyClick(const MenuClick& c) {
     return;
   }
   if (page == MenuPage::Recordings) {
-    if (c.a == 1) g_rec_slot = std::clamp(c.b, 0, recordings::kSlotCount - 1);
-    if (c.a == 8) g_cap_side = c.b ? 1 : 0;
-    if (c.a == 5) g_rec_side = c.b == 0 ? recordings::kDirRight : recordings::kDirLeft;
+    if (c.a == 2) g_rec_slot = std::clamp(c.b, 0, recordings::kSlotCount - 1);
+    if (c.a == 9) g_cap_side = c.b ? 1 : 0;
+    if (c.a == 6 && !recordings::streamMix()) g_rec_side = c.b == 0 ? recordings::kDirRight : recordings::kDirLeft;
     return;
   }
   if (isSettingsPage(page) && c.a >= 1) {
     const auto rows = settingsRowsForPage(page);
     const auto& row = rows[static_cast<size_t>(c.a - 1)];
+    if (row.wall_damage) {
+      if (!row.wall_mode || c.b < 0 || c.b > 2 || row.wall_damage->mode() == c.b) return;
+      row.wall_damage->select(c.b);
+      Settings::saveConfig();
+      return;
+    }
     if (row.action == SettingsAction::TakeoverToggle) {
       binds::use_mod_binds = c.b ? 1 : 0;
       Settings::saveConfig();
@@ -2746,6 +3036,10 @@ void ModMenu::applyClick(const MenuClick& c) {
       return;
     }
     auto* setting = row.setting;
+    if (setting == &Settings::TIMELINE_ON) {
+      setTimelineOn(c.b != 0);
+      return;
+    }
     if (setting && c.b >= 0 && static_cast<size_t>(c.b) < setting->display.count) {
       setting->value = static_cast<size_t>(c.b);
       Settings::saveConfig();
@@ -2754,11 +3048,10 @@ void ModMenu::applyClick(const MenuClick& c) {
 }
 
 void ModMenu::savePending(bool now) {
-  if (Settings::file_tips_dirty.exchange(false)) Settings::saveConfig();
-  if (g_number_unsaved && (now || GetTickCount64() - g_number_unsaved > 400)) {
-    g_number_unsaved = 0;
-    Settings::saveConfig();
-  }
+  auto pending = g_number_unsaved.load();
+  const bool due = pending && (now || GetTickCount64() - pending > 400);
+  const bool write = due && g_number_unsaved.compare_exchange_strong(pending, 0);
+  if (Settings::file_tips_dirty.exchange(false) || write) Settings::saveConfig();
 }
 
 void ModMenu::buildView() {
@@ -2766,8 +3059,10 @@ void ModMenu::buildView() {
   MenuView v;
   v.showing = is_showing;
   const auto page = static_cast<MenuPage>(current_page);
-  if (is_showing)
+  if (is_showing) {
+    v.nav_items.reserve(ROOT_PAGE_COUNT);
     for (size_t i = 0; i < ROOT_PAGE_COUNT; i++) v.nav_items.push_back(clean(ROOT_PAGES[i].label));
+  }
   v.nav_focus = (page == MenuPage::Root);
   // On the root page the right pane previews the highlighted page.
   const MenuPage shown = v.nav_focus ? ROOT_PAGES[static_cast<size_t>(cursor_position) % ROOT_PAGE_COUNT].page : page;
@@ -2786,20 +3081,43 @@ void ModMenu::buildView() {
   // Rows of one page; used for the right pane and for every popped-out window.
   auto buildRows = [&](MenuPage shown, std::vector<MenuRowView>& out, std::string& status) {
   auto row = [&](MenuRowView::Kind k, const std::string& label, const std::string& value = {}, const char* tip = "") {
-    MenuRowView r; r.kind = k; r.label = label; r.value = value; r.tip = tip; out.push_back(r);
+    MenuRowView r; r.kind = k; r.label = label; r.value = value; r.tip = tip; out.push_back(std::move(r));
   };
 
   if (isSettingsPage(shown)) {
-    for (const auto& def : settingsRowsForPage(shown)) {
+    if (shown == MenuPage::Layout && GetTickCount64() < g_font_status_until) status = g_font_status;
+    if (shown == MenuPage::Keybinds) {
+      if (v.key_presets.names.empty()) key_presets.present(v.key_presets);
+      const auto& p = v.key_presets;
+      if (!p.notice.empty()) status = p.notice;
+      else if (p.recovery) status = "Menu unbound. Ctrl+Shift+F5 opens it.";
+      else if (p.can_undo) status = "Open the preset list to undo the last reset.";
+    }
+    const auto& defs = settingsRowsForPage(shown);
+    out.reserve(defs.size());
+    for (const auto& def : defs) {
       MenuRowView r; r.label = clean(def.label); r.section = utf8(def.section);
       r.tip = rowTip(def);
+      if (presentSpecial(shown, def, r)) {
+        out.push_back(std::move(r));
+        continue;
+      }
       if (def.capture >= 0) {
-        const bool game = def.capture >= binds::GAME_BASE;
-        const int id = game ? def.capture - binds::GAME_BASE : def.capture;
+        const auto pair=binds::row(def.capture);
+        if(def.capture==binds::PRESET_DIRECT && !key_presets.slots.empty())
+          r.label="Switch to "+key_presets.slots[key_presets.active].name;
         r.kind = MenuRowView::Kind::Bind;
         r.capturing = binds::capturing == def.capture;
-        r.value = utf8(binds::keyName(game ? binds::gkey[id] : binds::key[id]));
-        r.choices = {utf8(binds::padName(game ? binds::gpad[id] : binds::pad[id]))};
+        r.capturing_pad = r.capturing && binds::captureDevice() == binds::Device::Controller;
+        if (r.capturing) r.tip = r.capturing_pad ? "Hold the buttons together, then release. Backspace clears only the controller binding. Esc cancels." :
+            "Press a key or a combination with Ctrl, Shift or Alt. Backspace clears only the key. Esc cancels.";
+        if (r.capturing_pad && binds::collectingPad()) {
+          r.collecting_pad = true;
+          r.shortcut_help = utf8(binds::padName(binds::collectingPad())) +
+              "   Add another button or release to assign this combination. Esc cancels.";
+        }
+        r.value = utf8(binds::keyName(pair.key));
+        r.choices = {utf8(binds::padName(pair.pad))};
       } else if (def.action == SettingsAction::TakeoverToggle) {
         r.kind = MenuRowView::Kind::Choice;
         r.choices = {"Disabled", "Enabled"}; r.choice = binds::use_mod_binds ? 1 : 0;
@@ -2810,10 +3128,14 @@ void ModMenu::buildView() {
           r.choices.push_back(k == 0 ? std::string("Current") : utf8(versionName(g_version_choices[k])));
           if (g_version_choices[k] == g_trials_version) r.choice = static_cast<int>(k);
         }
+      } else if (def.setting == &Settings::UI_THEME) {
+        r.kind = MenuRowView::Kind::Theme;
+        r.choice = static_cast<int>(Settings::UI_THEME.value);
+        r.value = clean(sl_themes::names[r.choice]);
       } else if (const auto* s = def.setting) {
         r.kind = MenuRowView::Kind::Choice;
-        for (size_t c = 0; c < s->display.count; c++) r.choices.push_back(clean(s->display.values[c]));
-        r.choice = static_cast<int>(s->value);
+        for (size_t c = 0; c < s->display.count; c++) r.choices.push_back(clean(s->display.label(c)));
+        r.choice = s == &Settings::TIMELINE_ON ? static_cast<int>(timelineOn()) : static_cast<int>(s->value);
       } else if (const auto* f = def.number) {
         r.kind = MenuRowView::Kind::Number;
         r.ranged = f->max_value > f->min_value && f->step > 0;
@@ -2822,13 +3144,29 @@ void ModMenu::buildView() {
         if (f->id_.rfind("ui_", 0) == 0) {
           r.value = std::to_string(static_cast<int>(std::lround(f->value * 100))) + "%";
         } else r.value = utf8(formatMenuNumber(*f));
+      } else if (def.wall_damage && def.wall_mode) {
+        const auto& entry = *def.wall_damage;
+        r.kind = MenuRowView::Kind::Choice;
+        r.choice = entry.mode();
+        r.choices = {"Off", "Fixed", "Random"};
+        if (entry.mode() == 2 && entry.rolled >= 0) r.label += " (min " + std::to_string(entry.rolled) + ")";
+        r.tip = "Random picks a minimum from 0 to 2999 for this player when selected and on each Training reset. Hits can raise it.";
       } else if (def.wall_damage) {
         r.kind = MenuRowView::Kind::Number;
         r.integer = def.wall_damage->value;
-        r.tip = "Keeps wall damage at or above this minimum each frame in Training Mode. Press Enter to save. Clear the field to turn it off.";
+        r.value = std::to_string(*r.integer);
+        r.tip = "Enter a minimum from 0 to 10000 and press Enter. Clear the field and press Enter to turn it off.";
       } else {
         r.kind = MenuRowView::Kind::Action;
         r.value = def.action == SettingsAction::PickColor ? "Pick" : "Reset";
+        if (def.action == SettingsAction::LayoutUndo) {
+          r.value = "Undo";
+          if (g_lay_undo.empty()) r.disabled = "Nothing to undo";
+        }
+        if (def.action == SettingsAction::LayoutRedo) {
+          r.value = "Redo";
+          if (g_lay_redo.empty()) r.disabled = "Nothing to redo";
+        }
         if (def.action == SettingsAction::CopyDiagnostics)
           r.value = g_diag_copied_at && GetTickCount64() - g_diag_copied_at < 3000 ? "Copied" : g_diag_failed_at && GetTickCount64() - g_diag_failed_at < 3000 ? "Clipboard busy" : "Copy";
         if (def.action == SettingsAction::Notice) {
@@ -2839,32 +3177,64 @@ void ModMenu::buildView() {
         if (def.action == SettingsAction::PickFont) {
           std::string f = Settings::overlayFont();
           f = f.empty() ? "Barlow" : f.substr(0, f.find_last_of('.'));
-          r.value = f.size() > 22 ? f.substr(0, 21) + "..." : f;
+          r.value = f;
         }
       }
       out.push_back(std::move(r));
     }
   } else if (shown == MenuPage::Recordings) {
+    out.reserve(RECORDINGS_ROW_COUNT);
+    const bool mixing=recordings::streamMix();
+    // Keep the action row compact. Its help line follows the active preset.
+    auto shortcutHint = [&](int id) {
+      const auto binding = binds::row(id);
+      if (!binding.key && !binding.pad) return;
+      std::string hint;
+      if (binding.key) hint = utf8(binds::keyName(binding.key));
+      if (binding.pad) hint += (hint.empty() ? "" : " or ") + utf8(binds::padName(binding.pad));
+      out.back().shortcut_help = hint + "   " + out.back().tip;
+    };
+    row(MenuRowView::Kind::Action, "Mixtree recordings", "Manage", "Play a weighted mix from the recorded slots, share it as TXT or save all five as a profile.");
+    shortcutHint(binds::MIX_MANAGER);
+    if(mixing)out.back().disabled="Stop mix first";
+    else if(recordings::streamActive() || recordings::streamArmed())out.back().disabled="Stop stream first";
     { MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Slot"; r.tip = "The game's training recording slot to save from or load into.";
+      r.choices.reserve(recordings::kSlotCount);
       for (int i = 1; i <= recordings::kSlotCount; i++) r.choices.push_back(std::to_string(i));
-      r.choice = g_rec_slot; r.value = utf8(recordings::describeSlot(g_rec_slot)); out.push_back(r); }
-    row(MenuRowView::Kind::Action, "Save to file", "Save", "Saves the slot as a .txt in ue4ss/recordings, named after the date, length and first inputs.");
-    row(MenuRowView::Kind::Number, "File", g_rec_files.empty() ? "No recordings" : utf8(fitValue(g_rec_files[g_rec_file_idx].stem().wstring(), 40)),
+      r.choice = g_rec_slot; r.value = utf8(recordings::describeSlot(g_rec_slot)); out.push_back(std::move(r)); }
+    row(MenuRowView::Kind::Action, "Save slot as TXT", "Save", "Saves the selected slot as a .txt in ue4ss/recordings, named after the date, length and first inputs.");
+    if(mixing){
+      row(MenuRowView::Kind::Number, g_stream_file.empty() ? "Recorded slots" : utf8(g_stream_file.filename().wstring()), "", "The active mix. Stop it before changing its source.");
+      out.back().disabled="In use";
+    } else row(MenuRowView::Kind::Number, "File", g_rec_files.empty() ? "No recordings" : utf8(g_rec_files[g_rec_file_idx].stem().wstring()),
         "The .txt to load or stream. Left and Right step through the recordings folder.");
-    row(MenuRowView::Kind::Action, "Browse", "Browse", "Picks a .txt with a file window.");
+    row(MenuRowView::Kind::Action, "Browse", "Browse", "Choose a TXT recording. Files from other folders are copied into recordings. Use Load or Stream to play it.");
+    if(mixing)out.back().disabled="Stop mix first";
     { MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Player side"; r.tip = "Which way the file's inputs face: P1 faces right, P2 faces left. 4 and 6 turn with it.";
-      r.choices = {"P1", "P2"}; r.choice = g_rec_side == recordings::kDirLeft ? 1 : 0; out.push_back(r); }
-    row(MenuRowView::Kind::Action, "Load into slot", "Load", "Puts the file into the slot. Play it with the game's own playback button.");
-    row(MenuRowView::Kind::Action, "Stream to dummy",
-        (recordings::streamActive() || recordings::streamArmed())
+      r.choices = {"P1", "P2"}; r.choice = g_rec_side == recordings::kDirLeft ? 1 : 0; out.push_back(std::move(r)); }
+    if(mixing)out.back().disabled=g_rec_side==recordings::kDirLeft?"P2":"P1";
+    if(mixing)
+      row(MenuRowView::Kind::Action, "Play mix", "Play again", "Start the current mix from frame one with a fresh weighted draw. The same option can come up again.");
+    else
+      row(MenuRowView::Kind::Action, "Load into slot", "Load", "Loads one fixed take for the game's playback button. For a mix, each Load picks a route. All routes must fit 5 to 2400 frames.");
+    if (mixing) shortcutHint(binds::MIX_REPLAY);
+    row(MenuRowView::Kind::Action, mixing ? "Stop mix" : "Stream to dummy",
+        recordings::streamMix() ? "Stop" : (recordings::streamActive() || recordings::streamArmed())
           ? stopLabel(recordings::streamPos(), recordings::streamLen()) : "Start",
-        "Plays the file on the dummy from each round call. Turns Round Call on and puts the dummy on Player side. Training only.");
-    { MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Capture side"; r.tip = "The player whose inputs Capture from replay records.";
-      r.choices = {"P1", "P2"}; r.choice = g_cap_side; out.push_back(r); }
-    row(MenuRowView::Kind::Action, "Capture from replay",
-        ReplayManager::instance().captureActive() ? stopLabel(ReplayManager::instance().captureFrames(), 2400) : std::string("Start"),
-        "In a replay, records that player's inputs into a .txt, up to 40 seconds.");
-    status = utf8(g_rec_status);
+        mixing ? "Stop the mix and return Play dummy to normal playback. Your Round Call setting is unchanged."
+               : "Stream the selected TXT without using a slot. A fixed recording starts at each round call. A mix rolls on each play and keeps your Round Call setting.");
+    const auto stream = binds::row(binds::STREAM_DUMMY);
+    if (stream.key || stream.pad) shortcutHint(binds::STREAM_DUMMY);
+    else if (recordings::streamActive() || recordings::streamArmed()) shortcutHint(binds::STREAM_STOP);
+    else out.back().shortcut_help = std::string(out.back().tip) + " Bind it in Controls, under Recordings and Mixtree.";
+    if (visibleRecordingRows()==RECORDINGS_ROW_COUNT) {
+      MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Capture side"; r.tip = "The player whose inputs Capture from replay records.";
+      r.choices = {"P1", "P2"}; r.choice = g_cap_side; out.push_back(std::move(r));
+      row(MenuRowView::Kind::Action, "Capture from replay",
+          ReplayManager::instance().captureActive() ? stopLabel(ReplayManager::instance().captureFrames(), 2400) : std::string("Start"),
+          "In a replay, records that player's inputs into a .txt, up to 40 seconds.");
+    }
+    status = recordings::streamMix() ? recordings::mixProgressText() : utf8(g_rec_status);
   } else if (shown == MenuPage::ComboTrials) {
     for (const TrialRowRef& t : trialRows()) {
       switch (t.kind) {
@@ -2889,7 +3259,7 @@ void ModMenu::buildView() {
             r.choices.push_back(k == 0 ? std::string("Current") : utf8(versionName(g_version_choices[k])));
             if (g_version_choices[k] == g_trials_version) sel = static_cast<int>(k);
           }
-          r.choice = sel; out.push_back(r);
+          r.choice = sel; out.push_back(std::move(r));
           break;
         }
         case TrialRow::Record:
@@ -2903,7 +3273,7 @@ void ModMenu::buildView() {
             r.choices.push_back(k == 0 ? std::string("Off") : utf8(versionName(c[k])));
             if (c[k] == combo_trials::onlineVersion()) r.choice = static_cast<int>(k);
           }
-          out.push_back(r);
+          out.push_back(std::move(r));
           break;
         }
         case TrialRow::Combo: {
@@ -2919,7 +3289,7 @@ void ModMenu::buildView() {
           r.value = std::to_string(t.count) + (t.count == 1 ? " combo" : " combos");
           r.choice = g_trials_open.count(t.version) ? 1 : 0;
           r.tip = "Shows or hides this version's combos.";
-          out.push_back(r);
+          out.push_back(std::move(r));
           break;
         }
       }
@@ -2940,7 +3310,7 @@ void ModMenu::buildView() {
         t.label = lines[i];
         if (i == 0) t.section = "Combo";
         if (i == first_step && !r.steps.empty()) t.section = "Steps";
-        out.push_back(t);
+        out.push_back(std::move(t));
       }
     }
     status = utf8(g_search_status);
@@ -2948,25 +3318,25 @@ void ModMenu::buildView() {
     row(MenuRowView::Kind::Action, "Search Combo Maker", combo_online::busy() ? "Waiting..." : "Search", "Looks up combos for the character you're playing, with the sort and filters below.");
     { MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Sort by"; r.tip = "The order of the results.";
       r.choices = {"Most downloads", "Most likes", "Newest", "Oldest", "Highest clear rate", "Lowest clear rate", "Highest combo number"};
-      r.arrows = true; r.choice = g_online_sort; out.push_back(r); }
+      r.arrows = true; r.choice = g_online_sort; out.push_back(std::move(r)); }
     { MenuRowView r; r.kind = MenuRowView::Kind::Field; r.label = "Combo number"; r.tip = "Finds one combo by its number. Leave it empty to search with the filters below.";
-      r.value = g_online_number > 0 ? std::to_string(g_online_number) : std::string(); out.push_back(r); }
+      r.value = g_online_number > 0 ? std::to_string(g_online_number) : std::string(); out.push_back(std::move(r)); }
     { MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Control type"; r.section = "Filters"; r.tip = "Only combos made with this control type for your character.";
-      r.choices = {"Any", "Classic", "Nexus"}; r.choice = g_online_nexus; out.push_back(r); }
+      r.choices = {"Any", "Classic", "Nexus"}; r.choice = g_online_nexus; out.push_back(std::move(r)); }
     { MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Opponent"; r.tip = "Only combos made against this character.";
       r.choices.push_back("Anyone");
       for (int k = 0; k < kCharaCount; k++) r.choices.push_back(kCharaNames[k]);
-      r.choice = g_online_vs; out.push_back(r); }
+      r.choice = g_online_vs; out.push_back(std::move(r)); }
     { MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Opponent control type"; r.tip = "Only combos made against an opponent on this control type.";
-      r.choices = {"Any", "Classic", "Nexus"}; r.choice = g_online_vs_nexus; out.push_back(r); }
+      r.choices = {"Any", "Classic", "Nexus"}; r.choice = g_online_vs_nexus; out.push_back(std::move(r)); }
     { MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Version"; r.tip = "Any battle version, or only combos made on the current one.";
-      r.choices = {"Any", "Current only"}; r.choice = g_online_ver; out.push_back(r); }
+      r.choices = {"Any", "Current only"}; r.choice = g_online_ver; out.push_back(std::move(r)); }
     { MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Type"; r.tip = "Only combos, or only setplay recipes.";
-      r.choices = {"Any", "Combo", "Setplay"}; r.choice = g_online_type; out.push_back(r); }
+      r.choices = {"Any", "Combo", "Setplay"}; r.choice = g_online_type; out.push_back(std::move(r)); }
     { MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Position"; r.tip = "Only combos tagged corner or midscreen.";
-      r.choices = {"Any", "Corner", "Midscreen"}; r.choice = g_online_pos; out.push_back(r); }
+      r.choices = {"Any", "Corner", "Midscreen"}; r.choice = g_online_pos; out.push_back(std::move(r)); }
     { MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Gauge"; r.tip = "Only combos tagged with this tension.";
-      r.choices = {"Any", "0%", "50%", "100%"}; r.choice = g_online_gauge; out.push_back(r); }
+      r.choices = {"Any", "0%", "50%", "100%"}; r.choice = g_online_gauge; out.push_back(std::move(r)); }
     { MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Situation"; r.tip = "Only combos with this tag from Combo Maker.";
       static const char* const kFallback[] = {"", "Counter hit", "Crouching opponent", "Opponent in the air", "R.I.S.C. max", "Random"};
       r.choices = {"Any"};
@@ -2974,22 +3344,22 @@ void ModMenu::buildView() {
         const std::string name = utf8(combo_online::tagName(kSituationTags[k]));
         r.choices.push_back(name.empty() ? std::string(kFallback[k]) : name);
       }
-      r.arrows = true; r.choice = g_online_sit; out.push_back(r); }
+      r.arrows = true; r.choice = g_online_sit; out.push_back(std::move(r)); }
     { MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Official"; r.tip = "Only combos tagged Official.";
-      r.choices = {"Any", "Official only"}; r.choice = g_online_official; out.push_back(r); }
+      r.choices = {"Any", "Official only"}; r.choice = g_online_official; out.push_back(std::move(r)); }
     { MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Made by"; r.tip = "Anyone, yourself, your follow, rival or friend lists, or the player picked with More by this player.";
       r.choices = {"Anyone", "Me", "Players I follow", "My rivals", "My friends"};
-      if (!g_online_by_id.empty()) r.choices.push_back(g_online_by_name.empty() ? std::string("That player") : clipName(g_online_by_name, 24));
-      r.arrows = true; r.choice = g_online_by; out.push_back(r); }
+      if (!g_online_by_id.empty()) r.choices.push_back(g_online_by_name.empty() ? std::string("That player") : g_online_by_name);
+      r.arrows = true; r.choice = g_online_by; out.push_back(std::move(r)); }
     { MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Cleared"; r.tip = "Leaves out the combos you already cleared.";
-      r.choices = {"Any", "Not cleared by me"}; r.choice = g_online_cleared; out.push_back(r); }
+      r.choices = {"Any", "Not cleared by me"}; r.choice = g_online_cleared; out.push_back(std::move(r)); }
     { MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Platform"; r.tip = "Combos from every platform, or only from Steam players.";
-      r.choices = {"All", "Steam only"}; r.choice = g_online_platform; out.push_back(r); }
+      r.choices = {"All", "Steam only"}; r.choice = g_online_platform; out.push_back(std::move(r)); }
     const size_t first_result = out.size();
     if (onlinePageRow()) {
       MenuRowView r; r.kind = MenuRowView::Kind::Choice; r.label = "Page"; r.tip = "The page of results shown below. Each page holds 20 combos.";
       for (int k = 1; k <= 20; k++) r.choices.push_back(std::to_string(k));
-      r.arrows = true; r.choice = g_online_page; out.push_back(r);
+      r.arrows = true; r.choice = g_online_page; out.push_back(std::move(r));
     }
     for (const auto& o : combo_online::results()) row(MenuRowView::Kind::Action, onlineLabel(o), "Details", "Opens the combo: its steps, and Try or Save.");
     if (out.size() > first_result) out[first_result].section = "Results";
@@ -3009,13 +3379,19 @@ void ModMenu::buildView() {
   if (!is_showing) g_trials_last_shown = MenuPage::Root;  // reopening the menu reads the list again
   if (is_showing && (shown == MenuPage::ComboTrials || shown == MenuPage::TimingInput) && g_trials_last_shown != shown) refreshTrials();
   g_trials_last_shown = is_showing ? shown : MenuPage::Root;
-  if (is_showing) buildRows(shown, v.rows, v.status);
+  if (is_showing && !settings_search.active()) buildRows(shown, v.rows, v.status);
   // The damage panel's frame rows (Total Action, Attack Startup...) come from the game,
   // which only works them out with its own frame data display on (training setting 87).
   if (is_showing && shown == MenuPage::Tension && Settings::DAMAGE_PANEL.value != 0 && v.status.empty()) {
     const uintptr_t root = combo_trials::saveRoot();
     if (root && *reinterpret_cast<const int32_t*>(root + 0x282D4 + 87 * 4) == 0)
       v.status = "Frame rows need the game's Frame Data display on.";
+  }
+  if (is_showing && v.status.empty()) {
+    if (shown == MenuPage::Tension && !Settings::TENSION_ENABLED.value)
+      v.status = "Turn on Show meters to display meter values.";
+    if (shown == MenuPage::FrameBar && !Settings::FRAMEBAR.value)
+      v.status = "Turn on Show frame bar to see changes.";
   }
   v.page = static_cast<int>(shown);
   v.page_tip = pageTip(shown);
@@ -3024,8 +3400,7 @@ void ModMenu::buildView() {
   v.tension_on = Settings::TENSION_ENABLED.value != 0;
   v.meters_right = Settings::TENSION_SIDE.value == 1;
   v.meters_snap = Settings::METERS_SNAP.value == 1;
-  v.bar_centered = Settings::BAR_POSITION.value == 1;
-  v.bar_legend = shown == MenuPage::FrameBar && imgui_overlay::running();
+  v.bar_legend = shown == MenuPage::FrameBar && sectionOpen("bar_legend");
   v.bar_compact = compactBar();
   v.version_shown = Settings::VERSION_SHOWN.value != 0;
   v.meters_title = Settings::METERS_TITLE.value;
@@ -3034,35 +3409,55 @@ void ModMenu::buildView() {
   v.version_title = Settings::VERSION_TITLE.value;
   v.version_panel = Settings::VERSION_BG.value;
   v.version_bg = static_cast<float>(Settings::UI_VERSION_BG.value);
-  for (int i = 0; i < 11; i++) v.bar_colors[i] = packColor(getScheme().palette.state_colors[i]);
+  // The palettes are immutable. Only the selection changes between frames.
+  using Legend = std::array<unsigned, std::size(v.bar_colors)>;
+  static const auto legends = [] {
+    std::array<Legend, std::size(color_palettes)> packed{};
+    for (size_t k = 0; k < packed.size(); ++k)
+      for (size_t i = 0; i < packed[k].size(); ++i)
+        packed[k][i] = packColor(color_palettes[k].state_colors[i]);
+    return packed;
+  }();
+  const auto& legend = legends[Settings::COLOR_SCHEME.value];
+  std::copy(legend.begin(), legend.end(), v.bar_colors);
   v.bar_knockdown = Settings::BAR_KNOCKDOWN.value != 0;
   v.meters_under_damage = Settings::METERS_SNAP.value == 2;
   v.damage_at_game = Settings::DAMAGE_AT_GAME.value != 0;
   v.hide_window_decorations = Settings::UI_HIDE_WINDOW_DECORATIONS.value != 0;
+  v.compact_windows = Settings::UI_SPACING.value != 0;
+  v.theme = static_cast<int>(Settings::UI_THEME.value);
+  v.theme_accent = v.theme && Settings::UI_THEME_ACCENT.value == 0;
   v.bar_title = Settings::BAR_TITLE.value;
   v.bar_panel = Settings::BAR_PANEL.value;
+  v.bar_centered = Settings::BAR_POSITION.value == 1;
   v.meters_panel = Settings::METERS_PANEL.value;
   v.meters_split = Settings::METERS_SPLIT.value != 0;
   v.replay = ReplayManager::instance().status();
   {
     static constexpr unsigned kAccents[6] = {0xFF0000, 0x2B8CFF, 0x00C8AA, 0xA05AFF, 0xFFBE00, 0xE6E6EB};
     auto byte = [](double x) { return static_cast<unsigned>(std::lround(std::clamp(x, 0.0, 1.0) * 255.0)); };
-    v.custom_rgb = (byte(Settings::UI_CUSTOM_R.value) << 16) | (byte(Settings::UI_CUSTOM_G.value) << 8) | byte(Settings::UI_CUSTOM_B.value);
-    v.accent_rgb = Settings::UI_ACCENT.value < 6 ? kAccents[Settings::UI_ACCENT.value] : v.custom_rgb;
+    auto [red,green,blue] = Settings::customChannels();
+    v.custom_rgb = (byte(red->value) << 16) | (byte(green->value) << 8) | byte(blue->value);
+    const size_t chosen = v.theme && !v.theme_accent ? Settings::UI_THEME_ACCENT.value - 1 : Settings::UI_ACCENT.value;
+    v.accent_rgb = chosen < std::size(kAccents) ? kAccents[chosen] : v.custom_rgb;
     v.opacity = static_cast<float>(Settings::UI_OPACITY.value);
     v.overlay_bg = static_cast<float>(Settings::UI_OVERLAY_BG.value);
     v.damage_bg = static_cast<float>(Settings::UI_DAMAGE_BG.value);
     v.note_bg = static_cast<float>(Settings::UI_NOTE_BG.value);
     v.bar_bg = static_cast<float>(Settings::UI_BAR_BG.value);
+    v.timeline_bg = static_cast<float>(Settings::UI_TIMELINE_BG.value);
+    v.timeline_title = static_cast<int>(Settings::TIMELINE_TITLE.value);
+    v.timeline_panel = static_cast<int>(Settings::TIMELINE_PANEL.value);
     v.picker_seq = g_picker_seq;
   }
   v.mode = Timeline::instance().mode();
+  v.recording_profile = recording_profiles.view;
   v.timeline_on = timelineOn();
   v.paused = Timeline::instance().isPaused();
   v.takeover_player = ReplayManager::instance().takeoverPlayer();
   v.recording = ReplayManager::instance().captureActive();
   v.rec_frames = ReplayManager::instance().captureFrames();
-  v.rec_status = utf8(g_rec_status);
+  v.rec_status = recordings::streamMix() ? recordings::mixProgressText() : utf8(g_rec_status);
   v.seek_shown = v.mode == 2 && ReplayManager::instance().seekAvailable();
   v.seek_on = v.seek_shown && ReplayManager::instance().seekRange(v.seek_min, v.seek_max, v.seek_pos);
   v.seek_calm.clear();
@@ -3075,7 +3470,8 @@ void ModMenu::buildView() {
       buildRows(MenuPage::Recordings, v.rec_rows, unused);
     }
   }
-  const unsigned mask = is_showing ? g_popped.load() : 0u;
+  settings_search.present(v);
+  const unsigned mask = is_showing && !v.searching ? g_popped.load() : 0u;
   for (size_t i = 0; i < 32; i++) {
     if (!(mask & (1u << i))) continue;
     MenuPanelView pv;
@@ -3176,7 +3572,21 @@ LayoutPositions ModMenu::getLayoutPositions() const {
 constexpr int delayAmounts[4] = {0, 20, 30, 60};
 int ModMenu::delayAmount() const { return delayAmounts[Settings::DELAY_AMOUNT.value]; }
 int ModMenu::inputDelay() const { return Settings::INPUT_DELAY.value; }
-int ModMenu::minimumWallDamage(int side) const { return Settings::MINIMUM_WALL_DAMAGE[side].value; }
+int ModMenu::minimumWallDamage(int side) const {
+  return side >= 0 && side < 2 ? Settings::MINIMUM_WALL_DAMAGE[side].floor() : -1;
+}
+
+unsigned ModMenu::rollWallDamage(bool battle_start) {
+  unsigned fresh = 0;
+  for (int side = 0; side < 2; ++side) {
+    auto& entry = Settings::MINIMUM_WALL_DAMAGE[side];
+    if (entry.value != MinimumWallDamageSetting::random) continue;
+    static std::mt19937 engine(static_cast<unsigned>(GetTickCount64()));
+    entry.update(battle_start, engine);
+    if (battle_start) fresh |= 1u << side;
+  }
+  return fresh;
+}
 
 CurrentOptions ModMenu::getScheme() const {
   return CurrentOptions{color_palettes[Settings::COLOR_SCHEME.value],

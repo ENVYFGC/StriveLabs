@@ -27,6 +27,7 @@ public:
 
     void pressHotkey(int action);
     int mode() const;
+    bool inTraining() const;
 
 private:
     Timeline() = default;

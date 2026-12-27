@@ -3,9 +3,11 @@
 #include "draw_utils.h"
 #include "replay_manager.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -85,20 +87,26 @@ struct PressedKeys {
 // update and copied under a lock by the render thread, so ImGui never touches
 // live menu state. Strings are UTF-8.
 struct MenuRowView {
-  enum class Kind { Back, Open, Choice, Action, Number, Bind, Text, Fold, Field } kind = Kind::Open;  // Text: a line to read, no control
+  enum class Kind { Back, Open, Choice, Action, Number, Bind, Text, Fold, Field, Result, Reset, Legend, Preset, Theme } kind = Kind::Open;  // Text: a line to read, no control
   std::string label;
   std::string section;               // heading before this row; not a selectable row
   std::string value;                 // Action/Number/Bind/Open text
   std::vector<std::string> choices;  // Choice options, cleaned of the old "<  >" padding
   int choice = -1;                   // selected index for Choice
-  bool capturing = false;            // Bind row waiting for an input
+  bool capturing = false, capturing_pad = false;  // device selected on a Bind row
   const char* tip = "";              // help text, "" = none
   bool caution = false;
   bool arrows = false;
   bool ranged = false;               // Number with a range: drawn as a slider
+  std::optional<int> integer;        // editable Number, -1 displays Off
   bool live = true;                  // applied while dragging (false: when the handle is let go)
   double num = 0, lo = 0, hi = 0, step = 0;
-  std::optional<int> integer;        // editable Number, -1 displays Off
+  unsigned id = 0;  // fixed catalog identity, independent of expanded sections
+  const char* disabled = "";  // reason shown in place of an inactive control
+  bool confirming = false, layout_reset = false;
+  bool collecting_pad = false;
+  std::string shortcut_help;        // owned by this snapshot, including after a row copy
+  const char* help() const { return shortcut_help.empty() ? tip : shortcut_help.c_str(); }
 };
 
 // A page popped out into its own ImGui window.
@@ -109,8 +117,32 @@ struct MenuPanelView {
   std::string status;
 };
 
+struct KeyPresetView {
+  unsigned revision = 0;
+  int active = 0, swappable = 0;
+  std::vector<std::string> names, jumps;
+  std::array<std::string, 4> keys{}, pads{}; // Record, Play, Pause, Advance
+  std::string notice;
+  bool blocked = false, can_undo = false, recovery = false;
+};
+
+struct RecordingProfileView {
+  unsigned revision = 0;
+  bool standalone = false;  // opened by shortcut, independent of F5 and the timeline
+  bool review = false, failed = false, can_undo = false, mix_file = false, stream_only = false, slots_changed = false;
+  std::string stream_side;
+  std::string name, notice;
+  std::array<std::string,5> current{}, incoming{};  // empty string = empty slot
+  std::array<uint32_t,5> weights{};
+  std::array<std::string,5> openings{};
+};
+
 struct MenuView {
+  KeyPresetView key_presets;
+  std::shared_ptr<const RecordingProfileView> recording_profile;
   bool showing = false;
+  bool searching = false, capturing_key = false;
+  unsigned search_epoch = 0, reveal_epoch = 0;
   int page = 0;              // page shown in the right pane (MenuPage value)
   bool poppable = false;     // that page can be popped out into its own window
   bool tension_page = false; // its header button toggles the tension overlay window instead
@@ -130,6 +162,9 @@ struct MenuView {
   bool damage_at_game = false;       // damage windows where the game draws its own panel
   // Appearance
   bool hide_window_decorations = false; // hide passive overlay chrome while the menu is closed
+  bool compact_windows = false;
+  int theme = 0; // 0 restores StriveLabs, the remaining IDs are stable ImThemes entries.
+  bool theme_accent = false;
   // Frame bar's own look while the menu is closed, 0 = like the other windows.
   int bar_title = 0;  // 1 shown, 2 only the accent line, 3 hidden
   int bar_panel = 0;  // 1 shown, 2 hidden
@@ -147,6 +182,8 @@ struct MenuView {
   // Timeline window
   int mode = 0;              // 0 = other, 1 = training, 2 = replay
   bool timeline_on = true;
+  int timeline_title = 0, timeline_panel = 0;
+  float timeline_bg = 0.94f;
   bool paused = false;
   std::optional<int> takeover_player;
   bool recording = false;
@@ -171,11 +208,15 @@ struct MenuView {
 
 // Mouse actions from the ImGui menu, applied on the game thread in update().
 struct MenuClick {
-  enum class Type { OpenNav, Row, SetChoice, Move, TensionWindow, CloseMenu,
+  enum class Type { OpenNav, Row, SetChoice, Move, TensionWindow, CloseMenu, Find, FindStep, FindOpen, FindClear, PresetUse, PresetNew, PresetRename, PresetDelete, PresetClear, PresetDefaults, PresetUndo, BindClear, BindCancel,
+                    ProfileSave, ProfileReview, ProfileStream, StreamSlots, ProfileLoad, ProfileBack, ProfileUndo, ProfileClose,
                     TlRewind, TlSetPoint, TlPlay, TlStep, TlRecord, TlShow, BarWindow, SetColor, VersionWindow, TlSeek, SetNumber } type;  // SetColor: a = 0xRRGGBB  // Move: a, b = center x, y ratio * 10000
   int a = 0;          // nav index or row index
-  int b = 0;          // Row: 1 = right / activate, 0 = left; SetChoice: choice index; SetNumber: value
-  int page = -1;      // Row / SetChoice / SetNumber in a popped-out window: that window's page
+  int b = 0;          // Row direction, SetChoice index, or SetNumber value
+  int page = -1;      // Row / SetChoice in a popped-out window: that window's page
+  unsigned id = 0;    // discard stale actions rather than applying to a different row
+  std::string query;  // finder text or a proposed preset name
+  std::array<uint32_t,5> weights{}; // Weights in the recording dialog at the time of the click.
 };
 
 class ModMenu {
@@ -190,6 +231,7 @@ class ModMenu {
   void buildView();
   void applyClick(const MenuClick& click);
   void updateInner(PressedKeys data);
+  void openSearchResult(unsigned id);
   void drawLayoutGhost(int page);   // layout sub-page preview boxes, drawn on the HUD
   bool hud_panel = true;            // false while ImGui draws the menu
 
@@ -207,10 +249,15 @@ public:
   bool isShowing() const { return is_showing; }
   bool takesInput() const;
   void setMinimized(bool minimized);
+  void setPresetEditing(bool active);
+  void presetShortcut(int request, bool hardPaused);
+  void runShortcut(int action);
   void replayStarted();
   bool takeRestore();
   bool replayTimeline() const;
   int takeFileWindow();
+  bool fileWindowOpen() const;
+  void setFileWindowOpen(bool open);
   std::filesystem::path fileWindowDir(bool font) const;
   void fileWindowPick(const std::filesystem::path& file, bool font);
   void hide();                           // game thread: close the menu (left training / replay)
@@ -222,7 +269,7 @@ public:
   void click(const MenuClick& click);    // render thread: queue a mouse action
   void setPopped(unsigned mask);         // render thread: bit per MenuPage shown in its own window
   static std::filesystem::path dataDir(); // ue4ss folder (fonts, logo, config)
-  static float uiScale(int which = 0);    // size setting: 0 menu, 1 meters, 2 frame bar, 3 timeline (any thread)
+  static float uiScale(int which = 0);    // size setting: 0 menu, 1 meters, 2 frame bar, 3 timeline, 4 damage, 5 version
   static float barTextScale();
   static std::string overlayFont();       // meters and frame bar font file in StriveLabs_fonts, "" = Barlow (any thread)
   static bool fileTips();
@@ -258,6 +305,7 @@ public:
   int pauseType() const;
   int delayAmount() const;
   int inputDelay() const;
+  unsigned rollWallDamage(bool battle_start);  // sides to initialize once on this battle start
   int minimumWallDamage(int side) const;  // -1 leaves the game's value alone
   double rewindDelaySeconds() const;
   double replayAssistSeconds() const;

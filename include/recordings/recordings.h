@@ -3,10 +3,13 @@
 // Load/save Eddienput-style .txt recordings via GGST's training slots.
 // Slot layout read from the running game (battle version 5.00).
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
+#include "offsets.h"
 
 namespace recordings {
 
@@ -48,23 +51,29 @@ static_assert(sizeof(MemorySlot) == 5416, "MemorySlot size mismatch");
 
 // Offset of the slots inside the save data. The same offset the slots occupy
 // in the decrypted SYSTEM.sav, so the on-disk layout mirrors the struct.
-constexpr uint32_t kTrainingSlotOffset = 0x284D4;
+constexpr uint32_t kTrainingSlotOffset = gamepos::save::training_slots;
 
 // Live slot array, resolved through the game's accessor. nullptr if the
 // signature failed (e.g. after a patch moves the getter).
 MemorySlot* findSlots();
 
 // Eddienput notation: W<n> wait, X tap, [X] hold, ]X[ release, + same frame,
-// # comment. Loops expand; mixups are rejected (a slot holds one sequence).
+// # comment. A native slot receives one concrete take. A mix stream retains
+// the validated program for independent choices at every round or Play.
+enum class Destination { Slot, Stream };
+struct MixProgram;
 struct ParseResult {
   std::vector<uint16_t> frames;
   std::wstring          error;      // empty on success
+  std::shared_ptr<const MixProgram> mix;
+  size_t shortest = 0, longest = 0;
+  bool timing_cues = false;         // menu/sound cues count time only
   bool ok() const { return error.empty(); }
 };
 
 // Slots store screen direction, so `side` decides how 4/6 map: P1 faces right.
-ParseResult parseText(const std::string& text, int32_t side);
-ParseResult parseFile(const std::filesystem::path& path, int32_t side);
+ParseResult parseText(const std::string& text, int32_t side, Destination into=Destination::Slot);
+ParseResult parseFile(const std::filesystem::path& path, int32_t side, Destination into=Destination::Slot);
 
 // kKeepCharaId leaves the slot's existing character ID alone.
 constexpr uint8_t kKeepCharaId = 0xFF;
@@ -90,10 +99,41 @@ std::wstring describeSlot(int slot_index);
 // Self-describing filename stem, e.g. "110f_6_6_2S_2H". Empty if slot is empty.
 std::string suggestName(int slot_index);
 
+// One portable drill contains all five visible slots, in order. No save
+// pointers, character IDs, padding, system keys or unused tail data on disk.
+using SlotBank = std::array<MemorySlot,kSlotCount>;
+bool snapshotSlots(SlotBank& out, std::wstring& error);
+bool saveProfile(const std::filesystem::path& folder, const std::wstring& name,
+                 const SlotBank& bank, std::filesystem::path& saved, std::wstring& error);
+bool readProfile(const std::filesystem::path& file, SlotBank& bank, std::wstring& error);
+
+// A shareable mix contains one relative-facing option per nonzero slot.
+using MixWeights = std::array<uint32_t,kSlotCount>;
+// Build a weighted, side-normalized snapshot. No temporary TXT and no slot edits.
+ParseResult mixFromSlots(const SlotBank& bank, const MixWeights& weights, int32_t side);
+bool saveMix(const std::filesystem::path& folder, const std::wstring& name,
+             const SlotBank& bank, const MixWeights& weights, std::filesystem::path& saved,
+             bool& extended_symbols, std::wstring& error);
+bool readMixSlots(const std::filesystem::path& file, int32_t side, SlotBank& bank,
+                  MixWeights& weights, std::wstring& error, ParseResult* playback=nullptr);
+
+// Game thread only. Commit checks the exact slots shown in the preview.
+// Undo restores in-memory data only while the loaded drill is still current.
+class ProfileEdit {
+  SlotBank prior_{}, applied_{};
+  MemorySlot* owner_ = nullptr;
+public:
+  bool commit(const SlotBank& expected, const SlotBank& incoming, bool keep_blanks,
+              std::wstring& error, bool* changed=nullptr);
+  bool canUndo() const;
+  bool undo(std::wstring& error);
+  void forget() { owner_=nullptr; }
+};
+
 // ---- live stream -----------------------------------------------------------
 // Feeds inputs straight into the engine one frame at a time via the
 // UpdateBattleInput hook, instead of writing a MemorySlot. That bypasses the
-// 2700-frame slot buffer entirely, so a stream can be any length, and it stays
+// 2700-frame slot buffer entirely, so a stream can be longer, and it stays
 // frame-exact because the engine pulls one word per frame it actually
 // processes (unlike a virtual controller, which pushes on a wall clock and
 // drifts on any hitch).
@@ -101,7 +141,12 @@ std::string suggestName(int slot_index);
 // (BOM_EVENT_BATTLE_START), so playback lines up with the round starting rather
 // than with whenever the menu button was pressed. Replay input buffers include
 // intro/menu frames, so the event is the only reliable anchor.
-void     streamArm(std::vector<uint16_t> frames);
+void     streamArm(std::vector<uint16_t> frames, std::shared_ptr<const MixProgram> mix={});
+bool     streamMix();
+bool     streamPlayMix();           // only consumes Play while a mix stream is armed
+// Atomic state for the overlay. Never reveal the option or its duration.
+// Stop or leaving Training removes the readout.
+std::string mixProgressText();
 void     streamOnRoundStart();      // call when BATTLE_START fires
 bool     streamArmed();
 void     streamStart(std::vector<uint16_t> frames);   // start immediately

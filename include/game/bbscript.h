@@ -113,6 +113,7 @@ namespace bbscript {
 
 	void BBSInitializeFunctions();
 	bool scriptReaderAvailable();
+	bool guard_window(char* first, char* next);
 	
 	class code_pointer {
 	public:

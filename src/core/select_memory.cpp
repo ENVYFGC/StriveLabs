@@ -20,6 +20,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include "offsets.h"
 
 namespace {
   struct DecideInfo { int32_t v[8]; };
@@ -48,12 +49,16 @@ namespace {
 }
 
 namespace select_memory {
+  bool trainingPicks(int (&p)[2][8]) {
+    if(!sane(g_last_saved) || g_last_saved.main_side!=0) return false;
+    std::memcpy(p,g_last_saved.side,sizeof(p));
+    return true;
+  }
   void init(const std::filesystem::path& dir) {
     g_file = dir / "StriveLabs_last_picks.txt";
     try {
       // The code that fills the record on entering a match: mov byte ptr [valid], 1 ; lea rsi,[rcx+picks] ; movups xmm0,[rsi]
-      const uintptr_t hit = sigscan::get().scan("\xC6\x05\x00\x00\x00\x00\x01\x48\x8D\xB1\x00\x00\x00\x00\x0F\x10\x06",
-                                                "xx????xxxx????xxx");
+      const uintptr_t hit = sigscan::get().scan(PAT_PICK_HISTORY_SITE);
       const uintptr_t is_valid = hit + 7 + *reinterpret_cast<const int32_t*>(hit + 2);
       g_history = reinterpret_cast<History*>(is_valid - 0x40);
     } catch (...) {

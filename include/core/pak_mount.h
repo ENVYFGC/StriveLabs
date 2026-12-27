@@ -21,6 +21,10 @@ namespace pak_mount {
   bool readFile(const std::wstring& path, std::vector<uint8_t>& out);
   bool readGameFile(const std::wstring& path, std::vector<uint8_t>& out);
   bool winningPak(const std::wstring& path, std::string& name, bool& mod);
+  // Read both halves of a package from their next common source. Only the
+  // specified mounted bakes are skipped. No mounts or files change.
+  bool readBelowBake(const std::wstring& base, const std::vector<std::string>& excluded,
+                     std::string& source, std::vector<uint8_t>& header, std::vector<uint8_t>& data);
   int pakCount();
   // The files under a folder, as the game sees them (every pak), e.g.
   // L"../../../RED/Content/Chara/SOL/Costume01/Material/Color02". Game thread.

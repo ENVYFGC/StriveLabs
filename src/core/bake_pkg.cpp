@@ -467,13 +467,18 @@ namespace bake {
   }
   bool parseExport(Package& p, size_t index, std::vector<Prop>& props, Bytes& tail, size_t& start, size_t& size, std::string& why) {
     if (index >= p.exports.size()) { why = "no export " + std::to_string(index); return false; }
-    const int64_t off = p.exportOffset(index) - p.total(), sz = p.exportSize(index);
-    if (off < 0 || sz < 0 || static_cast<size_t>(off + sz) > p.uexp.size()) { why = "export place"; return false; }
+    const int64_t absolute = p.exportOffset(index), sz = p.exportSize(index);
+    if (p.total() < 0 || absolute < p.total() || sz < 0) { why = "export place"; return false; }
+    const int64_t off = absolute - p.total();
+    if (static_cast<size_t>(off) > p.uexp.size() || static_cast<size_t>(sz) > p.uexp.size() - static_cast<size_t>(off)) {
+      why = "export place"; return false;
+    }
     start = static_cast<size_t>(off);
     size = static_cast<size_t>(sz);
     size_t at = start;
     props.clear();
     if (!readProps(p, p.uexp, at, start + size, props, why)) return false;
+    if (at > start + size) { why = "properties exceed export"; return false; }
     tail.assign(p.uexp.begin() + static_cast<ptrdiff_t>(at), p.uexp.begin() + static_cast<ptrdiff_t>(start + size));
     return true;
   }
@@ -843,6 +848,96 @@ namespace bake {
     return true;
   }
 
+  namespace {
+    std::string classOf(const Package& p, size_t exp);
+
+    // Cooked UE 4.25 Texture2D. SkipOffset and inline mip payloads use absolute positions
+    // in the joined .uasset/.uexp stream. Moving the name table changes both. Derive them
+    // from the final layout, even if the input was itself an older bake with stale offsets.
+    // External mips belong to the separate .ubulk stream (normalized by Texture::parse).
+    bool textureOffsets(const Package& p, const Bytes& tail, size_t tailStart, Bytes* output, std::string& why,
+                        size_t* bulkSize = nullptr) {
+      auto fail = [&](const char* detail) { why = std::string("Texture2D ") + detail; return false; };
+      if (static_cast<size_t>(p.total()) != p.uasset.size() ||
+          (output && (tailStart > output->size() || tail.size() > output->size() - tailStart)))
+        return fail("export bounds");
+      Rd r{tail, 0};
+      auto position = [&](size_t at, int64_t stored, const char* detail) {
+        if (r.bad) return fail("truncated data");
+        const int64_t expected = static_cast<int64_t>(p.uasset.size() + tailStart + r.at);
+        if (output) putAt<int64_t>(*output, tailStart + at, expected);
+        else if (stored != expected) return fail(detail);
+        return true;
+      };
+      const int32_t hasGuid = r.i32();
+      if (hasGuid == 1) r.raw(16);
+      else if (hasGuid != 0) return fail("object GUID");
+      const uint16_t textureFlags = r.u16(), texture2DFlags = r.u16();
+      if (!(textureFlags & 1) || !(texture2DFlags & 1) || r.i32() != 1) return fail("unsupported cook flags");
+      for (int block = 0; ; ++block) {
+        const int32_t name = r.i32(), number = r.i32();
+        if (r.bad || name < 0 || static_cast<size_t>(name) >= p.names.size() || number != 0) return fail("format name");
+        const std::string& format = p.name(name);
+        if (format == "None") {
+          if (!block || r.at != tail.size()) return fail("platform data end");
+          return true;
+        }
+        const size_t skipAt = r.at;
+        const int64_t skip = r.i64();
+        const int32_t width = r.i32(), height = r.i32();
+        r.u32(); // packed slice count and flags
+        const int32_t len = r.i32();
+        if (width < 1 || height < 1 || format.rfind("PF_", 0) != 0 || len < 2 ||
+            static_cast<size_t>(len) != format.size() + 1 || !r.need(len) ||
+            std::memcmp(tail.data() + r.at, format.c_str(), len) != 0) return fail("platform header");
+        r.at += len;
+        const int32_t first = r.i32(), count = r.i32();
+        if (first < 0 || count < 1 || count > 32) return fail("mip count");
+        for (int32_t i = 0; i < count; ++i) {
+          const int32_t cooked = r.i32();
+          const uint32_t flags = r.u32();
+          const int32_t bytes = r.i32(), stored = r.i32();
+          const size_t offsetAt = r.at;
+          const int64_t offset = r.i64();
+          if (r.bad || cooked != 1 || bytes <= 0 || bytes != stored) return fail("mip header");
+          if (flags == 0x48) {
+            if (!r.need(bytes)) return fail("inline mip length");
+            if (!position(offsetAt, offset, "inline mip offset")) return false;
+            r.at += bytes;
+          } else if (flags == 0x10501 || flags == 0x501) {
+            if (bulkSize) {
+              if (flags == 0x10501 && offset != static_cast<int64_t>(*bulkSize)) return fail("external mip offset");
+              *bulkSize += static_cast<size_t>(bytes);
+            }
+          } else return fail("unsupported mip flags");
+          const int32_t x = r.i32(), y = r.i32(), z = r.i32();
+          if (x < 1 || y < 1 || z < 1) return fail("mip dimensions");
+        }
+        if (r.i32() != 0 || r.bad) return fail("unsupported virtual texture");
+        if (!position(skipAt, skip, "platform skip offset")) return false;
+      }
+    }
+  }
+
+  bool refreshTextureOffsets(const Bytes& a, Bytes& e, std::string& why, const Bytes* bulk) {
+    Package built;
+    if (!built.parse(a, e, why)) return false;
+    bool texture = false;
+    size_t bulkSize = 0;
+    for (size_t i = 0; i < built.exports.size(); ++i) {
+      if (classOf(built, i) != "Texture2D") continue;
+      texture = true;
+      std::vector<Prop> props;
+      Bytes tail;
+      size_t start, size;
+      if (!parseExport(built, i, props, tail, start, size, why) ||
+          !textureOffsets(built, tail, start + size - tail.size(), &built.uexp, why, bulk ? &bulkSize : nullptr)) return false;
+    }
+    if (texture && bulk && bulkSize != bulk->size()) { why = "Texture2D missing or incomplete .ubulk"; return false; }
+    if (texture) e.swap(built.uexp);
+    return true;
+  }
+
   bool renameTexture(Package& tex, const std::string& newPath, Bytes& outA, Bytes& outE, std::string& why) {
     if (tex.exports.empty()) { why = "no export"; return false; }
     int32_t objName;
@@ -857,7 +952,7 @@ namespace bake {
     if (own < 0) { why = "its own path isn't in its names"; return false; }
     if (newPath.size() <= obj.size() || newPath.compare(newPath.size() - obj.size() - 1, std::string::npos, "/" + obj) != 0) { why = "the object name must stay"; return false; }
     tex.names[static_cast<size_t>(own)] = {newPath, hashNonCase(newPath), hashCase(newPath)};
-    return tex.build(outA, outE, why);
+    return tex.build(outA, outE, why) && refreshTextureOffsets(outA, outE, why);
   }
 
   std::vector<float> ratioed(const std::vector<float>& orig, const float rgb[3]) {  // (as the editor does: each RGB in the ratio, its total kept)
@@ -871,7 +966,6 @@ namespace bake {
   }
 
   namespace {
-    std::string classOf(const Package& p, size_t exp);
     std::vector<float> fxRatioed(const std::vector<float>& orig, const float rgb[3]) {
       if (!std::all_of(orig.begin(), orig.end(), [](float x) { return x == 0.0f; })) return ratioed(orig, rgb);
       std::vector<float> out = orig;
@@ -973,8 +1067,9 @@ namespace bake {
     std::string classOf(const Package& p, size_t exp) {
       int32_t ci = 0;
       std::memcpy(&ci, p.exports[exp].data(), 4);
-      if (ci >= 0 || static_cast<size_t>(-ci - 1) >= p.imports.size()) return {};
-      return p.name(p.imports[static_cast<size_t>(-ci - 1)][5]);
+      const size_t index = static_cast<size_t>(-static_cast<int64_t>(ci) - 1);
+      if (ci >= 0 || index >= p.imports.size()) return {};
+      return p.name(p.imports[index][5]);
     }
     std::vector<int32_t> objectArray(const Prop* arr) {
       std::vector<int32_t> out;
@@ -1168,6 +1263,7 @@ namespace bake {
       Bytes tail;
       size_t start = 0, size = 0;
       if (!parseExport(p, i, props, tail, start, size, why)) return false;
+      if (classOf(p, i) == "Texture2D" && !textureOffsets(p, tail, start + size - tail.size(), nullptr, why)) return false;
       const size_t n = p.names.size();
       Bytes again = writeProps(p, props);
       again.insert(again.end(), tail.begin(), tail.end());

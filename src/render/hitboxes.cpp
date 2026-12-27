@@ -8,194 +8,14 @@
 #include "box_editor.h"
 #include "shot_tools.h"
 #include "draw_utils.h"
+#include "hitbox_clipping.h"
+#include "offsets.h"
 
 #if 0
 #define TOO_MUCH_DEBUG(...) RC::Output::send<LogLevel::Warning>(__VA_ARGS__)
 #else
 #define TOO_MUCH_DEBUG(...)
 #endif
-
-static void clip_line_y(
-    const FVector2D &line_a, const FVector2D &line_b,
-    float min_x, float max_x,
-    float *min_y, float *max_y) {
-  const auto delta = line_b - line_a;
-
-  if (abs(delta.x) > FLT_EPSILON) {
-    const auto slope = delta.y / delta.x;
-    const auto intercept = line_a.y - slope * line_a.x;
-    *min_y = slope * min_x + intercept;
-    *max_y = slope * max_x + intercept;
-  } else {
-    *min_y = line_a.y;
-    *max_y = line_b.y;
-  }
-
-  if (*min_y > *max_y)
-    std::swap(*min_y, *max_y);
-}
-
-// in math_utils
-bool line_box_intersection(
-    const FVector2D &box_min, const FVector2D &box_max,
-    const FVector2D &line_a, const FVector2D &line_b,
-    float *entry_fraction, float *exit_fraction) {
-  // No intersection if line runs along the edge of the box
-  if (line_a.x == line_b.x && (line_a.x == box_min.x || line_a.x == box_max.x))
-    return false;
-
-  if (line_a.y == line_b.y && (line_a.y == box_min.y || line_a.y == box_max.y))
-    return false;
-
-  // Clip X values to segment within box_min.x and box_max.X
-  const auto min_x = std::max(std::min(line_a.x, line_b.x), box_min.x);
-  const auto max_x = std::min(std::max(line_a.x, line_b.x), box_max.x);
-
-  // Check if the line is in the bounds of the box on the X axis
-  if (min_x > max_x)
-    return false;
-
-  // Clip Y values to segment within min_x and max_x
-  float min_y, max_y;
-  clip_line_y(line_a, line_b, min_x, max_x, &min_y, &max_y);
-
-  // Clip Y values to segment within box_min.y and box_max.Y
-  min_y = std::max(min_y, box_min.y);
-  max_y = std::min(max_y, box_max.y);
-
-  // Check if the clipped line is in the bounds of the box on the Y axis
-  if (min_y > max_y)
-    return false;
-
-  const FVector2D entry(
-      line_a.x < line_b.x ? min_x : max_x,
-      line_a.y < line_b.y ? min_y : max_y);
-
-  const FVector2D exit(
-      line_a.x > line_b.x ? min_x : max_x,
-      line_a.y > line_b.y ? min_y : max_y);
-
-  const auto length = (line_b - line_a).Size();
-  *entry_fraction = (entry - line_a).Size() / length;
-  *exit_fraction = (exit - line_a).Size() / length;
-
-  return true;
-}
-
-struct DrawnHitbox {
-  hitbox::box_type type;
-  bool hollow = false;  // outline only: an object's hurtbox while it can't be hit
-
-  // Unclipped corners of filled box
-  std::array<FVector2D, 4> corners;
-
-  // Boxes to fill, clipped against other boxes
-  std::vector<std::array<FVector2D, 4>> fill;
-
-  // Outlines
-  std::vector<std::array<FVector2D, 2>> lines;
-
-  DrawnHitbox(const hitbox &box)
-  : type(box.type)
-  , corners{
-        FVector2D(box.x, box.y),
-        FVector2D(box.x + box.w, box.y),
-        FVector2D(box.x + box.w, box.y + box.h),
-        FVector2D(box.x, box.y + box.h)} {
-    for (auto i = 0; i < 4; i++)
-      lines.push_back(std::array{corners[i], corners[(i + 1) % 4]});
-
-    fill.push_back(corners);
-  }
-
-  // Clip outlines against another hitbox
-  void clip_lines(const DrawnHitbox &other) {
-    auto old_lines = std::move(lines);
-    lines.clear();
-
-    for (auto &line : old_lines) {
-      float entry_fraction, exit_fraction;
-      auto intersected = line_box_intersection(
-          other.corners[0], other.corners[2],
-          line[0], line[1],
-          &entry_fraction, &exit_fraction);
-
-      if (!intersected) {
-        lines.push_back(line);
-        continue;
-      }
-
-      const auto delta = line[1] - line[0];
-
-      if (entry_fraction != 0.f)
-        lines.push_back(std::array{line[0], line[0] + delta * entry_fraction});
-
-      if (exit_fraction != 1.f)
-        lines.push_back(std::array{line[0] + delta * exit_fraction, line[1]});
-    }
-  }
-
-  // Clip filled rectangle against another hitbox
-  void clip_fill(const DrawnHitbox &other) {
-    auto old_fill = std::move(fill);
-    fill.clear();
-
-    for (const auto &box : old_fill) {
-      const auto &box_min = box[0];
-      const auto &box_max = box[2];
-
-      const auto clip_min = FVector2D(
-          std::max(box_min.x, other.corners[0].x),
-          std::max(box_min.y, other.corners[0].y));
-
-      const auto clip_max = FVector2D(
-          std::min(box_max.x, other.corners[2].x),
-          std::min(box_max.y, other.corners[2].y));
-
-      if (clip_min.x > clip_max.x || clip_min.y > clip_max.y) {
-        // No intersection
-        fill.push_back(box);
-        continue;
-      }
-
-      if (clip_min.x > box_min.x) {
-        // Left box
-        fill.push_back(std::array{
-            FVector2D(box_min.x, box_min.y),
-            FVector2D(clip_min.x, box_min.y),
-            FVector2D(clip_min.x, box_max.y),
-            FVector2D(box_min.x, box_max.y)});
-      }
-
-      if (clip_max.x < box_max.x) {
-        // Right box
-        fill.push_back(std::array{
-            FVector2D(clip_max.x, box_min.y),
-            FVector2D(box_max.x, box_min.y),
-            FVector2D(box_max.x, box_max.y),
-            FVector2D(clip_max.x, box_max.y)});
-      }
-
-      if (clip_min.y > box_min.y) {
-        // Top box
-        fill.push_back(std::array{
-            FVector2D(clip_min.x, box_min.y),
-            FVector2D(clip_max.x, box_min.y),
-            FVector2D(clip_max.x, clip_min.y),
-            FVector2D(clip_min.x, clip_min.y)});
-      }
-
-      if (clip_max.y < box_max.y) {
-        // Bottom box
-        fill.push_back(std::array{
-            FVector2D(clip_min.x, clip_max.y),
-            FVector2D(clip_max.x, clip_max.y),
-            FVector2D(clip_max.x, box_max.y),
-            FVector2D(clip_min.x, box_max.y)});
-      }
-    }
-  }
-};
 
 void asw_coords_to_screen(const DrawTool &tool, FVector2D &pos) {
   pos.x *= asw_engine::COORD_SCALE / 1000.F;
@@ -241,7 +61,8 @@ void transform_hitbox_point(const DrawTool &tool, const asw_entity &entity, FVec
   asw_coords_to_screen(tool, pos);
 }
 
-void draw_hitbox(const DrawTool &tool, const asw_entity &entity, const DrawnHitbox &box) {
+void draw_hitbox(const DrawTool &tool, const asw_entity &entity,
+                 const hitbox_clipping::DrawnHitbox &box, const hitbox_clipping::Fragments &fragments) {
   FLinearColor color;
   if (box.type == hitbox::box_type::hit)
     color = FLinearColor{1.f, 0.f, 0.f, .25f};
@@ -263,7 +84,7 @@ void draw_hitbox(const DrawTool &tool, const asw_entity &entity, const DrawnHitb
       box.corners[2].x, box.corners[2].y,
       box.corners[3].x, box.corners[3].y);
 
-  for (auto fill : box.fill) {
+  for (auto fill : fragments.fill) {
     if (box.hollow) break;
     TOO_MUCH_DEBUG(
         STR("  Init Fill: {},{} . {},{} . {},{} . {},{}\n"),
@@ -295,7 +116,7 @@ void draw_hitbox(const DrawTool &tool, const asw_entity &entity, const DrawnHitb
     tool.drawRect(left, top, width, height, color);
   }
 
-  for (const auto &line : box.lines) {
+  for (const auto &line : fragments.lines) {
     auto start = line[0];
     auto end = line[1];
     transform_hitbox_point(tool, entity, start, is_throw);
@@ -363,7 +184,8 @@ hitbox calc_throw_box(const asw_player &entity) {
   return box;
 }
 
-void draw_hitboxes(const DrawTool &tool, const asw_entity &entity, bool active) {
+void draw_hitboxes(const DrawTool &tool, const asw_entity &entity, bool active,
+                   hitbox_clipping::Batch &batch) {
   const auto count = entity.hitbox_count + entity.hurtbox_count;
   
   int count_before_followup = 0;
@@ -372,11 +194,13 @@ void draw_hitboxes(const DrawTool &tool, const asw_entity &entity, bool active) 
     count_before_followup += entity.box_counts[i];
   }
 
-  std::vector<DrawnHitbox> hitboxes;
+  auto &hitboxes = batch.hitboxes;
+  hitboxes.clear();
+  if (count > 0) hitboxes.reserve(std::min<int>(count, 16));
   // Collect hitbox info
   for (auto i = count_before_followup; i < count_before_followup + entity.followup_hitbox_count; i++)
   {
-    hitboxes.push_back(DrawnHitbox(entity.hitboxes[i]));
+    hitboxes.emplace_back(entity.hitboxes[i]);
   }
   
   for (auto i = 0; i < count; i++) {
@@ -387,18 +211,18 @@ void draw_hitboxes(const DrawTool &tool, const asw_entity &entity, bool active) 
       continue;
     }
 
-    DrawnHitbox drawn(box);
+    bool hollow = false;
     if (box.type == hitbox::box_type::hurt && entity.is_strike_invuln()) {
       // Hidden, except Faust's items (afro, banana...): they sit unhittable but
-      // still matter, so they keep an outline. Owner's sprite name at +0x12F8
+      // still matter, so they keep an outline. Owner's sprite name at gamepos::entity::sprite_name
       // starts with the character code, "fau" for Faust.
       const auto *owner = entity.parent_ply;
       const bool faust_item = !entity.is_player && owner &&
-          std::strncmp(reinterpret_cast<const char *>(owner) + 0x1348, "fau", 3) == 0;
+          std::strncmp(reinterpret_cast<const char *>(owner) + gamepos::entity::sprite_name, "fau", 3) == 0;
       if (!faust_item) continue;
-      drawn.hollow = true;
+      hollow = true;
     }
-    hitboxes.push_back(drawn);
+    hitboxes.emplace_back(box, hollow);
   }
   
   if(entity.is_player){
@@ -414,7 +238,7 @@ void draw_hitboxes(const DrawTool &tool, const asw_entity &entity, bool active) 
             entity.hitboxes[count + i].x > 1000 || entity.hitboxes[count + i].y > 1000 ||
             entity.hitboxes[count + i].w != 0 || entity.hitboxes[count + i].h != 0) {
 
-          hitboxes.push_back(calc_afro_box(player, count + i - 1));
+          hitboxes.emplace_back(calc_afro_box(player, count + i - 1));
           break;
         }
       }
@@ -423,54 +247,13 @@ void draw_hitboxes(const DrawTool &tool, const asw_entity &entity, bool active) 
 
     // Add throw hitbox if in use
     if (player.throw_range >= 0 && active) {
-      hitboxes.push_back(calc_throw_box(player));
+      hitboxes.emplace_back(calc_throw_box(player));
     }
   }
 
-  // Sort so hurtboxes draw first and attacking boxes (followup_hit / grab / hit)
-  // draw on top.  Otherwise the larger green hurtbox overdraws a smaller orange
-  // followup_hit box at 0.25 alpha and the attacker's hit region disappears.
-  // stable_sort preserves within-type order so the asymmetric clip_fill loop
-  // below (j = i + 1) still works correctly.
-  auto box_priority = [](hitbox::box_type t) {
-    switch (t) {
-      case hitbox::box_type::hurt:         return 0;
-      case hitbox::box_type::followup_hit: return 1;
-      case hitbox::box_type::hit:          return 2;
-      case hitbox::box_type::grab:         return 3;
-      default:                             return 0;
-    }
-  };
-  std::stable_sort(hitboxes.begin(), hitboxes.end(),
-      [&](const DrawnHitbox &a, const DrawnHitbox &b) {
-        return box_priority(a.type) < box_priority(b.type);
-      });
-
-
-
-    for (auto i = 0; i < hitboxes.size(); i++) {
-        // Clip outlines
-        for (auto j = 0; j < hitboxes.size(); j++) {
-            if (i != j &&
-                (hitboxes[i].type == hitboxes[j].type ||
-                 (hitboxes[i].type == hitbox::box_type::followup_hit &&
-                  hitboxes[j].type == hitbox::box_type::hit))) {
-                hitboxes[i].clip_lines(hitboxes[j]);
-            }
-        }
-    
-        // Clip fill against every hitbox after, since two boxes
-        // shouldn't both be clipped against each other
-        for (auto j = i + 1; j < hitboxes.size(); j++) {
-            if (hitboxes[i].type == hitboxes[j].type ||
-                (hitboxes[i].type == hitbox::box_type::followup_hit &&
-                 hitboxes[j].type == hitbox::box_type::hit)) {
-                hitboxes[i].clip_fill(hitboxes[j]);
-            }
-        }
-        
-    draw_hitbox(tool, entity, hitboxes[i]);
-  }
+  batch.paint([&](const auto &box, const auto &fragments) {
+    draw_hitbox(tool, entity, box, fragments);
+  });
 
   if (box_editor::isOpen() && tool.getViewWidth() > 0 && tool.getViewHeight() > 0) {  // (setScreenMap keeps only the entities shown)
     // Script & boxes: where this fighter's box units land on screen, so its boxes can be dragged there
@@ -582,6 +365,8 @@ void drawAllBoxes() {
 
   const auto &tool = DrawTool::instance();
 
+  // Reuse clip storage across entities and attachments for this draw only.
+  hitbox_clipping::Batch batch;
   for (auto entidx = engine->entity_count - 1; entidx >= 0; entidx--) {
     const auto &entity = *engine->entities[entidx];
     const asw_entity *owner = entity.is_player || entity.parent_ply == nullptr ? &entity : entity.parent_ply;
@@ -590,13 +375,13 @@ void drawAllBoxes() {
     draw_pushbox(tool, entity);
 
     const auto active = entity.is_active();
-    draw_hitboxes(tool, entity, active);
+    draw_hitboxes(tool, entity, active, batch);
 
     const auto *attached = entity.attached;
     while (attached != nullptr) {
 //      Output::send<LogLevel::Verbose>(STR("Attached Entity\n"));
 
-      draw_hitboxes(tool, *attached, active);
+      draw_hitboxes(tool, *attached, active, batch);
       attached = attached->attached;
     }
 

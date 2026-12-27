@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "sigscan.h"
+#include "offsets.h"
 
 namespace bbscript {
     short* instruction_sizes;
@@ -22,13 +23,9 @@ namespace bbscript {
 	    available = false;
 	    try
 	    {
-	        const uintptr_t walker = sigscan::get().scan(
-	            "\xBE\x02\x20\x00\x3B\x48\x8D\x2D\x00\x00\x00\x00\x41\x8B\x00\x83\xF8\x02\x74\x55",
-	            "xxxxxxxx????xxxxxxxx");
+	        const uintptr_t walker = sigscan::get().scan(PAT_SCRIPT_WALKER);
 	        instruction_sizes = static_cast<short*>(get_rip_relative(walker + 8));
-	        get_operand_value = reinterpret_cast<get_operand_value_t>(sigscan::get().scan(
-	            "\x41\x56\x48\x83\xEC\x30\x83\x3A\x00\x4C\x8B\xF1\x75\x0A\x8B\x42\x04\x48\x83\xC4\x30",
-	            "xxxxxxxxxxxxxxxxxxxxx"));
+	        get_operand_value = reinterpret_cast<get_operand_value_t>(sigscan::get().scan(PAT_SCRIPT_GET_OPERAND_VALUE));
 	        available = instruction_sizes && get_operand_value &&
 	                    instruction_sizes[0] == 0x24 && instruction_sizes[1] == 4 && instruction_sizes[2] == 0x28;
 	    }
@@ -47,6 +44,44 @@ namespace bbscript {
 	        const int size = instruction_sizes[op];
 	        return (size > 0 && size % 4 == 0) ? size : 0;
 	    }
+	}
+
+	bool guard_window(char* first, char* next)
+	{
+	    if (!available || !first || !next) return false;
+	    constexpr int kExMuteki = 1827;
+	    code_pointer p;
+	    p.ptr = first;
+	    bool on = false;
+	    for (int step = 0; step < kMaxSteps; step++)
+	    {
+	        if (p.ptr >= next) return on;
+	        const int op = *reinterpret_cast<int*>(p.ptr);
+	        if (op == static_cast<int>(opcode::end_state) || op == static_cast<int>(opcode::exit_state)) return on;
+	        const int size = instructionSize(p.ptr);
+	        if (!size) return false;
+	        bool is_begin = false;
+	        for (const auto BeginEndPair : BeginEndPairs)
+	        {
+	            if (op == BeginEndPair[0]) { is_begin = true; break; }
+	        }
+	        const bool enter = op == static_cast<int>(opcode::begin_state) ||
+	                           (op == static_cast<int>(opcode::upon) && size >= 8 && *reinterpret_cast<int*>(p.ptr + 4) == static_cast<int>(event_type::immediate));
+	        if (is_begin && !enter)
+	        {
+	            if (!p.get_skip_begin_end_addr()) return false;
+	            continue;
+	        }
+	        if (op == kExMuteki && size >= 8) on = *reinterpret_cast<int*>(p.ptr + 4) != 0;
+	        if (op == static_cast<int>(opcode::call_subroutine) && size >= 36)
+	        {
+	            char name[33] = {};
+	            memcpy(name, p.ptr + 4, 32);
+	            if (strstr(name, "ExMuteki") != nullptr) on = true;
+	        }
+	        p.ptr += size;
+	    }
+	    return false;
 	}
 
 	void code_pointer::read_script()

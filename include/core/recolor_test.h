@@ -2,7 +2,12 @@
 // read from the running game. Edits are applied to the game's own material as new textures.
 #pragma once
 #include <cstdint>
+#include "color_links.h"
+#include "editor_view.h"
+#include "effect_moves.h"
+#include "effect_reset.h"
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 #include <cstdlib>
@@ -60,8 +65,12 @@ namespace recolor_test {
   struct EffectUse { std::string effect, says, files; float rgb[3] = {}; bool edited = false; };  // one effect that takes it. says is what it is, "" if not known
   struct EffectColor { std::string label, uses, used_by, files; float rgb[3] = {}; bool edited = false; std::vector<EffectUse> per; };  // used_by lists the effects that take it by name
   // A color of an effect that played during a capture, shared by every color slot. Hue only.
-  struct CapturedColor { std::string effect, label, files; float rgb[3] = {}; bool edited = false; };
+  struct CapturedColor { std::string effect, label, files; float rgb[3] = {}; bool edited = false, advanced = false; int shared = 0; std::string key; };
   struct View {
+    int project_id = 0;
+    std::string previous_color;
+    std::vector<std::string> dirty_slots;
+    effect_reset::Editor effect_reset_info;
     bool open = false;
     uint32_t cap_gen = 0;     // version of the captured list this view shows, sent back with a row's edit
     std::string fx_slot;      // the slot the listed effect colors belong to ("SOL/Color08")
@@ -100,7 +109,21 @@ namespace recolor_test {
     std::vector<MaterialColor> material_colors;
     std::vector<EffectColor> effect_colors;
     std::vector<CapturedColor> captured;  // grouped by effect, in the order they played
-    std::vector<std::string> on_screen;       // "What's on screen": the effects playing at the time (empty means the whole list)
+    std::vector<std::string> on_screen;       // the last move's effects, shown alone while fx_follow is on
+    std::string move_title, move_state;
+    std::vector<std::string> move_phases;
+    std::vector<fx_search::RecentMove> recent_moves;
+    int move_side = -1;
+    bool move_active = false;
+    bool fx_follow = true;
+    std::string effect_slot, color_key, color_stamp;
+    int spike_edits = 0;
+    bool spike_active = false;
+    std::string spike_unavailable, spike_message;
+    std::shared_ptr<const ColorLinks> links;
+    std::shared_ptr<const fx_search::Index> effect_index;
+    bool spot_busy = false;
+    std::shared_ptr<const fx_search::SpotMap> spot_map;
     std::vector<std::string> hidden_effects;  // effects hidden to find one (Hide), "*" means all of them
     std::vector<CapturedColor> captured_mats;  // the effects' material colors (label "MI_x  noise_color"), shared by every slot
     std::vector<std::pair<std::string, std::string>> captured_named;  // (effect, palette color it takes by name), set in Effect colors
@@ -120,6 +143,7 @@ namespace recolor_test {
   // A region's new colors. For the shadow, 0 means as the switch says (it follows the lit color or stays),
   // 1 means exactly this shadow and 2 means it always follows the lit color.
   struct Pick { int region = -1; uint32_t lit = 0; int shadow_mode = 0; uint32_t shadow = 0; };  // shadow_mode 3 goes back to the game's color (no edit)
+  std::shared_ptr<const View> viewSnapshot();  // keep the handle while reading the frame
   View view();  // safe from any thread, returns a copy
   bool isOpen();
   bool holdsFight();    // game thread: the editor is scanning the fighter or running its first-time setup, so the fight is held
@@ -137,7 +161,12 @@ namespace recolor_test {
   void reset(int region);   // -1 = everything on the shown part
   void relinkShadow(int region);
   void clearEffectList();
-  void resetColor();        // the whole color slot: every part, paint and effect color
+  void resetEffects(const effect_reset::Editor& editor, bool restore = false);
+  void resetMatchingEffects(const effect_reset::Matches& selection);
+  bool hasEffectBackup(const effect_reset::Editor& editor);
+  void resetPart(const View& shown);
+  void restorePreviousColor(const View& shown);
+  void resetColor(const View& shown);        // the whole color slot: every part, paint and effect color
   void nextTarget();        // the other fighter
   void showPart(int id);    // one of View::part_ids
   void showLook(int look);
@@ -169,17 +198,27 @@ namespace recolor_test {
   void onScreen(bool on);  // narrows the list to the effects playing now (off shows the whole list)
   // Recolors: everything saved for the shown slot (regions, material and effect colors, region names).
   void listRecolors();                          // fills View::slots and View::recolor_files
-  void saveRecolor();                           // writes the changes to disk (nothing is saved until this)
-  void bakeRecolor();                           // the shown slot's saved recolor written into a pak and mounted (training)
+  enum class SpikeAction { Export, Preview, Stop };
+  void deadSpike(const View& shown, SpikeAction action, const std::wstring& file = {});
+  void saveRecolor(const View& shown);                           // writes the changes to disk (nothing is saved until this)
+  void bakeRecolor(const View& shown, bool include_shared = false);                           // the shown slot's saved recolor written into a pak and mounted (training)
   // A bake's result, for the window that shows it until the user clicks OK (UI thread)
   struct BakeResult { bool ok = false; std::string title; std::vector<std::string> baked, not_baked; std::string notice; };
   bool bakeResult(BakeResult& out);  // true while one waits to be seen
   // The saved slots that could be baked (UI thread, read when asked): what each holds and what can't be baked yet
   struct BakeCandidate { std::string chr, color, parts, missing; bool effects = false; };
   std::vector<BakeCandidate> bakeCandidates();
-  void bakeSlots(const std::vector<std::string>& slots);  // only these ("SOL/Color01"), from their saved files
-  void unbake(const std::string& chr, const std::string& color);  // the game's own back (the bake's files go at the next start)
-  struct BakedSlot { std::string chr, color, when; double mb = 0; bool unbaked = false, stale = false; };  // stale: made before a game update, not on
+  void bakeSlots(const View& shown, const std::vector<std::string>& slots);  // only these ("SOL/Color01"), from their saved files
+  struct BakedSlot {
+    std::string chr, color, when;
+    double mb = 0;
+    bool unbaked = false, stale = false;
+    int revision = 0;
+    bool pending_removal = false;
+    std::vector<std::string> sources;
+    std::string fighter;
+  };
+  void unbake(const BakedSlot& selected, bool cancel = false);
   std::vector<BakedSlot> bakedSlots();  // the latest bake of each slot (UI thread)
   int bakeQueueLeft();                  // slots still to bake (0 when none runs)
   void bakeResultSeen();
@@ -188,8 +227,16 @@ namespace recolor_test {
   void restoreRecovery(bool restore);           // brings the kept unsaved changes back (still unsaved), or throws them away
   void pickAt(float x, float y);  // selects the region under this point of the screen (0..1) when one is found
   void probeAt(float x, float y);
+  void setSwatchColors(const fx_search::Swatches& keys, const float rgb[3], const std::string& slot, uint32_t gen, int gesture);
+  void adjustSwatches(fx_search::Colors colors, const std::string& slot, uint32_t gen, int gesture);
+  void compareColors(int source, int scope, const std::string& key, const fx_search::Swatch& hover = {});
+  void storeLinks(const std::string& slot, ColorLinks links);
+  void recolorLink(const std::string& slot, const std::string& name, const float* color, bool shade);
+  void scanEffects();
+  void endEffectScan(bool picked = false);
+  void previewEmitter(int index, uint32_t generation);
   bool probeWanted(int& id, int& frame, float& x, float& y);
-  void probeGrabbed(int id, int frame, const uint8_t* px);
+  void probeGrabbed(int id, int frame, const uint8_t* px, const std::vector<uint8_t>& rgb, int w, int h);
   void probeFailed(int id, const std::string& why);
   // The flat texture view shows the shown part's texture with edits on, the selection lit and the rest dimmed.
   // It's made on the game thread while the view is open, and the UI takes it when its serial moves on. box is
@@ -221,11 +268,11 @@ namespace recolor_test {
   void exportRecolor();                         // one file, in StriveLabs_colors/recolors
   // Palettes: a whole recolor of the shown slot kept by name (with author and note), per character.
   void savePalette(const std::string& file, const std::string& name, const std::string& author, const std::string& note);  // file "" makes a new one
-  void loadPalette(const std::string& file);    // onto the shown color slot
+  void loadPalette(const View& shown, const std::string& file);    // onto the shown color slot
   void editPalette(const std::string& file, const std::string& name, const std::string& author, const std::string& note);
   void deletePalette(const std::string& file);  // moves it to the palettes' .trash folder
-  void importRecolor(const std::string& file);  // onto the shown slot
-  void copyToSlot(const std::string& slot);     // the shown slot's recolor onto another slot of the character
+  void importRecolor(const View& shown, const std::string& file);  // onto the shown slot
+  void copyToSlot(const View& shown, const std::string& slot);     // the shown slot's recolor onto another slot of the character
   void readColorsAgain();                       // reads the character's colors from the game again (after a game patch)
   void setCapturedColor(int i, const float rgb[3], uint32_t gen);  // gen is View::cap_gen, the list the row is in
   void resetCapturedColor(int i, uint32_t gen);

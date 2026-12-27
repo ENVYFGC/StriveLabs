@@ -273,13 +273,30 @@ bool shouldBeActive(std::pair<asw_entity *const, ProjectileTracker::ProjectileIn
 void MoveStats::update(const PlayerState &current) {
   if (current.type == PST_Busy) {
     startup = current.state_time + 1;
+  } else if (current.type == PST_Attacking && current.guard) {
+    if (actives.back().first == 0) guard_frames = current.state_time;
+    else {
+      if (current.state_time == 1) gap_base = actives.back().second;
+      actives.back().second = gap_base + current.state_time;
+      gap_guard = true;
+    }
   } else if (current.type == PST_Attacking || current.type == PST_ProjectileAttacking) {
+    if (guard_frames > 0 && actives.size() == 1 && actives.back().first == 0) {
+      startup = (startup > 0 ? startup : 1) + guard_frames;
+      guard_frames = 0;
+    }
+    gap_guard = false;
     // this is a new attack
     if (actives.back().second > 0)
       actives.push_back({0, 0});
     actives.back().first = current.state_time;
   } else if (current.type == PST_Recovering) {
-    actives.back().second = current.state_time;
+    if (guard_frames > 0 && actives.size() == 1 && actives.back().first == 0) {
+      actives.back().first = guard_frames;
+      guard_frames = 0;
+    }
+    if (current.state_time == 1) gap_base = gap_guard ? actives.back().second : 0;
+    actives.back().second = gap_base + current.state_time;
   }
 }
 
@@ -338,6 +355,7 @@ void PlayerData::updateSegment(int prev_idx, int curr_idx) {
   if(current_state.can_cancel){
     active.mods |= MT_Cancellable;
   }
+  if (current_state.guard) active.mods |= MT_Guard;
 
   if (current_state.state_time == 1) {
     DEBUG_PRINT(STR("New Section for One\n"));
@@ -402,6 +420,7 @@ void PlayerData::initSegment(int curr_idx) {
   if(current_state.can_cancel){
     active.mods |= MT_Cancellable;
   }
+  if (current_state.guard) active.mods |= MT_Guard;
 }
 void PlayerData::truncSegment(int prev_idx) {
   auto &prev_segment = segments[prev_idx];
@@ -463,7 +482,8 @@ PlayerState::PlayerState(asw_player &player, asw_player &opp, const PlayerState 
 
   // TODO: account for 0-lifetime projectiles that spawn and immediately self destruct, such as Asuka's 808
 
-  if (normal_canact || stance_canact || (jump_recovery && !combo_active))
+  const bool stance_cancel = !normal_canact && !stance_canact && !player_active && !block_stunned && !hit_stunned && !knockdown && player.is_stance_cancel();
+  if (normal_canact || stance_canact || stance_cancel || (jump_recovery && !combo_active))
     type = PST_Idle;
   else if (block_stunned)
     type = PST_BlockStunned;
@@ -475,6 +495,10 @@ PlayerState::PlayerState(asw_player &player, asw_player &opp, const PlayerState 
     type = player.is_strike_invuln() ? PST_Knockdown : PST_HitStunned;
   else if (player_active && last.active_stall)
     type = PST_Attacking;
+  else if (player.guard_window()) {
+    type = PST_Attacking;
+    guard = true;
+  }
   else if (projectile_active && last.active_stall)
     type = PST_ProjectileAttacking;
   else if (same_script && last.type != PST_Busy)
@@ -516,7 +540,7 @@ PlayerState::PlayerState(asw_player &player, asw_player &opp, const PlayerState 
 //   state_time is used for determining how long was spent in each PST state for a single BB state script
 //   type != PST_Busy to prevent interuptible post move animations (that are idle equivalent) or chained stuns from breaking segments
 //   make sure not to trunc sideswap stuff
-  if ((same_script || type != PST_Busy) && last.type == type && (((side_state < 0) == (last.side_state < 0)) || !show_cu)) {
+  if ((same_script || (type != PST_Busy && !guard)) && last.type == type && last.guard == guard && (((side_state < 0) == (last.side_state < 0)) || !show_cu)) {
     state_time = (last.state_time < 1000) ? last.state_time + 1 : last.state_time;
     bool cancel_break = ModMenu::instance().cancelEnabled() && last.can_cancel != can_cancel;
     trunc_time = cancel_break ? 1 : last.trunc_time + 1;
@@ -852,7 +876,7 @@ int FrameBar::Data::foldFromStart(int prev_idx, int keep) {
   auto same = [&](int a) {
     for (auto* p : pd) {
       const FrameInfo &x = p->segments[a], &y = p->segments[prev_idx];
-      if (x.state == PST_None || x.state != y.state || (x.mods & MT_SegmentEnd) || ((x.mods ^ y.mods) & MT_Cancellable)) return false;
+      if (x.state == PST_None || x.state != y.state || (x.mods & MT_SegmentEnd) || ((x.mods ^ y.mods) & (MT_Cancellable | MT_Guard))) return false;
     }
     return true;
   };
@@ -903,6 +927,47 @@ void FrameBar::Data::reset() {
   ptracker.reset();
   resetFrames();
 }
+
+namespace {
+  struct BarStatsLine {
+    MoveStats previous;
+    int advantage = 0;
+    bool hits = false;
+
+    void update(std::wstring& text, const MoveStats& stats, int adv, bool mark) {
+      // Keep this key in step with makeStatsText, including the contents of
+      // every active interval. A hit can be recorded after the move was shown.
+      if (!text.empty() && advantage == adv && hits == mark &&
+          previous.startup == stats.startup && previous.hit_on == stats.hit_on &&
+          previous.hit_timed == stats.hit_timed && previous.actives == stats.actives) return;
+      text = makeStatsText(stats, adv, mark);
+      previous = stats;
+      advantage = adv;
+      hits = mark;
+    }
+  };
+
+  struct BarColor {
+    FLinearColor previous{};
+    unsigned packed = 0;
+
+    unsigned get(FLinearColor c) {
+      // Compare the actual post-fade channels so palette changes, alpha and
+      // individual decay values all invalidate the packed sRGB color.
+      if (previous.R == c.R && previous.G == c.G && previous.B == c.B && previous.A == c.A) return packed;
+      auto ch = [](float v) {
+        v = std::clamp(v, 0.0f, 1.0f);
+        const float s = v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+        return static_cast<unsigned>(std::lround(s * 255.0f));
+      };
+      const unsigned a = static_cast<unsigned>(std::lround(std::clamp(c.A, 0.0f, 1.0f) * 255.0f));
+      previous = c;
+      packed = ch(c.R) | (ch(c.G) << 8) | (ch(c.B) << 16) | (a << 24);
+      return packed;
+    }
+  };
+}
+
 void FrameBar::Data::draw() {
   // Apply user-configured anchor position before updating screen coordinates.
   // framebar_center_x/y_ratio are screen-space ratios in [0.0, 1.0].
@@ -912,27 +977,17 @@ void FrameBar::Data::draw() {
 
   auto& menu = ModMenu::instance();
   auto options = menu.getScheme();
-  bool fade = menu.fadeEnabled();
-
-  const bool hits = ModMenu::instance().markHits();
-  auto player_one_info = makeStatsText(data.first.displayed_stats, advantage, hits);
-  auto player_two_info = makeStatsText(data.second.displayed_stats, -advantage, hits);
+  const bool hits = menu.markHits();
+  // Only the game thread builds this view. setFrameBar publishes its copy.
+  static imgui_overlay::FrameBarView view;
+  static BarStatsLine lines[2];
+  lines[0].update(view.info[0], data.first.displayed_stats, advantage, hits);
+  lines[1].update(view.info[1], data.second.displayed_stats, -advantage, hits);
 
   // With ImGui running, the frame bar is its own window: hand over the cells.
   if (imgui_overlay::running()) {
-    auto pack = [](FLinearColor c) {  // linear -> sRGB bytes, IM_COL32 layout
-      auto ch = [](float v) {
-        v = std::clamp(v, 0.0f, 1.0f);
-        const float s = v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
-        return static_cast<unsigned>(std::lround(s * 255.0f));
-      };
-      const unsigned a = static_cast<unsigned>(std::lround(std::clamp(c.A, 0.0f, 1.0f) * 255.0f));
-      return ch(c.R) | (ch(c.G) << 8) | (ch(c.B) << 16) | (a << 24);
-    };
-    static imgui_overlay::FrameBarView view;
-    view.info[0] = player_one_info;
-    view.info[1] = player_two_info;
-    view.bg = pack(options.palette.background_color);
+    static BarColor background, colors[2][FRAME_SEGMENTS], underlines[2][FRAME_SEGMENTS];
+    view.bg = background.get(options.palette.background_color);
     view.delim = options.show_delim;
     view.cancels = options.show_cancels;
     view.crossups = options.show_crossups;
@@ -945,7 +1000,7 @@ void FrameBar::Data::draw() {
     view.blocks = menu.barBlocks();
     view.compact = menu.compactBar();
     view.perfect = menu.markPerfect();
-    view.hits = menu.markHits();
+    view.hits = hits;
     view.gaps = menu.markGaps();
     // Countdown for each side while it's in stun or recovery, next to the newest cell.
     const int newest = (current_segment_idx + fold_tail_n - 1 + FRAME_SEGMENTS) % FRAME_SEGMENTS;
@@ -970,12 +1025,12 @@ void FrameBar::Data::draw() {
         out.columns = in.frames > 1 ? 2 : 1;
         auto color = options.palette.state_colors[in.state == PST_Lying ? PST_HitStunned : in.state];
         if (options.show_fade) color = color * static_cast<float>(in.decay);
-        out.color = pack(color);
+        out.color = colors[r][i].get(color);
         out.under = 0;
         if (in.state == PST_Lying) {
           auto under = options.palette.state_colors[PST_Lying];
           if (options.show_fade) under = under * static_cast<float>(in.decay);
-          out.under = pack(under);
+          out.under = underlines[r][i].get(under);
         }
         out.mods = static_cast<unsigned char>(in.mods);
         out.free = in.state == PST_Idle || in.state == PST_Dash;
@@ -995,11 +1050,11 @@ void FrameBar::Data::draw() {
 
   const int bars = menu.barRows();
   if (bars & 1) {
-    tool.drawOutlinedText(BAR_LEFT, INFO_ONE_LOC, Unreal::FString(player_one_info.c_str()), BAR_TEXT_SIZE);
+    tool.drawOutlinedText(BAR_LEFT, INFO_ONE_LOC, Unreal::FString(view.info[0].c_str()), BAR_TEXT_SIZE);
     tool.drawRect(BAR_LEFT, BAR_ONE_TOP, BAR_WIDTH, BAR_HEIGHT, options.palette.background_color);
   }
   if (bars & 2) {
-    tool.drawOutlinedText(BAR_LEFT, INFO_TWO_LOC, Unreal::FString(player_two_info.c_str()), BAR_TEXT_SIZE);
+    tool.drawOutlinedText(BAR_LEFT, INFO_TWO_LOC, Unreal::FString(view.info[1].c_str()), BAR_TEXT_SIZE);
     tool.drawRect(BAR_LEFT, BAR_TWO_TOP, BAR_WIDTH, BAR_HEIGHT, options.palette.background_color);
   }
 

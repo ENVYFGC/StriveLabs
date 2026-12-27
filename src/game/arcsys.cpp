@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <string>
 #include <vector>
+#include "offsets.h"
 
 UWorld** UWorld::GWorld = nullptr;
 
@@ -51,19 +52,19 @@ using asw_entity_get_pushbox_t = void (*)(const asw_entity*, int*, int*, int*, i
 asw_entity_get_pushbox_t asw_entity_get_pushbox;
 
 void ASWInitFunctions() {
-  auto GWorldPat = sigscan::get().scan("\x0F\x2E\x00\x74\x00\x48\x8B\x1D\x00\x00\x00\x00\x48\x85\xDB\x74", "xx?x?xxx????xxxx");
+  auto GWorldPat = sigscan::get().scan(PAT_GWORLD);
   auto GWorldAddr = *reinterpret_cast<uint32_t*>(GWorldPat + 8);
   UWorld::GWorld = reinterpret_cast<UWorld**>(GWorldPat + 12 + GWorldAddr);
 
-  asw_scene_camera_transform = reinterpret_cast<asw_scene_camera_transform_t>(sigscan::get().scan("\x4D\x85\xC0\x74\x15\xF2\x41\x0F", "xxxxxxxx") - 0x56);
-  asw_entity_is_active = reinterpret_cast<asw_entity_is_active_t>(sigscan::get().scan("\xF7\x81\x00\x00\x00\x00\x00\x00\x00\x04\x0F", "xx????xxxxx") - 0x12);
-  asw_entity_is_pushbox_active = reinterpret_cast<asw_entity_is_pushbox_active_t>(sigscan::get().scan("\x48\x8B\xCB\xE8\x00\x00\x00\x00\x84\xC0\x74\x00\xF7\x83", "xxxx????xxx?xx") - 0x26);
-  asw_entity_get_pos_x = reinterpret_cast<asw_entity_get_pos_x_t>(sigscan::get().scan("\xF3\x0F\x59\xC2\xF3\x0F\x5C\xD8\xF3\x0F\x2C\xFB", "xxxxxxxxxxxx") - 0x15D);
-  asw_entity_get_pos_y = reinterpret_cast<asw_entity_get_pos_y_t>(sigscan::get().scan("\x3D\x00\x08\x04\x00\x75\x18", "xxxxxxx") - 0x3D);
-  asw_entity_pushbox_width = reinterpret_cast<asw_entity_pushbox_width_t>(sigscan::get().scan("\xB8\x78\x00\x00\x00\x48\x83\xC4\x20\x5B\xC3", "xxxxxxxxxxx") - 0x77);
-  asw_entity_pushbox_height = reinterpret_cast<asw_entity_pushbox_height_t>(sigscan::get().scan("\xB8\x64\x00\x00\x00\x48\x83\xC4\x20\x5B\xC3", "xxxxxxxxxxx") - 0x77);
-  asw_entity_pushbox_bottom = reinterpret_cast<asw_entity_pushbox_bottom_t>(sigscan::get().scan("\x48\x0F\x44\xD8\x8B\x83\x00\x00\x00\x00\x48\x83\xC4\x20\x5B\xC3\x33\xC0\x48\x83\xC4\x20\x5B\xC3", "xxxxxx????xxxxxxxxxxxxxx") - 0x33);
-  asw_entity_get_pushbox = reinterpret_cast<asw_entity_get_pushbox_t>(sigscan::get().scan("\x99\x48\x8B\xCB\x2B\xC2\xD1\xF8\x44", "xxxxxxxxx") - 0x5B);
+  asw_scene_camera_transform = reinterpret_cast<asw_scene_camera_transform_t>(sigscan::get().scan(PAT_SCENE_CAMERA_TRANSFORM) - 0x56);
+  asw_entity_is_active = reinterpret_cast<asw_entity_is_active_t>(sigscan::get().scan(PAT_ENTITY_IS_ACTIVE) - 0x12);
+  asw_entity_is_pushbox_active = reinterpret_cast<asw_entity_is_pushbox_active_t>(sigscan::get().scan(PAT_ENTITY_IS_PUSHBOX_ACTIVE) - 0x26);
+  asw_entity_get_pos_x = reinterpret_cast<asw_entity_get_pos_x_t>(sigscan::get().scan(PAT_ENTITY_GET_POS_X) - 0x15D);
+  asw_entity_get_pos_y = reinterpret_cast<asw_entity_get_pos_y_t>(sigscan::get().scan(PAT_ENTITY_GET_POS_Y) - 0x3D);
+  asw_entity_pushbox_width = reinterpret_cast<asw_entity_pushbox_width_t>(sigscan::get().scan(PAT_ENTITY_PUSHBOX_WIDTH) - 0x77);
+  asw_entity_pushbox_height = reinterpret_cast<asw_entity_pushbox_height_t>(sigscan::get().scan(PAT_ENTITY_PUSHBOX_HEIGHT) - 0x77);
+  asw_entity_pushbox_bottom = reinterpret_cast<asw_entity_pushbox_bottom_t>(sigscan::get().scan(PAT_ENTITY_PUSHBOX_BOTTOM) - 0x33);
+  asw_entity_get_pushbox = reinterpret_cast<asw_entity_get_pushbox_t>(sigscan::get().scan(PAT_ENTITY_GET_PUSHBOX) - 0x5B);
 }
 
 AREDGameState_Battle* getGameState() {
@@ -82,7 +83,7 @@ int asw_stage_area()
 {
   auto* GameState = getGameState();
   const asw_scene* Scene = GameState ? GameState->Scene : nullptr;
-  return Scene ? *reinterpret_cast<const int*>(reinterpret_cast<const char*>(Scene) + 0x180) : kNoStageArea;
+  return Scene ? *reinterpret_cast<const int*>(reinterpret_cast<const char*>(Scene) + gamepos::scene::stage_area) : kNoStageArea;
 }
 
 namespace
@@ -131,7 +132,7 @@ namespace
     std::vector<RC::Unreal::UObject*> found;
     auto* GameState = getGameState();
     if (!GameState) return found;
-    const char* manager = *reinterpret_cast<const char* const*>(reinterpret_cast<const char*>(GameState) + 0x8C8);
+    const char* manager = *reinterpret_cast<const char* const*>(reinterpret_cast<const char*>(GameState) + gamepos::game_state::stage_manager);
     if (!manager) return found;
     auto* const* list = *reinterpret_cast<RC::Unreal::UObject* const* const*>(manager + 0x28);
     const int32_t count = *reinterpret_cast<const int32_t*>(manager + 0x30);
@@ -188,14 +189,14 @@ bool asw_stage_untouched()
 {
   auto* GameState = getGameState();
   const asw_scene* Scene = GameState ? GameState->Scene : nullptr;
-  return Scene && *reinterpret_cast<const int*>(reinterpret_cast<const char*>(Scene) + 0x188) == 0;
+  return Scene && *reinterpret_cast<const int*>(reinterpret_cast<const char*>(Scene) + gamepos::scene::stage_touched) == 0;
 }
 
 bool asw_stage_changing()
 {
   auto* GameState = getGameState();
   const asw_engine* Engine = GameState ? GameState->Engine : nullptr;
-  return Engine && *(reinterpret_cast<const uint8_t*>(Engine) + 0x156) != 0;
+  return Engine && *(reinterpret_cast<const uint8_t*>(Engine) + gamepos::engine::stage_changing) != 0;
 }
 
 bool asw_stage_walls(int& left, int& right)
@@ -203,8 +204,8 @@ bool asw_stage_walls(int& left, int& right)
   auto* GameState = getGameState();
   const asw_scene* Scene = GameState ? GameState->Scene : nullptr;
   if (!Scene) return false;
-  left = *reinterpret_cast<const int*>(reinterpret_cast<const char*>(Scene) + 0x134);
-  right = *reinterpret_cast<const int*>(reinterpret_cast<const char*>(Scene) + 0x138);
+  left = *reinterpret_cast<const int*>(reinterpret_cast<const char*>(Scene) + gamepos::scene::wall_left);
+  right = *reinterpret_cast<const int*>(reinterpret_cast<const char*>(Scene) + gamepos::scene::wall_right);
   return right > left;
 }
 
@@ -358,6 +359,10 @@ int asw_entity::pushbox_bottom() const {
 
 void asw_entity::get_pushbox(int* left, int* top, int* right, int* bottom) const {
   asw_entity_get_pushbox(this, left, top, right, bottom);
+}
+
+bool asw_player::guard_window() const {
+  return bbscript::guard_window(first_script_cmd, next_script_cmd);
 }
 
 int asw_player::script_frames_left() {
@@ -614,6 +619,15 @@ const char* asw_entity::get_BB_state() const {
   if (value != bbscript::opcode::begin_state) return nullptr;
   const char* state_name = first_script_cmd + 4;
   return state_name;
+}
+
+bool asw_player::is_stance_cancel() const {
+  if (!can_whiff_cancel()) return false;
+  const char* raw = get_BB_state();
+  if (!raw) return false;
+  const std::string_view state(raw);
+  return state == "Semuke5A" || state == "Semuke5B" || state == "Semuke5C" || state == "Semuke5D" || state == "Semuke5E" ||
+         state == "SemukeJumpAttack" || state == "SchildBrechen";
 }
 
 bool asw_player::is_stance_idle() const {

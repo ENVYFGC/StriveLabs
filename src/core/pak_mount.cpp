@@ -242,15 +242,23 @@ namespace pak_mount {
     }
   }
 
-  bool readGameFile(const std::wstring& path, std::vector<uint8_t>& out) {
+  static std::string entryName(const PakEntry& e) {
+    FStr fs;
+    std::memcpy(&fs, e.file + 8, sizeof fs);
+    auto s = narrow(fs.data, fs.num);
+    std::replace(s.begin(), s.end(), '\\', '/');
+    return s;
+  }
+
+  static bool readSelected(const std::wstring& path, std::vector<uint8_t>& out, const std::string* only) {
     out.clear();
     if (!g_reader) return false;
     PakManager* m = g_mount->pak;
     if (paks(m).empty() || !readable(m, kManagerCopy)) return false;
     std::vector<PakEntry> own;
     for (int i = 0; i < m->num; i++)
-      if (!modPak(m->data[i])) own.push_back(m->data[i]);
-    if (own.empty()) return false;
+      if (only ? entryName(m->data[i]) == *only : !modPak(m->data[i])) own.push_back(m->data[i]);
+    if (own.empty() || (only && own.size() != 1)) return false;
     if (static_cast<int>(own.size()) == m->num) return readFile(path, out);
     if (g_lock_at < 0) g_lock_at = findLock(m);
     if (g_lock_at < 0) return false;
@@ -288,6 +296,10 @@ namespace pak_mount {
     return ok;
   }
 
+  bool readGameFile(const std::wstring& path, std::vector<uint8_t>& out) {
+    return readSelected(path, out, nullptr);
+  }
+
   namespace {
     bool guardedExists(PakManager* m, const wchar_t* path, bool& out) {
       __try { out = slot<bool (*)(PakManager*, const wchar_t*)>(m, kExists)(m, path); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
@@ -300,7 +312,7 @@ namespace pak_mount {
     return readable(m, sizeof(PakManager)) ? m->num : 0;
   }
 
-  bool winningPak(const std::wstring& path, std::string& name, bool& mod) {
+  static bool winner(const std::wstring& path, std::string& name, bool& mod, const std::vector<std::string>* excluded) {
     name.clear();
     mod = false;
     if (!g_reader || g_own_failed) return false;
@@ -327,18 +339,41 @@ namespace pak_mount {
     if (!ask(all.data(), 0, loose)) return false;
     if (loose) { name = "a loose file on disk"; mod = true; return true; }
     for (PakEntry& e : all) {
+      if (excluded && std::find(excluded->begin(), excluded->end(), entryName(e)) != excluded->end()) continue;
       bool has = false;
       if (!ask(&e, 1, has)) return false;
       if (!has) continue;
-      FStr fs;
-      std::memcpy(&fs, e.file + 8, sizeof fs);
-      std::string n = narrow(fs.data, fs.num);
-      for (char& c : n) if (c == '\\') c = '/';
-      name = n;
+      name = entryName(e);
       mod = modPak(e);
       return true;
     }
     return false;
+  }
+
+  bool winningPak(const std::wstring& path, std::string& name, bool& mod) {
+    return winner(path, name, mod, nullptr);
+  }
+
+  bool readBelowBake(const std::wstring& base, const std::vector<std::string>& excluded,
+                     std::string& source, std::vector<uint8_t>& header, std::vector<uint8_t>& data) {
+    header.clear();
+    data.clear();
+    source.clear();
+    // Never combine a new header with another archive's old export data.
+    // A '?' means the mounted-file diagnostic name was lossy.
+    for (const auto& name : excluded)
+      if (name.empty() || name.find('?') != std::string::npos || name == "a loose file on disk") return false;
+    std::string a, e;
+    bool mod = false;
+    if (excluded.empty() || !winner(base + L".uasset", a, mod, &excluded) ||
+        !winner(base + L".uexp", e, mod, &excluded) || a.empty() || a != e ||
+        a.find('?') != std::string::npos || a == "a loose file on disk") return false;
+    std::vector<uint8_t> x, y;
+    if (!readSelected(base + L".uasset", x, &a) || !readSelected(base + L".uexp", y, &a)) return false;
+    source = a;
+    header.swap(x);
+    data.swap(y);
+    return true;
   }
 
   namespace {

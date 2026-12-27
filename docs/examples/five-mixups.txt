@@ -1,0 +1,25 @@
+configs\gg.json
+# StriveLabs mix 1
+# Edit the numbers after option to change the relative chances.
+startmix
+  # Slot 1 P2   106 frames
+  option 4
+    W10 [6] [3] [2] ]2[ W2 [K]
+    ]K[ W88
+  # Slot 2 P2   127 frames
+  option 3
+    W10 [6] [3] [2] ]2[ W2 [6]+[D]
+    ]6[+]D[ W109
+  # Slot 3 P2   84 frames
+  option 1
+    W10 [6] [3] [2] ]2[ W2 [P]
+    ]P[ W66
+  # Slot 4 P2   160 frames
+  option 1
+    W10 [6] [3] [2] ]2[ W2 [S]
+    ]S[ W142
+  # Slot 5 P2   93 frames
+  option 1
+    W10 [6] [3] [2] ]2[ W2 [H]
+    ]H[ W75
+endmix

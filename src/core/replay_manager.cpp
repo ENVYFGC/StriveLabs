@@ -26,6 +26,7 @@
 #include <Windows.h>
 #include <Psapi.h>
 #include <Xinput.h>
+#include "offsets.h"
 #pragma comment(lib, "Psapi.lib")
 
 using namespace RC;
@@ -454,7 +455,7 @@ public:
 
 
     // ---- F9 effect repair -------------------------------------------------------
-    // Every fight object (asw_entity) links one Unreal effect actor at +0x43C8, and
+    // Every fight object (asw_entity) links one Unreal effect actor at gamepos::entity::fx_link, and
     // the actor links back to its owner at +0x668. F9 restores the fight objects but
     // not the actors. Online, the game's rollback tracks actors and cleans up after
     // re-simulating; offline that tracking is off. So after F9:
@@ -467,7 +468,7 @@ public:
     funcFxRelease_t orig_FxRelease2 = nullptr;
     std::set<std::wstring> g_fx_classes;
 
-    // Second kind of linked actor: fight object +0x43A0 <-> actor +0x29C98, with an
+    // Second kind of linked actor: fight object gamepos::entity::model_link <-> actor +0x29C98, with an
     // "unlinked" flag at actor +0x2A094. The game's second rollback cleanup retires
     // them per class: clear the link, set the flag, call that class's release. A
     // rewind across a round change left one linked to a fight slot that no longer
@@ -497,11 +498,11 @@ public:
         collectFightObjects(objs);
         for (auto* e : objs)
         {
-            if (auto* a = *reinterpret_cast<Unreal::UObject**>(e + 0x4418)) {
+            if (auto* a = *reinterpret_cast<Unreal::UObject**>(e + gamepos::entity::fx_link)) {
                 auto* cls = a->GetClassPrivate();
                 if (cls && seen.insert(cls).second) g_fx_classes.insert(cls->GetName());
             }
-            if (auto* a = *reinterpret_cast<Unreal::UObject**>(e + 0x43F0)) {
+            if (auto* a = *reinterpret_cast<Unreal::UObject**>(e + gamepos::entity::model_link)) {
                 auto* cls = a->GetClassPrivate();
                 if (cls && seen.insert(cls).second) g_actor_classes.insert(cls->GetName());
             }
@@ -521,13 +522,13 @@ public:
     // still running, the link is right and is kept. If not, the wrong one is let go and
     // the right one is made again by name with the game's own link functions, starting
     // partway through the way the game does it. This does not depend on the character.
-    static constexpr int kFxLink = 0x4418, kModelLink = 0x43F0;
-    static constexpr int kFxName = 0x51AC, kFxSource = 0x51CC, kFxWithArgs = 0x51D0, kFxArgs = 0x51D4,
-                         kFxSaved = 0x5240, kFxStarted = 0x5244;          // started frame + move name: 36 bytes
-    static constexpr int kModelName = 0x526C, kModelSaved = 0x528C, kModelShared = 0x528D,
-                         kModelCommonFx = 0x528E, kModelTeam = 0x528F, kModelBlueprint = 0x5290,
-                         kModelStarted = 0x5294;                          // started frame + move name: 36 bytes
-    static constexpr int kSpawnArgs = 0x3DF8, kSpawnArgsSize = 0x6C, kFxStartTime = 0x5510, kFxPlayed = 0x5514;
+    static constexpr int kFxLink = gamepos::entity::fx_link, kModelLink = gamepos::entity::model_link;
+    static constexpr int kFxName = gamepos::entity::fx_name, kFxSource = gamepos::entity::fx_source, kFxWithArgs = gamepos::entity::fx_with_args, kFxArgs = gamepos::entity::fx_args,
+                         kFxSaved = gamepos::entity::fx_saved, kFxStarted = gamepos::entity::fx_started;          // started frame + move name: 36 bytes
+    static constexpr int kModelName = gamepos::entity::model_name, kModelSaved = gamepos::entity::model_saved, kModelShared = gamepos::entity::model_shared,
+                         kModelCommonFx = gamepos::entity::model_common_fx, kModelTeam = gamepos::entity::model_team, kModelBlueprint = gamepos::entity::model_blueprint,
+                         kModelStarted = gamepos::entity::model_started;                          // started frame + move name: 36 bytes
+    static constexpr int kSpawnArgs = gamepos::entity::spawn_args, kSpawnArgsSize = gamepos::entity::spawn_args_size, kFxStartTime = gamepos::entity::fx_start_time, kFxPlayed = gamepos::entity::fx_played;
 
     using funcLinkFx_t = void (*)(void* obj, const char* name, int source);
     using funcLinkByName_t = void (*)(void* obj, const char* name);
@@ -573,7 +574,7 @@ public:
         collectFightObjects(objs);
         for (auto* e : objs)
         {
-            if (e[0x20]) continue;  // players keep their own model and have no linked effect
+            if (e[gamepos::entity::is_player]) continue;  // players keep their own model and have no linked effect
             const BeforeLoad* b = nullptr;
             for (const auto& [obj, state] : beforeLoad)
                 if (obj == e) { b = &state; break; }
@@ -583,8 +584,8 @@ public:
             if (e[kFxSaved] && played > 0)
             {
                 auto*& fx = *reinterpret_cast<uint8_t**>(e + kFxLink);
-                const bool same = b && fx && b->fx == fx && !(fx[0x432] & 0x80)
-                    && *reinterpret_cast<void**>(fx + 0x668) == e
+                const bool same = b && fx && b->fx == fx && !(fx[gamepos::fx_actor::flags] & 0x80)
+                    && *reinterpret_cast<void**>(fx + gamepos::fx_actor::owner) == e
                     && !memcmp(b->fxName, e + kFxName, 32) && !memcmp(b->fxStarted, e + kFxStarted, 36);
                 if (!same)
                 {
@@ -618,13 +619,13 @@ public:
             bool wasOut = false;
             for (const auto& [obj, state] : beforeLoad)
                 if (state.model == model) { wasOut = true; break; }
-            const bool linkedBack = model && wasOut && *reinterpret_cast<void**>(model + 0x29C98) == e;
+            const bool linkedBack = model && wasOut && *reinterpret_cast<void**>(model + gamepos::model_actor::owner) == e;
             const bool same = b && linkedBack && b->model == model
                 && !memcmp(b->modelName, e + kModelName, 32) && !memcmp(b->modelStarted, e + kModelStarted, 36);
             if (model && (!want || !same))
             {
                 using vfn_t = void (*)(void*);
-                auto unlink = *reinterpret_cast<vfn_t*>(*reinterpret_cast<uintptr_t*>(e) + 0xB8);  // the object's own unlink
+                auto unlink = *reinterpret_cast<vfn_t*>(*reinterpret_cast<uintptr_t*>(e) + gamepos::entity::vt_unlink);  // the object's own unlink
                 // Only a model that points back at this object is ours to unlink;
                 // otherwise just drop the link and leave the model to its owner.
                 if (linkedBack && is_ptr_in_game_module(reinterpret_cast<void*>(unlink))) unlink(e);
@@ -657,7 +658,7 @@ public:
         collectFightObjects(objs);
         std::set<void*> linked;
         for (auto* e : objs)
-            if (auto* a = *reinterpret_cast<void**>(e + 0x4418)) linked.insert(a);
+            if (auto* a = *reinterpret_cast<void**>(e + gamepos::entity::fx_link)) linked.insert(a);
 
         std::vector<Unreal::UObject*> actors;
         {
@@ -671,14 +672,14 @@ public:
         for (auto* obj : actors)
         {
             auto* a = reinterpret_cast<uint8_t*>(obj);
-            if (a[0x432] & 0x80) continue;                          // already released
+            if (a[gamepos::fx_actor::flags] & 0x80) continue;                          // already released
             usable.insert(a);
-            if (*reinterpret_cast<void**>(a + 0x668) == nullptr) continue;  // not linked to a fight object
+            if (*reinterpret_cast<void**>(a + gamepos::fx_actor::owner) == nullptr) continue;  // not linked to a fight object
             if (linked.count(a)) continue;                           // still owned
-            *reinterpret_cast<void**>(a + 0x668) = nullptr;          // same steps as the game's cleanup
-            a[0x432] |= 0x80;
+            *reinterpret_cast<void**>(a + gamepos::fx_actor::owner) = nullptr;          // same steps as the game's cleanup
+            a[gamepos::fx_actor::flags] |= 0x80;
             using vfn_t = void (*)(void*, bool);
-            (*reinterpret_cast<vfn_t*>(*reinterpret_cast<uintptr_t*>(a) + 0x340))(a, true);
+            (*reinterpret_cast<vfn_t*>(*reinterpret_cast<uintptr_t*>(a) + gamepos::fx_actor::vt_cleanup))(a, true);
             orig_FxRelease1(a);
             orig_FxRelease2(a);
             usable.erase(a);
@@ -688,11 +689,11 @@ public:
         collectFightObjects(slots, true);
         for (auto* e : slots)
         {
-            auto*& link = *reinterpret_cast<void**>(e + 0x4418);
+            auto*& link = *reinterpret_cast<void**>(e + gamepos::entity::fx_link);
             if (link && !usable.count(link))
             {
                 link = nullptr;
-                e[0x5584] = 1;
+                e[gamepos::entity::fx_link_cleared] = 1;
                 cleared++;
             }
         }
@@ -703,7 +704,7 @@ public:
         {
             std::set<void*> linked_b;
             for (auto* e : objs)
-                if (auto* a = *reinterpret_cast<void**>(e + 0x43F0)) linked_b.insert(a);
+                if (auto* a = *reinterpret_cast<void**>(e + gamepos::entity::model_link)) linked_b.insert(a);
             std::vector<Unreal::UObject*> bs;
             {
                 std::vector<const wchar_t*> names;
@@ -715,10 +716,10 @@ public:
             for (auto* obj : bs)
             {
                 auto* a = reinterpret_cast<uint8_t*>(obj);
-                auto*& link = *reinterpret_cast<void**>(a + 0x29C98);
+                auto*& link = *reinterpret_cast<void**>(a + gamepos::model_actor::owner);
                 if (!link || linked_b.count(a)) continue;
                 link = nullptr;
-                a[0x2A094] = 1;
+                a[gamepos::model_actor::unlinked] = 1;
                 if (class_a && obj->IsA(class_a)) orig_ActorReleaseA(obj);
                 else if (class_b && obj->IsA(class_b)) orig_ActorReleaseB(obj);
                 else if (unreleased.size() < 240)
@@ -755,8 +756,8 @@ public:
         {
             auto* e = reinterpret_cast<const uint8_t*>(eng->players[side].entity);
             if (!e) continue;
-            const int value = *reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(eng) + side * 0x198 + 0x170);
-            const int threshold = *reinterpret_cast<const int16_t*>(e + 0x9D06) * 100;  // same check as the game
+            const int value = *reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(eng) + side * gamepos::engine::side_stride + gamepos::engine::danger);
+            const int threshold = *reinterpret_cast<const int16_t*>(e + gamepos::entity::danger_threshold) * 100;  // same check as the game
             if (value > threshold) orig_DangerShow(side, 2, 0);
             else orig_DangerHide(side);
         }
@@ -792,7 +793,7 @@ public:
         for (int i = 0; i < n; i++)
         {
             auto* e = reinterpret_cast<uint8_t*>(eng->entities[i]);
-            if (!e || e[0x20]) continue;
+            if (!e || e[gamepos::entity::is_player]) continue;
             if (*reinterpret_cast<void**>(e + kFxLink) != nullptr || (e[kFxSaved] && *reinterpret_cast<int*>(e + kFxPlayed) > 0)) busy++;
         }
         return busy;
@@ -931,7 +932,7 @@ public:
             {
                 auto* e = eng->players[i].entity;
                 if (!e) continue;
-                const int wall = *reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(e) + 0xD8B0);
+                const int wall = *reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(e) + gamepos::entity::wall_damage);
                 const int x = e->pos_x;
                 if (!quiet && ((wall < worldWall[i] - 500) || (wall >= 10000) != (worldWall[i] >= 10000)))
                     COMBO_LOG("watch: P" + std::to_string(i + 1) + " wall damage " + std::to_string(worldWall[i]) + " -> " + std::to_string(wall) + " at " + std::to_string(pos));
@@ -1286,7 +1287,7 @@ public:
             p.x[i] = e->pos_x;
             p.y[i] = e->pos_y;
             p.action[i] = e->action_time;
-            p.hp[i] = *reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(e) + 0x12A4);
+            p.hp[i] = *reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(e) + gamepos::entity::hp);
             const char* s = e->get_sprite_name();
             if (s) memcpy(p.sprite[i], s, strnlen(s, 32));
         }
@@ -1338,7 +1339,7 @@ public:
         int listed = 0;
         for (size_t i = 0; i < n; i++)
         {
-            if (inlinePart && ((i >= 0x3EB0 && i < 0x3EC0) || (i >= 0x6E20 && i < 0x6E28))) continue;
+            if (inlinePart && ((i >= gamepos::backup_slot::objects && i < gamepos::backup_slot::objects + 0x10) || (i >= gamepos::backup_slot::inline_skip && i < gamepos::backup_slot::inline_skip + 8))) continue;
             if (x[i] == y[i]) continue;
             differ++;
             if (listed < 8)
@@ -1358,11 +1359,11 @@ public:
         const auto* sb = reinterpret_cast<const uint8_t*>(&rollback->BackupData[b]);
         const size_t objSize = static_cast<size_t>(rollback->ObjVectorBufferSize);
         const size_t charSize = static_cast<size_t>(rollback->CharVectorBufferSize);
-        const auto* oa = *reinterpret_cast<const uint8_t* const*>(sa + 0x3EB0);
-        const auto* ob = *reinterpret_cast<const uint8_t* const*>(sb + 0x3EB0);
-        const auto* ca = *reinterpret_cast<const uint8_t* const*>(sa + 0x3EB8);
-        const auto* cb = *reinterpret_cast<const uint8_t* const*>(sb + 0x3EB8);
-        return trialBytes(sa, sb, 0x8760, "slot", true) + "; " + trialBytes(oa, ob, objSize, "objects", false) + "; "
+        const auto* oa = *reinterpret_cast<const uint8_t* const*>(sa + gamepos::backup_slot::objects);
+        const auto* ob = *reinterpret_cast<const uint8_t* const*>(sb + gamepos::backup_slot::objects);
+        const auto* ca = *reinterpret_cast<const uint8_t* const*>(sa + gamepos::backup_slot::objects_b);
+        const auto* cb = *reinterpret_cast<const uint8_t* const*>(sb + gamepos::backup_slot::objects_b);
+        return trialBytes(sa, sb, gamepos::backup_slot::size, "slot", true) + "; " + trialBytes(oa, ob, objSize, "objects", false) + "; "
                + trialBytes(ca, cb, charSize, "characters", false);
     }
 
@@ -1869,6 +1870,7 @@ public:
 
     WORD dpadPresses()
     {
+        if (!BindWatcherI::desktopInputEnabled()) return 0;
         WORD now = 0;
         for (DWORD i = 0; i < 4; i++)
         {
@@ -1957,14 +1959,10 @@ public:
         gameState = &state;
         keybindings = &input;
         timeline = &playback;
-        const uintptr_t SaveBackup = sigscan::get().scan(
-            "\x48\x89\x74\x24\x00\x57\x48\x83\xEC\x00\x8B\x41\x00\x48\x8B\xF9\xFF\xC0",
-            "xxxx?xxxx?xx?xxxxx");
+        const uintptr_t SaveBackup = sigscan::get().scan(PAT_SAVE_BACKUP);
         orig_SaveBackup = reinterpret_cast<funcSaveBackup_t>(SaveBackup);
 
-        const uintptr_t Rollback_Addr = sigscan::get().scan(
-            "\x48\x89\x5C\x24\x00\x48\x89\x6C\x24\x00\x41\x56\x48\x83\xEC\x00\x8B\x81",
-            "xxxx?xxxx?xxxxx?xx");
+        const uintptr_t Rollback_Addr = sigscan::get().scan(PAT_ROLLBACK);
         orig_Rollback = reinterpret_cast<funcRollback_t>(Rollback_Addr);
 
         // Netplay battle loop, last re-simulated frame:
@@ -1972,9 +1970,7 @@ public:
         // Optional: if the pattern moves in a game update, F9 still works, effects just are not cleaned.
         try
         {
-            const uintptr_t hit = sigscan::get().scan(
-                "\xE8\x00\x00\x00\x00\x48\x8B\xC8\xE8\x00\x00\x00\x00\xE8\x00\x00\x00\x00\x48\x8B\xC8\xE8\x00\x00\x00\x00\xE8\x00\x00\x00\x00\x84\xC0",
-                "x????xxxx????x????xxxx????x????xx");
+            const uintptr_t hit = sigscan::get().scan(PAT_NETPLAY_CLEANUP_SITE);
             const auto rel = [](uintptr_t call) { return call + 5 + *reinterpret_cast<int32_t*>(call + 1); };
             if (rel(hit) == rel(hit + 13))  // both getters must be the same function
             {
@@ -2024,21 +2020,11 @@ public:
         // Optional: if any moves in a game update, F9 just skips the rebuild.
         try
         {
-            orig_LinkFx = reinterpret_cast<funcLinkFx_t>(sigscan::get().scan(
-                "\x40\x55\x53\x56\x41\x54\x41\x56\x48\x8D\x6C\x24\xC0\x48\x81\xEC\x40\x01\x00\x00\x33\xDB\xC6\x81\xF8\x3D\x00\x00\x00\x45\x33\xC9\x48\x89\x99\x18\x3E\x00\x00\x48\x89\x99\x20\x3E\x00\x00",
-                "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
-            orig_LinkFxWithArgs = reinterpret_cast<funcLinkByName_t>(sigscan::get().scan(
-                "\x40\x55\x56\x41\x56\x41\x57\x48\x8D\x6C\x24\x88\x48\x81\xEC\x78\x01\x00\x00\x41\xB1\x01\x41\xB8\x17\x00\x00\x00\x4C\x8B\xF2\x48\x8B\xF1\xE8\x00\x00\x00\x00\x45\x33\xFF\x84\xC0",
-                "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx????xxxxx"));
-            orig_LinkModel = reinterpret_cast<funcLinkByName_t>(sigscan::get().scan(
-                "\x48\x89\x5C\x24\x18\x55\x56\x57\x48\x81\xEC\x70\x01\x00\x00\x48\x8B\x05\x00\x00\x00\x00\x48\x33\xC4\x48\x89\x84\x24\x60\x01\x00\x00\x48\x8B\x05\x00\x00\x00\x00\x48\x8B\xF2\x48\x8B\xF9",
-                "xxxxxxxxxxxxxxxxxx????xxxxxxxxxxxxxx????xxxxxx"));
-            orig_LinkCommonFxModel = reinterpret_cast<funcLinkByName_t>(sigscan::get().scan(
-                "\x40\x56\x57\x48\x81\xEC\x78\x01\x00\x00\x48\x8B\x05\x00\x00\x00\x00\x48\x33\xC4\x48\x89\x84\x24\x60\x01\x00\x00\xC6\x44\x24\x28\x00\x41\xB1\x01\x45\x33\xC0\xC6\x44\x24\x20\x00",
-                "xxxxxxxxxxxxx????xxxxxxxxxxxxxxxxxxxxxxxxxxx"));
-            orig_LinkBlueprintModel = reinterpret_cast<funcLinkByName_t>(sigscan::get().scan(
-                "\x48\x89\x74\x24\x20\x57\x48\x81\xEC\x70\x01\x00\x00\x48\x8B\x05\x00\x00\x00\x00\x48\x33\xC4\x48\x89\x84\x24\x60\x01\x00\x00\xC6\x44\x24\x28\x01\x45\x33\xC9\x45\x33\xC0\xC6\x44\x24\x20\x00",
-                "xxxxxxxxxxxxxxxx????xxxxxxxxxxxxxxxxxxxxxxxxxxx"));
+            orig_LinkFx = reinterpret_cast<funcLinkFx_t>(sigscan::get().scan(PAT_LINK_FX));
+            orig_LinkFxWithArgs = reinterpret_cast<funcLinkByName_t>(sigscan::get().scan(PAT_LINK_FX_WITH_ARGS));
+            orig_LinkModel = reinterpret_cast<funcLinkByName_t>(sigscan::get().scan(PAT_LINK_MODEL));
+            orig_LinkCommonFxModel = reinterpret_cast<funcLinkByName_t>(sigscan::get().scan(PAT_LINK_COMMON_FX_MODEL));
+            orig_LinkBlueprintModel = reinterpret_cast<funcLinkByName_t>(sigscan::get().scan(PAT_LINK_BLUEPRINT_MODEL));
         }
         catch (...) {}
 
@@ -2050,24 +2036,17 @@ public:
         try
         {
             const auto rel = [](uintptr_t call) { return call + 5 + *reinterpret_cast<int32_t*>(call + 1); };
-            const uintptr_t show = sigscan::get().scan(
-                "\x0F\xBF\x87\x06\x9D\x00\x00\x40\x84\xED\x75\x00\x6B\xD0\x64\x3B\xCA\x7E\x00\x0F\xB6\x4F\x4C\x45\x33\xC0\x41\x8D\x50\x02\xE8",
-                "xxxxxxxxxxx?xxxxxx?xxxxxxxxxxxx");
-            const uintptr_t hide = sigscan::get().scan(
-                "\x6B\xC0\x64\x3B\xC8\x7F\x00\x0F\xB6\x4F\x4C\xE8", "xxxxxx?xxxxx");
+            const uintptr_t show = sigscan::get().scan(PAT_DANGER_SHOW_SITE);
+            const uintptr_t hide = sigscan::get().scan(PAT_DANGER_HIDE_SITE);
             orig_DangerShow = reinterpret_cast<funcDangerShow_t>(rel(show + 0x1E));
             orig_DangerHide = reinterpret_cast<funcDangerHide_t>(rel(hide + 0xB));
         }
         catch (...) {}
 
-        const uintptr_t GameKeyToRecFlag_Addr = sigscan::get().scan(
-            "\x89\x54\x24\x00\x89\x4C\x24\x00\x53\x55\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x83\xEC\x00\x8B\xFA",
-            "xxx?xxx?xxxxxxxxxxxxxxx?xx");
+        const uintptr_t GameKeyToRecFlag_Addr = sigscan::get().scan(PAT_GAME_KEY_TO_REC_FLAG);
         orig_GameKeyToRecFlag = reinterpret_cast<funcGameKeyToRecFlag_t>(GameKeyToRecFlag_Addr);
 
-        const uintptr_t GetReplayManager_Addr = sigscan::get().scan(
-            "\x48\x8D\x05\x00\x00\x00\x00\xC3\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\x48\x63\xC1",
-            "xxx????xxxxxxxxxxxx");
+        const uintptr_t GetReplayManager_Addr = sigscan::get().scan(PAT_GET_REPLAY_MANAGER);
         orig_GetReplayManager = reinterpret_cast<funcGetReplayManager_t>(GetReplayManager_Addr);
 
         // Resolve is_battle flag byte from the scanned key check.  Picking a
@@ -2081,9 +2060,7 @@ public:
 
             // Candidate 1: Nov-2025 upstream sigscan -> RIP-relative decode.
             try {
-                const uintptr_t hit = sigscan::get().scan(
-                    "\x48\x63\xE8\xE8\x00\x00\x00\x00\x84\xC0\x75\x22\xE8\x00\x00\x00\x00\x84\xC0\x75\x19",
-                    "xxxx????xxxxx????xxxx");
+                const uintptr_t hit = sigscan::get().scan(PAT_IS_BATTLE_SITE);
                 const uintptr_t fn = *reinterpret_cast<int32_t*>(hit + 0x4) + hit + 0x8;
                 if (is_ptr_in_game_module(reinterpret_cast<const void*>(fn)) && is_ptr_in_game_module(reinterpret_cast<const void*>(fn + 0x6)) &&
                     std::memcmp(reinterpret_cast<const void*>(fn), "\x0F\xB6\x05", 3) == 0)
