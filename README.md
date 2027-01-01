@@ -1,5 +1,6 @@
 # StriveLabs
 
+[Discord Server](https://discord.gg/MFEXmgmNj6) · 
 [Wiki](https://github.com/ENVYFGC/StriveLabs/wiki) · [Download](https://github.com/ENVYFGC/StriveLabs/releases) · [Training and replays](docs/training.md) · [Animation and scripts](docs/editors.md) · [Colors and effects](docs/colors.md)
 
 StriveLabs is a UE4SS mod for Guilty Gear Strive. It adds frame data, hitboxes, meter info, wall damage, replay takeover and recordings to the game itself, so you don't need anything open on the side.
